@@ -80,7 +80,8 @@ const ST_RX_OVERFLOW: u32 = 1 << 26;
 const ST_RX_TIMEOUT: u32 = 1 << 27;
 const ST_STALL_REC: u32 = 1 << 29;
 const ST_DATA_SEQ_ERROR: u32 = 1 << 31;
-const ST_ERRORS: u32 = ST_CRC_ERROR | ST_BIT_STUFF_ERROR | ST_RX_OVERFLOW | ST_RX_TIMEOUT | ST_DATA_SEQ_ERROR;
+const ST_ERRORS: u32 =
+    ST_CRC_ERROR | ST_BIT_STUFF_ERROR | ST_RX_OVERFLOW | ST_RX_TIMEOUT | ST_DATA_SEQ_ERROR;
 /// The write-1-to-clear event bits of SIE_STATUS (not the speed field:
 /// writing it acknowledges a connection, which nothing here waits for).
 const ST_CLEAR: u32 = 0xff0f_0800;
@@ -188,7 +189,10 @@ impl RpBus {
         wr(NAK_POLL, 10 << 16 | 10);
         wr(INTE, 0);
         wr(SIE_STATUS, ST_CLEAR);
-        RpBus { pid: [false; PIPES as usize + 1], mps: [0; PIPES as usize + 1] }
+        RpBus {
+            pid: [false; PIPES as usize + 1],
+            mps: [0; PIPES as usize + 1],
+        }
     }
 
     fn speed() -> Option<Speed> {
@@ -202,15 +206,27 @@ impl RpBus {
     /// One transaction on EPX: SETUP (the packet at SETUP_PACKET), IN (up to
     /// `len` bytes into EPX_DATA) or OUT (`len` bytes from EPX_DATA). The
     /// bytes moved.
-    async fn transaction(&mut self, t: Target, kind: u32, len: usize, data1: bool) -> Result<usize, Error> {
+    async fn transaction(
+        &mut self,
+        t: Target,
+        kind: u32,
+        len: usize,
+        data1: bool,
+    ) -> Result<usize, Error> {
         wr(ADDR_ENDP, u32::from(t.addr));
-        wr(EPX_CTRL, EP_ENABLE | EP_INT_PER_BUFF | EP_TYPE_CONTROL | (EPX_DATA - DPRAM) as u32);
+        wr(
+            EPX_CTRL,
+            EP_ENABLE | EP_INT_PER_BUFF | EP_TYPE_CONTROL | (EPX_DATA - DPRAM) as u32,
+        );
         wr(SIE_STATUS, ST_CLEAR);
         wr(BUFF_STATUS, 1);
         let pid = if data1 { BUF_DATA1 } else { 0 };
         match kind {
             SIE_RECEIVE_DATA => set_buf(EPX_BUF_CTRL, BUF_LAST | pid | BUF_AVAILABLE | len as u32),
-            SIE_SEND_DATA => set_buf(EPX_BUF_CTRL, BUF_LAST | pid | BUF_FULL | BUF_AVAILABLE | len as u32),
+            SIE_SEND_DATA => set_buf(
+                EPX_BUF_CTRL,
+                BUF_LAST | pid | BUF_FULL | BUF_AVAILABLE | len as u32,
+            ),
             _ => {}
         }
         let pre = if t.preamble { SIE_PREAMBLE_EN } else { 0 };
@@ -218,12 +234,19 @@ impl RpBus {
         let t0 = now_us();
         loop {
             let st = rd(SIE_STATUS);
-            let done = if kind == SIE_SEND_SETUP { st & ST_TRANS_COMPLETE != 0 } else { rd(BUFF_STATUS) & 1 != 0 };
+            let done = if kind == SIE_SEND_SETUP {
+                st & ST_TRANS_COMPLETE != 0
+            } else {
+                rd(BUFF_STATUS) & 1 != 0
+            };
             if done {
                 // a data transaction's TRANS_COMPLETE, taken now so the
                 // next SETUP doesn't see it as its own
                 let t1 = now_us();
-                while kind != SIE_SEND_SETUP && rd(SIE_STATUS) & ST_TRANS_COMPLETE == 0 && now_us() - t1 < TRAIL_US {}
+                while kind != SIE_SEND_SETUP
+                    && rd(SIE_STATUS) & ST_TRANS_COMPLETE == 0
+                    && now_us() - t1 < TRAIL_US
+                {}
                 wr(SIE_STATUS, ST_TRANS_COMPLETE);
                 wr(BUFF_STATUS, 1);
                 let n = (rd(EPX_BUF_CTRL) & BUF_LEN) as usize;
@@ -254,8 +277,13 @@ impl RpBus {
     async fn setup(&mut self, t: Target, s: Setup) -> Result<(), Error> {
         let b = s.bytes();
         wr(SETUP_PACKET, u32::from_le_bytes([b[0], b[1], b[2], b[3]]));
-        wr(SETUP_PACKET + 4, u32::from_le_bytes([b[4], b[5], b[6], b[7]]));
-        self.transaction(t, SIE_SEND_SETUP, 8, false).await.map(|_| ())
+        wr(
+            SETUP_PACKET + 4,
+            u32::from_le_bytes([b[4], b[5], b[6], b[7]]),
+        );
+        self.transaction(t, SIE_SEND_SETUP, 8, false)
+            .await
+            .map(|_| ())
     }
 }
 
@@ -304,7 +332,8 @@ impl Bus for RpBus {
                 // SAFETY: DPRAM, written a byte at a time
                 unsafe { core::ptr::write_volatile((EPX_DATA + i) as *mut u8, b) };
             }
-            self.transaction(t, SIE_SEND_DATA, chunk.len(), data1).await?;
+            self.transaction(t, SIE_SEND_DATA, chunk.len(), data1)
+                .await?;
             data1 = !data1;
         }
         // the status stage: an empty IN, DATA1
@@ -331,15 +360,25 @@ impl Bus for RpBus {
         self.mps[usize::from(pipe)] = mps;
         self.pid[usize::from(pipe)] = false;
         let pre = if t.preamble { INTEP_PREAMBLE } else { 0 };
-        wr(int_addr_endp(pipe), u32::from(t.addr) | u32::from(ep & 0x0f) << 16 | pre);
+        wr(
+            int_addr_endp(pipe),
+            u32::from(t.addr) | u32::from(ep & 0x0f) << 16 | pre,
+        );
         let _ = INTEP_DIR_OUT; // IN pipes only
         let interval = u32::from(interval_ms.max(1)) - 1;
         wr(
             int_ep_ctrl(pipe),
-            EP_ENABLE | EP_INT_PER_BUFF | EP_TYPE_INTERRUPT | interval << EP_INTERVAL_SHIFT | (int_data(pipe) - DPRAM) as u32,
+            EP_ENABLE
+                | EP_INT_PER_BUFF
+                | EP_TYPE_INTERRUPT
+                | interval << EP_INTERVAL_SHIFT
+                | (int_data(pipe) - DPRAM) as u32,
         );
         wr(BUFF_STATUS, 1 << (2 * pipe));
-        set_buf(int_buf_ctrl(pipe), BUF_LAST | BUF_AVAILABLE | u32::from(mps));
+        set_buf(
+            int_buf_ctrl(pipe),
+            BUF_LAST | BUF_AVAILABLE | u32::from(mps),
+        );
         wr(INT_EP_CTRL + SET, 1 << pipe);
     }
 
@@ -368,7 +407,10 @@ impl Bus for RpBus {
         let p = usize::from(pipe);
         self.pid[p] = !self.pid[p];
         let pid = if self.pid[p] { BUF_DATA1 } else { 0 };
-        set_buf(int_buf_ctrl(pipe), BUF_LAST | pid | BUF_AVAILABLE | u32::from(self.mps[p]));
+        set_buf(
+            int_buf_ctrl(pipe),
+            BUF_LAST | pid | BUF_AVAILABLE | u32::from(self.mps[p]),
+        );
         Some(n)
     }
 }
@@ -395,7 +437,10 @@ const MOUSE_ROOM: u32 = 2;
 
 impl IoKeys {
     pub const fn new() -> IoKeys {
-        IoKeys { attached: 0, held: None }
+        IoKeys {
+            attached: 0,
+            held: None,
+        }
     }
 
     /// Sends the held motion while there's room: in pieces a byte can
@@ -410,7 +455,16 @@ impl IoKeys {
                 *v -= t;
                 t as i8 as u8
             };
-            let r = [h.buttons, take(&mut h.dx), take(&mut h.dy), take(&mut h.wheel), 0, 0, 0, 0];
+            let r = [
+                h.buttons,
+                take(&mut h.dx),
+                take(&mut h.dy),
+                take(&mut h.wheel),
+                0,
+                0,
+                0,
+                0,
+            ];
             self.push(h.id, io::KBD_MOUSE, &r);
             self.held = (h.dx != 0 || h.dy != 0 || h.wheel != 0).then_some(h);
         }
@@ -425,8 +479,14 @@ impl IoKeys {
         }
         let slot = io::KBD_RING + (tail % io::KBD_SLOTS) as usize * io::KBD_SLOT;
         wr(slot, u32::from(kbd) | kind << 8);
-        wr(slot + 4, u32::from_le_bytes([report[0], report[1], report[2], report[3]]));
-        wr(slot + 8, u32::from_le_bytes([report[4], report[5], report[6], report[7]]));
+        wr(
+            slot + 4,
+            u32::from_le_bytes([report[0], report[1], report[2], report[3]]),
+        );
+        wr(
+            slot + 8,
+            u32::from_le_bytes([report[4], report[5], report[6], report[7]]),
+        );
         fence(Ordering::SeqCst);
         wr(io::KBD_TAIL, tail.wrapping_add(1));
         io::ring_other(io::BELL_KBD);
@@ -443,13 +503,22 @@ impl Keys for IoKeys {
     }
     fn mouse(&mut self, id: u8, m: &usbhost::hid::Motion) {
         // another mouse, or the buttons changed: what's held goes first
-        if self.held.is_some_and(|h| h.id != id || h.buttons != m.buttons) {
+        if self
+            .held
+            .is_some_and(|h| h.id != id || h.buttons != m.buttons)
+        {
             self.flush();
         }
         // what's still held (the ring is full) takes the buttons as they
         // are now, and the motion summed; an event with no motion still
         // goes (`flush` sends one at least), for its buttons
-        let h = self.held.get_or_insert(Held { id, buttons: m.buttons, dx: 0, dy: 0, wheel: 0 });
+        let h = self.held.get_or_insert(Held {
+            id,
+            buttons: m.buttons,
+            dx: 0,
+            dy: 0,
+            wheel: 0,
+        });
         h.id = id;
         h.buttons = m.buttons;
         h.dx = h.dx.saturating_add(m.dx);

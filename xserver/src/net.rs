@@ -104,11 +104,18 @@ static SERIAL: AtomicUsize = AtomicUsize::new(1);
 /// pool whole (to start, grow or come back from swap). These threads only
 /// read and pass messages on.
 pub fn spawn<F: FnOnce() + Send + 'static>(f: F) {
-    thread::Builder::new().stack_size(16 * 1024).spawn(f).expect("can't start a thread");
+    thread::Builder::new()
+        .stack_size(16 * 1024)
+        .spawn(f)
+        .expect("can't start a thread");
 }
 
 fn accepted(s: Stream, n: u32, notify: &Notify) {
-    notify(Msg::Accept(SERIAL.fetch_add(1, Ordering::Relaxed) as u64, s, n));
+    notify(Msg::Accept(
+        SERIAL.fetch_add(1, Ordering::Relaxed) as u64,
+        s,
+        n,
+    ));
 }
 
 /// The local socket of display n.
@@ -129,7 +136,10 @@ fn listen_local(n: u32, notify: &Notify) -> io::Result<String> {
         }
         let path = socket_path(n);
         if UnixStream::connect(&path).is_ok() {
-            return Err(io::Error::new(io::ErrorKind::AddrInUse, format!("display :{n} is in use ({path})")));
+            return Err(io::Error::new(
+                io::ErrorKind::AddrInUse,
+                format!("display :{n} is in use ({path})"),
+            ));
         }
         let _ = std::fs::remove_file(&path);
         let l = UnixListener::bind(&path)?;
@@ -217,8 +227,16 @@ fn unheld(_fd: i32) -> bool {
         #[cfg(target_os = "linux")]
         {
             let mut p = [
-                libc::pollfd { fd: _fd, events: libc::POLLRDHUP, revents: 0 },
-                libc::pollfd { fd: wake()[0], events: libc::POLLIN, revents: 0 },
+                libc::pollfd {
+                    fd: _fd,
+                    events: libc::POLLRDHUP,
+                    revents: 0,
+                },
+                libc::pollfd {
+                    fd: wake()[0],
+                    events: libc::POLLIN,
+                    revents: 0,
+                },
             ];
             // SAFETY: two pollfds.
             unsafe { libc::poll(p.as_mut_ptr(), 2, -1) };

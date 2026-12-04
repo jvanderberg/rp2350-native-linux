@@ -5,7 +5,7 @@
 //! BOOTSEL.
 
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{fence, Ordering};
+use core::sync::atomic::{Ordering, fence};
 
 use crate::board;
 use rp235x_hal as hal;
@@ -129,7 +129,11 @@ impl Console {
             .unwrap()
             .device_class(usbd_serial::USB_CLASS_CDC)
             .build();
-        Console { serial, usb, progress: rd(TIMERAWL) }
+        Console {
+            serial,
+            usb,
+            progress: rd(TIMERAWL),
+        }
     }
 
     /// One pass: USB, input into the in ring, the out ring to the host.
@@ -168,7 +172,9 @@ impl Console {
                 }
                 // the contiguous part, at most one packet
                 let off = (head & (OUT_SIZE - 1)) as usize;
-                let n = (tail.wrapping_sub(head) as usize).min(OUT_SIZE as usize - off).min(64);
+                let n = (tail.wrapping_sub(head) as usize)
+                    .min(OUT_SIZE as usize - off)
+                    .min(64);
                 let mut buf = [0u8; 64];
                 for (i, b) in buf[..n].iter_mut().enumerate() {
                     // SAFETY: SRAM9, inside the out ring.
@@ -188,7 +194,10 @@ impl Console {
         if !live {
             let len = rd(OUT_TAIL).wrapping_sub(rd(OUT_HEAD));
             if len > OUT_SIZE - KEEP_FREE {
-                wr(OUT_HEAD, rd(OUT_HEAD).wrapping_add(len - (OUT_SIZE - KEEP_FREE)));
+                wr(
+                    OUT_HEAD,
+                    rd(OUT_HEAD).wrapping_add(len - (OUT_SIZE - KEEP_FREE)),
+                );
             }
         }
     }

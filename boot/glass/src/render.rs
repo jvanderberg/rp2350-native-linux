@@ -92,11 +92,18 @@ impl<'a> Screen<'a> {
         assert!(shared.len() * 4 >= area::SHARED as usize);
         let base = shared.as_ptr() as *const u8;
         // SAFETY: within `shared` (checked above) and aligned (u32 based).
-        let grid = unsafe { core::slice::from_raw_parts(base.add(area::GRID) as *const u16, area::GRID_CELLS) };
-        let font = unsafe {
-            core::slice::from_raw_parts(base.add(area::FONT) as *const u16, area::FONT_GLYPHS * area::FONT_ROWS)
+        let grid = unsafe {
+            core::slice::from_raw_parts(base.add(area::GRID) as *const u16, area::GRID_CELLS)
         };
-        let pairs = unsafe { core::slice::from_raw_parts(base.add(area::PAIRS_OFF) as *const u32, area::PAIRS) };
+        let font = unsafe {
+            core::slice::from_raw_parts(
+                base.add(area::FONT) as *const u16,
+                area::FONT_GLYPHS * area::FONT_ROWS,
+            )
+        };
+        let pairs = unsafe {
+            core::slice::from_raw_parts(base.add(area::PAIRS_OFF) as *const u32, area::PAIRS)
+        };
         let size = word(shared, area::GRID_SIZE_OFF);
         let cell = word(shared, area::CELL_OFF);
         let (cols, rows) = ((size & 0xffff) as usize, (size >> 16) as usize);
@@ -108,7 +115,8 @@ impl<'a> Screen<'a> {
             && cols * cw <= width
             && rows * ch <= height
             && cols * rows <= area::GRID_CELLS;
-        let text = (word(shared, area::OWNER_OFF) == 1 && fits).then_some(Text { cols, rows, cw, ch });
+        let text =
+            (word(shared, area::OWNER_OFF) == 1 && fits).then_some(Text { cols, rows, cw, ch });
         let cur = word(shared, area::CURSOR_OFF);
         let shape = word(shared, area::CURSOR_SHAPE_OFF);
         let cursor = (shape & area::CURSOR_SHOWN != 0).then_some(Cursor {
@@ -141,7 +149,9 @@ pub mod tests {
     }
     impl Fake {
         pub fn new() -> Fake {
-            Fake { words: vec![0; area::SHARED as usize / 4] }
+            Fake {
+                words: vec![0; area::SHARED as usize / 4],
+            }
         }
         pub fn set(&mut self, off: usize, v: u32) {
             self.words[off / 4] = v;
@@ -176,7 +186,15 @@ pub mod tests {
     fn a_grid_that_does_not_fit_is_ignored() {
         let mut f = Fake::new();
         f.text(80, 30, 8, 16);
-        assert_eq!(Screen::from_shared(&f.words, 640, 480).text, Some(Text { cols: 80, rows: 30, cw: 8, ch: 16 }));
+        assert_eq!(
+            Screen::from_shared(&f.words, 640, 480).text,
+            Some(Text {
+                cols: 80,
+                rows: 30,
+                cw: 8,
+                ch: 16
+            })
+        );
         f.text(81, 30, 8, 16);
         assert!(Screen::from_shared(&f.words, 640, 480).text.is_none());
         f.text(160, 90, 8, 8);

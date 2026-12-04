@@ -140,7 +140,10 @@ impl Server {
             if w.input_only {
                 return Err(err(BAD_MATCH, id));
             }
-            return Ok((w.pix.clone().unwrap_or_else(|| self.dummy.clone()), Some(id)));
+            return Ok((
+                w.pix.clone().unwrap_or_else(|| self.dummy.clone()),
+                Some(id),
+            ));
         }
         if let Some(p) = self.pixmaps.get(&id) {
             return Ok((p.clone(), None));
@@ -157,7 +160,11 @@ impl Server {
         let s = self.scale;
         let src = match gc.fill {
             1 => match &gc.tile {
-                Some(t) => Src::Tile { p: t.clone(), ox: gc.tsx * s, oy: gc.tsy * s },
+                Some(t) => Src::Tile {
+                    p: t.clone(),
+                    ox: gc.tsx * s,
+                    oy: gc.tsy * s,
+                },
                 None => Src::Solid(gc.fg),
             },
             2 | 3 => match &gc.stip {
@@ -173,18 +180,33 @@ impl Server {
             },
             _ => Src::Solid(gc.fg),
         };
-        Paint { func: gc.func, pm: gc.pm, src, clip: self.clip_of(gc) }
+        Paint {
+            func: gc.func,
+            pm: gc.pm,
+            src,
+            clip: self.clip_of(gc),
+        }
     }
 
     pub fn clip_of(&self, gc: &Gc) -> Clip {
         let s = self.scale;
         match &gc.clip {
             GcClip::None => Clip::default(),
-            GcClip::Mask(m) => Clip { rects: None, mask: Some((m.clone(), gc.cx * s, gc.cy * s)) },
+            GcClip::Mask(m) => Clip {
+                rects: None,
+                mask: Some((m.clone(), gc.cx * s, gc.cy * s)),
+            },
             GcClip::Rects(rs) => Clip {
                 rects: Some(
                     rs.iter()
-                        .map(|r| [(gc.cx + r[0]) * s, (gc.cy + r[1]) * s, (gc.cx + r[0] + r[2]) * s, (gc.cy + r[1] + r[3]) * s])
+                        .map(|r| {
+                            [
+                                (gc.cx + r[0]) * s,
+                                (gc.cy + r[1]) * s,
+                                (gc.cx + r[0] + r[2]) * s,
+                                (gc.cy + r[1] + r[3]) * s,
+                            ]
+                        })
                         .collect(),
                 ),
                 mask: None,
@@ -193,7 +215,13 @@ impl Server {
     }
 
     /// Paint spans onto drawable d through paint, and note the damage.
-    pub fn paint_spans(&mut self, pix: &PixRef, win: Option<u32>, mut paint: Paint, spans: &[(i32, i32, i32)]) {
+    pub fn paint_spans(
+        &mut self,
+        pix: &PixRef,
+        win: Option<u32>,
+        mut paint: Paint,
+        spans: &[(i32, i32, i32)],
+    ) {
         if spans.is_empty() {
             return;
         }
@@ -210,13 +238,27 @@ impl Server {
         match rq[0] {
             53 => {
                 need(rq, 16)?;
-                let (depth, pid, d, w, h) = (rq[1], g32(rq, 4), g32(rq, 8), g16(rq, 12) as i32, g16(rq, 14) as i32);
+                let (depth, pid, d, w, h) = (
+                    rq[1],
+                    g32(rq, 4),
+                    g32(rq, 8),
+                    g16(rq, 12) as i32,
+                    g16(rq, 14) as i32,
+                );
                 self.new_id(cid, pid)?;
-                self.drawable(d).or_else(|e| if self.wins.contains_key(&d) { Ok((self.dummy.clone(), None)) } else { Err(e) })?;
+                self.drawable(d).or_else(|e| {
+                    if self.wins.contains_key(&d) {
+                        Ok((self.dummy.clone(), None))
+                    } else {
+                        Err(e)
+                    }
+                })?;
                 if w == 0 || h == 0 {
                     return Err(err(BAD_VALUE, 0));
                 }
-                if !matches!(depth, 1 | 4 | 8 | 15 | 16 | 24 | 32) && depth != crate::visual::get().depth {
+                if !matches!(depth, 1 | 4 | 8 | 15 | 16 | 24 | 32)
+                    && depth != crate::visual::get().depth
+                {
                     return Err(err(BAD_VALUE, depth as u32));
                 }
                 self.pixmaps.insert(pid, Pix::new_ref(w, h, depth, s));
@@ -258,29 +300,75 @@ impl Server {
                 let (src, dst, mask) = (self.gc(g32(rq, 4))?, g32(rq, 8), g32(rq, 12));
                 let mut d = self.gc(dst)?;
                 let b = |bit: u32| mask & (1 << bit) != 0;
-                if b(0) { d.func = src.func }
-                if b(1) { d.pm = src.pm }
-                if b(2) { d.fg = src.fg }
-                if b(3) { d.bg = src.bg }
-                if b(4) { d.lw = src.lw }
-                if b(5) { d.ls = src.ls }
-                if b(6) { d.cap = src.cap }
-                if b(7) { d.join = src.join }
-                if b(8) { d.fill = src.fill }
-                if b(9) { d.rule = src.rule }
-                if b(10) { d.tile = src.tile.clone() }
-                if b(11) { d.stip = src.stip.clone() }
-                if b(12) { d.tsx = src.tsx }
-                if b(13) { d.tsy = src.tsy }
-                if b(14) { d.font = src.font }
-                if b(15) { d.subw = src.subw }
-                if b(16) { d.gexp = src.gexp }
-                if b(17) { d.cx = src.cx }
-                if b(18) { d.cy = src.cy }
-                if b(19) { d.clip = src.clip.clone() }
-                if b(20) { d.dash_off = src.dash_off }
-                if b(21) { d.dashes = src.dashes.clone() }
-                if b(22) { d.arc_mode = src.arc_mode }
+                if b(0) {
+                    d.func = src.func
+                }
+                if b(1) {
+                    d.pm = src.pm
+                }
+                if b(2) {
+                    d.fg = src.fg
+                }
+                if b(3) {
+                    d.bg = src.bg
+                }
+                if b(4) {
+                    d.lw = src.lw
+                }
+                if b(5) {
+                    d.ls = src.ls
+                }
+                if b(6) {
+                    d.cap = src.cap
+                }
+                if b(7) {
+                    d.join = src.join
+                }
+                if b(8) {
+                    d.fill = src.fill
+                }
+                if b(9) {
+                    d.rule = src.rule
+                }
+                if b(10) {
+                    d.tile = src.tile.clone()
+                }
+                if b(11) {
+                    d.stip = src.stip.clone()
+                }
+                if b(12) {
+                    d.tsx = src.tsx
+                }
+                if b(13) {
+                    d.tsy = src.tsy
+                }
+                if b(14) {
+                    d.font = src.font
+                }
+                if b(15) {
+                    d.subw = src.subw
+                }
+                if b(16) {
+                    d.gexp = src.gexp
+                }
+                if b(17) {
+                    d.cx = src.cx
+                }
+                if b(18) {
+                    d.cy = src.cy
+                }
+                if b(19) {
+                    d.clip = src.clip.clone()
+                }
+                if b(20) {
+                    d.dash_off = src.dash_off
+                }
+                if b(21) {
+                    d.dashes = src.dashes.clone()
+                }
+                if b(22) {
+                    d.arc_mode = src.arc_mode
+                }
                 self.gcs.insert(dst, d);
                 Ok(())
             }
@@ -307,7 +395,12 @@ impl Server {
                     (0..n)
                         .map(|i| {
                             let o = 12 + 8 * i;
-                            [gi16(rq, o), gi16(rq, o + 2), g16(rq, o + 4) as i32, g16(rq, o + 6) as i32]
+                            [
+                                gi16(rq, o),
+                                gi16(rq, o + 2),
+                                g16(rq, o + 4) as i32,
+                                g16(rq, o + 6) as i32,
+                            ]
                         })
                         .collect(),
                 );
@@ -410,7 +503,10 @@ impl Server {
                         // moving down, the lower parts first (one screen)
                         cs.sort_by_key(|c| if off.1 > 0 { -c[1] } else { c[1] });
                         for c in cs {
-                            let part = crate::region::isect(r, [c[0] - off.0, c[1] - off.1, c[2] - off.0, c[3] - off.1]);
+                            let part = crate::region::isect(
+                                r,
+                                [c[0] - off.0, c[1] - off.1, c[2] - off.0, c[3] - off.1],
+                            );
                             if crate::region::is_empty(part) {
                                 continue;
                             }
@@ -426,8 +522,16 @@ impl Server {
             let (ox, oy) = (dx * s - sx * s, dy * s - sy * s);
             if plane {
                 let mut paint = self.paint_of(&gc);
-                paint.src = Src::Stip { p: sp.clone(), ox: ox - sax, oy: oy - say, fg: gc.fg, bg: Some(gc.bg), plane: bitplane };
-                let spans: Vec<(i32, i32, i32)> = (y0 + oy..y1 + oy).map(|y| (y, x0 + ox, x1 + ox)).collect();
+                paint.src = Src::Stip {
+                    p: sp.clone(),
+                    ox: ox - sax,
+                    oy: oy - say,
+                    fg: gc.fg,
+                    bg: Some(gc.bg),
+                    plane: bitplane,
+                };
+                let spans: Vec<(i32, i32, i32)> =
+                    (y0 + oy..y1 + oy).map(|y| (y, x0 + ox, x1 + ox)).collect();
                 self.paint_spans(&dp, dwin, paint, &spans);
             } else {
                 // A snapshot of the source, as source and destination may
@@ -445,13 +549,24 @@ impl Server {
                         let p = sp.borrow();
                         let mut d = Vec::with_capacity(((x1 - x0) * (b1 - b0)) as usize);
                         for y in b0..b1 {
-                            p.d.read(((y + say) * p.pw + x0 + sax) as usize, (x1 - x0) as usize, &mut d);
+                            p.d.read(
+                                ((y + say) * p.pw + x0 + sax) as usize,
+                                (x1 - x0) as usize,
+                                &mut d,
+                            );
                         }
                         d
                     };
                     let mut paint = self.paint_of(&gc);
-                    paint.src = Src::Img { d: Rc::new(d), w: x1 - x0, h: b1 - b0, x0: x0 + ox, y0: b0 + oy };
-                    let spans: Vec<(i32, i32, i32)> = (b0 + oy..b1 + oy).map(|y| (y, x0 + ox, x1 + ox)).collect();
+                    paint.src = Src::Img {
+                        d: Rc::new(d),
+                        w: x1 - x0,
+                        h: b1 - b0,
+                        x0: x0 + ox,
+                        y0: b0 + oy,
+                    };
+                    let spans: Vec<(i32, i32, i32)> =
+                        (b0 + oy..b1 + oy).map(|y| (y, x0 + ox, x1 + ox)).collect();
                     self.paint_spans(&dp, dwin, paint, &spans);
                 }
             }
@@ -518,7 +633,15 @@ impl Server {
             66 => {
                 // PolySegment
                 let paths = (0..body.len() / 8)
-                    .map(|i| (vec![(shorts(8 * i), shorts(8 * i + 2)), (shorts(8 * i + 4), shorts(8 * i + 6))], false))
+                    .map(|i| {
+                        (
+                            vec![
+                                (shorts(8 * i), shorts(8 * i + 2)),
+                                (shorts(8 * i + 4), shorts(8 * i + 6)),
+                            ],
+                            false,
+                        )
+                    })
                     .collect();
                 return self.stroke_paths(&pix, win, &gc, paths);
             }
@@ -526,7 +649,12 @@ impl Server {
                 // PolyRectangle
                 let paths = (0..body.len() / 8)
                     .map(|i| {
-                        let (x, y, w, h) = (shorts(8 * i), shorts(8 * i + 2), g16(body, 8 * i + 4) as f64, g16(body, 8 * i + 6) as f64);
+                        let (x, y, w, h) = (
+                            shorts(8 * i),
+                            shorts(8 * i + 2),
+                            g16(body, 8 * i + 4) as f64,
+                            g16(body, 8 * i + 6) as f64,
+                        );
                         (vec![(x, y), (x + w, y), (x + w, y + h), (x, y + h)], true)
                     })
                     .collect();
@@ -538,24 +666,51 @@ impl Server {
                 let mut ring = Vec::new();
                 for i in 0..body.len() / 12 {
                     let o = 12 * i;
-                    let (x, y, w, h) = (shorts(o), shorts(o + 2), g16(body, o + 4) as f64, g16(body, o + 6) as f64);
+                    let (x, y, w, h) = (
+                        shorts(o),
+                        shorts(o + 2),
+                        g16(body, o + 4) as f64,
+                        g16(body, o + 6) as f64,
+                    );
                     let (a1, a2) = (gi16(body, o + 8), gi16(body, o + 10));
                     if a2.abs() >= 360 * 64 && gc.ls == 0 {
                         // a whole ellipse, solid: the filled one less the
                         // one inside it, in integers
                         let si = self.scale as i64;
-                        let (x, y, w, h) = (gi16(body, o) as i64, gi16(body, o + 2) as i64, g16(body, o + 4) as i64, g16(body, o + 6) as i64);
+                        let (x, y, w, h) = (
+                            gi16(body, o) as i64,
+                            gi16(body, o + 2) as i64,
+                            g16(body, o + 4) as i64,
+                            g16(body, o + 6) as i64,
+                        );
                         let lw = (gc.lw as i64).max(1);
                         let (a, b) = (lw / 2, lw - lw / 2);
                         ring_spans(
-                            [(x - a) * si, (y - a) * si, (w + 1 + 2 * a) * si, (h + 1 + 2 * a) * si],
-                            [(x + b) * si, (y + b) * si, (w + 1 - 2 * b) * si, (h + 1 - 2 * b) * si],
+                            [
+                                (x - a) * si,
+                                (y - a) * si,
+                                (w + 1 + 2 * a) * si,
+                                (h + 1 + 2 * a) * si,
+                            ],
+                            [
+                                (x + b) * si,
+                                (y + b) * si,
+                                (w + 1 - 2 * b) * si,
+                                (h + 1 - 2 * b) * si,
+                            ],
                             ph,
                             &mut ring,
                         );
                         continue;
                     }
-                    let pts = arc_points((x + w / 2.0) * s, (y + h / 2.0) * s, w / 2.0 * s, h / 2.0 * s, a1, a2);
+                    let pts = arc_points(
+                        (x + w / 2.0) * s,
+                        (y + h / 2.0) * s,
+                        w / 2.0 * s,
+                        h / 2.0 * s,
+                        a1,
+                        a2,
+                    );
                     // back to X pixels (stroke_paths scales); offset by half a pixel there
                     let pts: Vec<P> = pts.into_iter().map(|(px, py)| (px / s, py / s)).collect();
                     paths.push((pts, a2.abs() >= 360 * 64));
@@ -588,7 +743,12 @@ impl Server {
                 // PolyFillRectangle
                 let si = s as i32;
                 for i in 0..body.len() / 8 {
-                    let (x, y, w, h) = (gi16(body, 8 * i), gi16(body, 8 * i + 2), g16(body, 8 * i + 4) as i32, g16(body, 8 * i + 6) as i32);
+                    let (x, y, w, h) = (
+                        gi16(body, 8 * i),
+                        gi16(body, 8 * i + 2),
+                        g16(body, 8 * i + 4) as i32,
+                        g16(body, 8 * i + 6) as i32,
+                    );
                     let (ya, yb) = ((y * si).max(0), ((y + h) * si).min(ph));
                     let (xa, xb) = ((x * si).max(0), ((x + w) * si).min(pw));
                     if xa < xb {
@@ -603,7 +763,12 @@ impl Server {
                 let mut polys = Vec::new();
                 for i in 0..body.len() / 12 {
                     let o = 12 * i;
-                    let (x, y, w, h) = (shorts(o), shorts(o + 2), g16(body, o + 4) as f64, g16(body, o + 6) as f64);
+                    let (x, y, w, h) = (
+                        shorts(o),
+                        shorts(o + 2),
+                        g16(body, o + 4) as f64,
+                        g16(body, o + 6) as f64,
+                    );
                     let (a1, a2) = (gi16(body, o + 8), gi16(body, o + 10));
                     if a2.abs() >= 360 * 64 {
                         // a whole ellipse: a span a row, in integers
@@ -633,7 +798,13 @@ impl Server {
 
     /// Lines through paths of points (X pixels), in the GC's width, style,
     /// caps and joins; each pixel is painted once.
-    fn stroke_paths(&mut self, pix: &PixRef, win: Option<u32>, gc: &Gc, paths: Vec<(Vec<P>, bool)>) -> XRes {
+    fn stroke_paths(
+        &mut self,
+        pix: &PixRef,
+        win: Option<u32>,
+        gc: &Gc,
+        paths: Vec<(Vec<P>, bool)>,
+    ) -> XRes {
         let s = self.scale as f64;
         let (pw, ph) = {
             let p = pix.borrow();
@@ -652,7 +823,10 @@ impl Server {
         let mut on = Vec::new();
         let mut off = Vec::new();
         for (pts, closed) in paths {
-            let dev: Vec<P> = pts.iter().map(|&(x, y)| ((x + 0.5) * s, (y + 0.5) * s)).collect();
+            let dev: Vec<P> = pts
+                .iter()
+                .map(|&(x, y)| ((x + 0.5) * s, (y + 0.5) * s))
+                .collect();
             if gc.ls == 0 {
                 on.extend(stroke(&dev, closed, width, cap, gc.join));
             } else {
@@ -661,9 +835,18 @@ impl Server {
                     d.push(d[0]);
                 }
                 let dash: Vec<f64> = gc.dashes.iter().map(|&x| x as f64 * s).collect();
-                for (k, piece) in dash_pieces(&d, &dash, gc.dash_off as f64 * s).into_iter().enumerate() {
+                for (k, piece) in dash_pieces(&d, &dash, gc.dash_off as f64 * s)
+                    .into_iter()
+                    .enumerate()
+                {
                     let target = if k % 2 == 0 { &mut on } else { &mut off };
-                    target.extend(stroke(&piece, false, width, if gc.cap == 0 { 1 } else { gc.cap }, gc.join));
+                    target.extend(stroke(
+                        &piece,
+                        false,
+                        width,
+                        if gc.cap == 0 { 1 } else { gc.cap },
+                        gc.join,
+                    ));
                 }
             }
         }
@@ -683,7 +866,14 @@ impl Server {
     fn put_image(&mut self, rq: &[u8]) -> XRes {
         need(rq, 24)?;
         let (format, d, gcid) = (rq[1], g32(rq, 4), g32(rq, 8));
-        let (w, h, dx, dy, lpad, depth) = (g16(rq, 12) as i32, g16(rq, 14) as i32, gi16(rq, 16), gi16(rq, 18), rq[20] as i32, rq[21]);
+        let (w, h, dx, dy, lpad, depth) = (
+            g16(rq, 12) as i32,
+            g16(rq, 14) as i32,
+            gi16(rq, 16),
+            gi16(rq, 18),
+            rq[20] as i32,
+            rq[21],
+        );
         let (pix, win) = self.drawable(d)?;
         let gc = self.gc(gcid)?;
         let ddepth = pix.borrow().depth;
@@ -705,7 +895,16 @@ impl Server {
                     return Err(err(BAD_MATCH, 0));
                 }
                 // 8 bits a pixel for depths 2, 4 and 8, 16 for 15 and 16
-                pad4(w as usize * if depth > 16 { 4 } else if depth > 8 { 2 } else { 1 })
+                pad4(
+                    w as usize
+                        * if depth > 16 {
+                            4
+                        } else if depth > 8 {
+                            2
+                        } else {
+                            1
+                        },
+                )
             }
             _ => return Err(err(BAD_MATCH, 0)),
         };
@@ -717,7 +916,11 @@ impl Server {
                     let b = x + lpad as usize;
                     let bit = (row[b / 8] >> (b % 8) & 1) as u32;
                     if format == 0 {
-                        if bit != 0 { gc.fg } else { gc.bg }
+                        if bit != 0 {
+                            gc.fg
+                        } else {
+                            gc.bg
+                        }
                     } else {
                         bit
                     }
@@ -757,8 +960,16 @@ impl Server {
             }
             let mut paint = self.paint_of(&gc);
             let by = (dy + y) * s;
-            paint.src = Src::Img { d: Rc::new(img), w: iw, h: bh * s, x0: dx * s, y0: by };
-            let spans: Vec<(i32, i32, i32)> = (by.max(0)..(by + bh * s).min(ph)).map(|yy| (yy, x0, x1)).collect();
+            paint.src = Src::Img {
+                d: Rc::new(img),
+                w: iw,
+                h: bh * s,
+                x0: dx * s,
+                y0: by,
+            };
+            let spans: Vec<(i32, i32, i32)> = (by.max(0)..(by + bh * s).min(ph))
+                .map(|yy| (yy, x0, x1))
+                .collect();
             if !spans.is_empty() {
                 self.paint_spans(&pix, win, paint, &spans);
             }
@@ -770,7 +981,13 @@ impl Server {
     fn get_image(&mut self, cid: u32, rq: &[u8]) -> XRes {
         need(rq, 20)?;
         let (format, d) = (rq[1], g32(rq, 4));
-        let (x, y, w, h, pm) = (gi16(rq, 8), gi16(rq, 10), g16(rq, 12) as i32, g16(rq, 14) as i32, g32(rq, 16));
+        let (x, y, w, h, pm) = (
+            gi16(rq, 8),
+            gi16(rq, 10),
+            g16(rq, 12) as i32,
+            g16(rq, 14) as i32,
+            g32(rq, 16),
+        );
         let (pix, win) = self.drawable(d)?;
         {
             let p = pix.borrow();
@@ -780,7 +997,9 @@ impl Server {
         }
         // a window's pixels are on the screen where it can be seen
         let (src, ax, ay) = match win {
-            Some(wn) if !Rc::ptr_eq(&pix, &self.dummy) => self.win_source(wn).unwrap_or((pix.clone(), 0, 0)),
+            Some(wn) if !Rc::ptr_eq(&pix, &self.dummy) => {
+                self.win_source(wn).unwrap_or((pix.clone(), 0, 0))
+            }
             _ => (pix.clone(), 0, 0),
         };
         let p = pix.borrow();
@@ -865,10 +1084,19 @@ fn ring_spans(outer: [i64; 4], inner: [i64; 4], ph: i32, out: &mut Vec<(i32, i32
 /// Thin solid lines through paths of points (X pixels), Bresenham's, as
 /// device spans; each pixel once. A path's last point is left out with
 /// CapNotLast (`not_last`), as are the joins' (the next segment has them).
-fn thin_spans(paths: &[(Vec<P>, bool)], not_last: bool, scale: i32, pw: i32, ph: i32) -> Vec<(i32, i32, i32)> {
+fn thin_spans(
+    paths: &[(Vec<P>, bool)],
+    not_last: bool,
+    scale: i32,
+    pw: i32,
+    ph: i32,
+) -> Vec<(i32, i32, i32)> {
     let mut px: Vec<(i32, i32)> = Vec::new();
     for (pts, closed) in paths {
-        let ip: Vec<(i32, i32)> = pts.iter().map(|&(x, y)| (x.round() as i32, y.round() as i32)).collect();
+        let ip: Vec<(i32, i32)> = pts
+            .iter()
+            .map(|&(x, y)| (x.round() as i32, y.round() as i32))
+            .collect();
         if ip.is_empty() {
             continue;
         }
@@ -1050,10 +1278,21 @@ mod ellipse_tests {
     /// inside, give or take one at a span's end (a centre on the edge).
     #[test]
     fn spans_match_float() {
-        for (x, y, w, h) in [(10, 20, 9, 9), (0, 0, 1, 1), (-5, 3, 40, 17), (100, 50, 230, 170), (3, 4, 2, 30)] {
+        for (x, y, w, h) in [
+            (10, 20, 9, 9),
+            (0, 0, 1, 1),
+            (-5, 3, 40, 17),
+            (100, 50, 230, 170),
+            (3, 4, 2, 30),
+        ] {
             let mut v = Vec::new();
             super::ellipse_spans(x, y, w, h, 480, &mut v);
-            let (cx, cy, rx, ry) = (x as f64 + w as f64 / 2.0, y as f64 + h as f64 / 2.0, w as f64 / 2.0, h as f64 / 2.0);
+            let (cx, cy, rx, ry) = (
+                x as f64 + w as f64 / 2.0,
+                y as f64 + h as f64 / 2.0,
+                w as f64 / 2.0,
+                h as f64 / 2.0,
+            );
             for py in y.max(0)..y + h {
                 let yc = py as f64 + 0.5;
                 let inside: Vec<i64> = (x - 1..x + w + 1)
@@ -1067,9 +1306,15 @@ mod ellipse_tests {
                     (None, None) => {}
                     (Some(&a), Some(&(_, xa, xb))) => {
                         let b = *inside.last().unwrap() + 1;
-                        assert!((xa as i64 - a).abs() <= 1 && (xb as i64 - b).abs() <= 1, "box {x},{y} {w}x{h} row {py}: {xa}..{xb} vs {a}..{b}");
+                        assert!(
+                            (xa as i64 - a).abs() <= 1 && (xb as i64 - b).abs() <= 1,
+                            "box {x},{y} {w}x{h} row {py}: {xa}..{xb} vs {a}..{b}"
+                        );
                     }
-                    (a, g) => assert!(inside.len() <= 1, "box {x},{y} {w}x{h} row {py}: {g:?} vs {a:?}"),
+                    (a, g) => assert!(
+                        inside.len() <= 1,
+                        "box {x},{y} {w}x{h} row {py}: {g:?} vs {a:?}"
+                    ),
                 }
             }
         }

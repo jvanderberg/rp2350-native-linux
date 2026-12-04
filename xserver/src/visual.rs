@@ -29,17 +29,29 @@ static VISUAL: OnceLock<Visual> = OnceLock::new();
 
 /// The VGA text palette, in its attribute order (as the Linux console).
 const VGA16: [u32; 16] = [
-    0x000000, 0x0000aa, 0x00aa00, 0x00aaaa, 0xaa0000, 0xaa00aa, 0xaa5500, 0xaaaaaa,
-    0x555555, 0x5555ff, 0x55ff55, 0x55ffff, 0xff5555, 0xff55ff, 0xffff55, 0xffffff,
+    0x000000, 0x0000aa, 0x00aa00, 0x00aaaa, 0xaa0000, 0xaa00aa, 0xaa5500, 0xaaaaaa, 0x555555,
+    0x5555ff, 0x55ff55, 0x55ffff, 0xff5555, 0xff55ff, 0xffff55, 0xffffff,
 ];
 const GRAY4: [u32; 4] = [0x000000, 0x555555, 0xaaaaaa, 0xffffff];
 
 impl Visual {
     fn of(depth: u8) -> Option<Visual> {
         match depth {
-            24 => Some(Visual { depth, class: TRUE_COLOR, palette: Vec::new() }),
-            4 => Some(Visual { depth, class: STATIC_COLOR, palette: VGA16.to_vec() }),
-            2 => Some(Visual { depth, class: STATIC_GRAY, palette: GRAY4.to_vec() }),
+            24 => Some(Visual {
+                depth,
+                class: TRUE_COLOR,
+                palette: Vec::new(),
+            }),
+            4 => Some(Visual {
+                depth,
+                class: STATIC_COLOR,
+                palette: VGA16.to_vec(),
+            }),
+            2 => Some(Visual {
+                depth,
+                class: STATIC_GRAY,
+                palette: GRAY4.to_vec(),
+            }),
             _ => None,
         }
     }
@@ -112,7 +124,9 @@ impl Visual {
 /// Choose the screen's depth (2, 4 or 24); once, before anything asks.
 pub fn set(depth: u8) -> Result<(), String> {
     let v = Visual::of(depth).ok_or_else(|| format!("no visual of depth {depth} (2, 4 or 24)"))?;
-    VISUAL.set(v).map_err(|_| "the visual is already chosen".to_string())
+    VISUAL
+        .set(v)
+        .map_err(|_| "the visual is already chosen".to_string())
 }
 
 /// The screen's visual (TrueColor if none was chosen).

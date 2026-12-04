@@ -53,7 +53,15 @@ pub type Result<T> = core::result::Result<T, i32>;
 /// Arm EABI: svc 0 with the number in r7. r7 is the Thumb frame pointer, which
 /// asm! may not name, so the number goes in through another register.
 #[inline(always)]
-unsafe fn raw(nr: usize, a0: usize, a1: usize, a2: usize, a3: usize, a4: usize, a5: usize) -> isize {
+unsafe fn raw(
+    nr: usize,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+    a3: usize,
+    a4: usize,
+    a5: usize,
+) -> isize {
     let ret: isize;
     unsafe {
         asm!("mov {t}, r7", "mov r7, {n}", "svc 0", "mov r7, {t}",
@@ -66,7 +74,11 @@ unsafe fn raw(nr: usize, a0: usize, a1: usize, a2: usize, a3: usize, a4: usize, 
 }
 
 fn check(r: isize) -> Result<usize> {
-    if (-4095..0).contains(&r) { Err(-r as i32) } else { Ok(r as usize) }
+    if (-4095..0).contains(&r) {
+        Err(-r as i32)
+    } else {
+        Ok(r as usize)
+    }
 }
 
 macro_rules! sc {
@@ -253,7 +265,11 @@ pub fn poll_in(fd: i32, timeout_ms: i64) -> Result<bool> {
         events: i16,
         revents: i16,
     }
-    let mut pfd = PollFd { fd, events: POLLIN, revents: 0 };
+    let mut pfd = PollFd {
+        fd,
+        events: POLLIN,
+        revents: 0,
+    };
     let ts: [i64; 2] = [timeout_ms / 1000, (timeout_ms % 1000) * 1_000_000];
     loop {
         match sc!(PPOLL_TIME64, &mut pfd as *mut PollFd, 1, ts.as_ptr(), 0, 8) {

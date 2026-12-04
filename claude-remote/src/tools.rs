@@ -29,7 +29,11 @@ pub fn resolve(root: &str, p: Option<&str>) -> String {
         None | Some("") => return root.to_string(),
         Some(p) => p,
     };
-    let joined = if p.starts_with('/') { p.to_string() } else { format!("{root}/{p}") };
+    let joined = if p.starts_with('/') {
+        p.to_string()
+    } else {
+        format!("{root}/{p}")
+    };
     let mut parts: Vec<&str> = Vec::new();
     for seg in joined.split('/') {
         match seg {
@@ -45,7 +49,9 @@ pub fn resolve(root: &str, p: Option<&str>) -> String {
         out.push('/');
         out.push_str(s);
     }
-    if out.is_empty() { out.push('/') }
+    if out.is_empty() {
+        out.push('/')
+    }
     out
 }
 
@@ -54,14 +60,19 @@ fn shq(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
     out.push('\'');
     for c in s.chars() {
-        if c == '\'' { out.push_str("'\\''") } else { out.push(c) }
+        if c == '\'' {
+            out.push_str("'\\''")
+        } else {
+            out.push(c)
+        }
     }
     out.push('\'');
     out
 }
 
 fn read_bytes(path: &str) -> Result<Vec<u8>, String> {
-    let fd = sys::openat(path, sys::O_RDONLY | sys::O_CLOEXEC, 0).map_err(|e| oserr("cannot read", path, e))?;
+    let fd = sys::openat(path, sys::O_RDONLY | sys::O_CLOEXEC, 0)
+        .map_err(|e| oserr("cannot read", path, e))?;
     let mut data = Vec::new();
     let mut buf = [0u8; 4096];
     loop {
@@ -100,8 +111,12 @@ fn mkdirs(path: &str) {
 
 fn write_text(path: &str, data: &[u8]) -> Result<(), String> {
     mkdirs(path);
-    let fd = sys::openat(path, sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC | sys::O_CLOEXEC, 0o644)
-        .map_err(|e| oserr("cannot write", path, e))?;
+    let fd = sys::openat(
+        path,
+        sys::O_WRONLY | sys::O_CREAT | sys::O_TRUNC | sys::O_CLOEXEC,
+        0o644,
+    )
+    .map_err(|e| oserr("cannot write", path, e))?;
     let r = sys::write_all(fd, data);
     sys::close(fd);
     r.map_err(|e| oserr("cannot write", path, e))
@@ -116,7 +131,12 @@ pub fn run_shell(ctx: &Ctx, cmd: &str, timeout_s: i64) -> Result<(String, i32, b
     let arg0 = sys::cstr("sh");
     let dash_c = sys::cstr("-c");
     let script = sys::cstr(cmd);
-    let argv = [arg0.as_ptr(), dash_c.as_ptr(), script.as_ptr(), core::ptr::null()];
+    let argv = [
+        arg0.as_ptr(),
+        dash_c.as_ptr(),
+        script.as_ptr(),
+        core::ptr::null(),
+    ];
     let pid = sys::fork().map_err(|e| format!("fork: {}", sys::errno_text(e)))?;
     if pid == 0 {
         sys::setpgid(0, 0);
@@ -162,7 +182,11 @@ pub fn run_shell(ctx: &Ctx, cmd: &str, timeout_s: i64) -> Result<(String, i32, b
     }
     sys::close(rd);
     let status = sys::wait(pid);
-    let rc = if status & 0x7f == 0 { (status >> 8) & 0xff } else { 128 + (status & 0x7f) };
+    let rc = if status & 0x7f == 0 {
+        (status >> 8) & 0xff
+    } else {
+        128 + (status & 0x7f)
+    };
     let mut text = String::from_utf8_lossy(&out).into_owned();
     if total > MAX_OUT {
         text.push_str(&format!("\n...[output truncated at {MAX_OUT} bytes]"));
@@ -176,10 +200,18 @@ fn read_file(ctx: &Ctx, a: &Value) -> Out {
     let p = resolve(&ctx.root, a.str("path"));
     let text = read_text(&p)?;
     let body = text.strip_suffix('\n').unwrap_or(&text);
-    let lines: Vec<&str> = if text.is_empty() { Vec::new() } else { body.split('\n').collect() };
+    let lines: Vec<&str> = if text.is_empty() {
+        Vec::new()
+    } else {
+        body.split('\n').collect()
+    };
     let off = a.int("offset").unwrap_or(1).max(1) as usize;
     let lim = a.int("limit").unwrap_or(0);
-    let end = if lim <= 0 { lines.len() } else { lines.len().min(off - 1 + lim as usize) };
+    let end = if lim <= 0 {
+        lines.len()
+    } else {
+        lines.len().min(off - 1 + lim as usize)
+    };
     let mut out = String::new();
     let mut size = 0usize;
     let mut i = off.saturating_sub(1);
@@ -190,7 +222,11 @@ fn read_file(ctx: &Ctx, a: &Value) -> Out {
             if !out.is_empty() {
                 out.push('\n');
             }
-            out.push_str(&format!("...[truncated: {} more lines; use offset={}]", lines.len() - i, i + 1));
+            out.push_str(&format!(
+                "...[truncated: {} more lines; use offset={}]",
+                lines.len() - i,
+                i + 1
+            ));
             break;
         }
         if !out.is_empty() {
@@ -226,11 +262,20 @@ fn edit_file(ctx: &Ctx, a: &Value) -> Out {
     }
     let all = a.boolean("replace_all");
     if n > 1 && !all {
-        return Err(format!("old_string occurs {n} times in {p}; make it unique or set replace_all"));
+        return Err(format!(
+            "old_string occurs {n} times in {p}; make it unique or set replace_all"
+        ));
     }
-    let text = if all { text.replace(old, new) } else { text.replacen(old, new, 1) };
+    let text = if all {
+        text.replace(old, new)
+    } else {
+        text.replacen(old, new, 1)
+    };
     write_text(&p, text.as_bytes())?;
-    Ok(format!("replaced {n} occurrence{} in {p}", if n == 1 { "" } else { "s" }))
+    Ok(format!(
+        "replaced {n} occurrence{} in {p}",
+        if n == 1 { "" } else { "s" }
+    ))
 }
 
 fn list_dir(ctx: &Ctx, a: &Value) -> Out {
@@ -263,24 +308,47 @@ fn list_dir(ctx: &Ctx, a: &Value) -> Out {
 fn grep(ctx: &Ctx, a: &Value) -> Out {
     let p = resolve(&ctx.root, a.str("path"));
     let pattern = a.str("pattern").ok_or("pattern is required")?;
-    let flags = if a.boolean("ignore_case") { "-rni" } else { "-rn" };
+    let flags = if a.boolean("ignore_case") {
+        "-rni"
+    } else {
+        "-rn"
+    };
     // BusyBox grep has no --exclude-dir; drop .git hits afterwards.
-    let cmd = format!("grep {flags} -e {} {} 2>/dev/null | grep -v '/\\.git/' | head -n 500", shq(pattern), shq(&p));
+    let cmd = format!(
+        "grep {flags} -e {} {} 2>/dev/null | grep -v '/\\.git/' | head -n 500",
+        shq(pattern),
+        shq(&p)
+    );
     let (text, _, _) = run_shell(ctx, &cmd, 60)?;
-    Ok(if text.trim().is_empty() { "(no matches)".to_string() } else { text })
+    Ok(if text.trim().is_empty() {
+        "(no matches)".to_string()
+    } else {
+        text
+    })
 }
 
 fn find(ctx: &Ctx, a: &Value) -> Out {
     let p = resolve(&ctx.root, a.str("path"));
     let name = a.str("name").ok_or("name is required")?;
-    let cmd = format!("find {} -name .git -prune -o -name {} -print 2>/dev/null | head -n 500", shq(&p), shq(name));
+    let cmd = format!(
+        "find {} -name .git -prune -o -name {} -print 2>/dev/null | head -n 500",
+        shq(&p),
+        shq(name)
+    );
     let (text, _, _) = run_shell(ctx, &cmd, 60)?;
-    Ok(if text.trim().is_empty() { "(no matches)".to_string() } else { text })
+    Ok(if text.trim().is_empty() {
+        "(no matches)".to_string()
+    } else {
+        text
+    })
 }
 
 fn bash(ctx: &Ctx, a: &Value) -> Out {
     let cmd = a.str("command").ok_or("command is required")?;
-    let timeout = a.int("timeout").filter(|&t| t > 0).unwrap_or(DEFAULT_TIMEOUT);
+    let timeout = a
+        .int("timeout")
+        .filter(|&t| t > 0)
+        .unwrap_or(DEFAULT_TIMEOUT);
     let (mut text, rc, timed_out) = run_shell(ctx, cmd, timeout)?;
     if timed_out {
         text.push_str(&format!("\n[timed out after {timeout} s]"));
@@ -296,7 +364,11 @@ fn delete(ctx: &Ctx, a: &Value) -> Out {
     if p == ctx.root {
         return Err("refusing to delete the project root".to_string());
     }
-    let flags = if sys::is_dir(&p) { sys::AT_REMOVEDIR } else { 0 };
+    let flags = if sys::is_dir(&p) {
+        sys::AT_REMOVEDIR
+    } else {
+        0
+    };
     sys::unlink(&p, flags).map_err(|e| oserr("cannot delete", &p, e))?;
     Ok(format!("deleted {p}"))
 }

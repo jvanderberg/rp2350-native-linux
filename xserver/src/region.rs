@@ -6,7 +6,12 @@
 pub type R = [i32; 4];
 
 pub fn isect(a: R, b: R) -> R {
-    [a[0].max(b[0]), a[1].max(b[1]), a[2].min(b[2]), a[3].min(b[3])]
+    [
+        a[0].max(b[0]),
+        a[1].max(b[1]),
+        a[2].min(b[2]),
+        a[3].min(b[3]),
+    ]
 }
 
 pub fn is_empty(r: R) -> bool {
@@ -14,12 +19,17 @@ pub fn is_empty(r: R) -> bool {
 }
 
 pub fn shift(rs: &[R], dx: i32, dy: i32) -> Vec<R> {
-    rs.iter().map(|r| [r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy]).collect()
+    rs.iter()
+        .map(|r| [r[0] + dx, r[1] + dy, r[2] + dx, r[3] + dy])
+        .collect()
 }
 
 /// rs inside c.
 pub fn clip(rs: &[R], c: R) -> Vec<R> {
-    rs.iter().map(|&r| isect(r, c)).filter(|&r| !is_empty(r)).collect()
+    rs.iter()
+        .map(|&r| isect(r, c))
+        .filter(|&r| !is_empty(r))
+        .collect()
 }
 
 /// Where a and b both are.
@@ -51,7 +61,12 @@ pub fn minus(a: &[R], cuts: &[R]) -> Vec<R> {
                 continue;
             }
             // above, below, then left and right of the cut
-            for p in [[r[0], r[1], r[2], i[1]], [r[0], i[3], r[2], r[3]], [r[0], i[1], i[0], i[3]], [i[2], i[1], r[2], i[3]]] {
+            for p in [
+                [r[0], r[1], r[2], i[1]],
+                [r[0], i[3], r[2], r[3]],
+                [r[0], i[1], i[0], i[3]],
+                [i[2], i[1], r[2], i[3]],
+            ] {
                 if !is_empty(p) {
                     next.push(p);
                 }
@@ -64,7 +79,8 @@ pub fn minus(a: &[R], cuts: &[R]) -> Vec<R> {
 
 /// The rows rs cover, y0..y1 (empty: y0 >= y1).
 pub fn rows(rs: &[R]) -> (i32, i32) {
-    rs.iter().fold((i32::MAX, i32::MIN), |(a, b), r| (a.min(r[1]), b.max(r[3])))
+    rs.iter()
+        .fold((i32::MAX, i32::MIN), |(a, b), r| (a.min(r[1]), b.max(r[3])))
 }
 
 #[cfg(test)]
@@ -76,7 +92,9 @@ mod tests {
     }
 
     fn inside(rs: &[R], x: i32, y: i32) -> usize {
-        rs.iter().filter(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3]).count()
+        rs.iter()
+            .filter(|r| x >= r[0] && x < r[2] && y >= r[1] && y < r[3])
+            .count()
     }
 
     #[test]

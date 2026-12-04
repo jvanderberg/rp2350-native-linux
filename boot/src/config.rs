@@ -152,7 +152,11 @@ impl Config {
 
     /// The most the flash and PSRAM clock may be (`board::qmi_clkdiv`).
     pub fn qmi_max_hz(&self) -> u32 {
-        if self.qmi == QMI_REDUCED { 88_000_000 } else { 116_000_000 }
+        if self.qmi == QMI_REDUCED {
+            88_000_000
+        } else {
+            116_000_000
+        }
     }
 
     /// Board `b`'s defaults: its pins, stock clocks, no display, no network.
@@ -195,7 +199,11 @@ impl Config {
 
     /// The HDMI pairs' + pins (CK, D0, D1, D2).
     pub fn hdmi_pins(&self) -> [u8; 4] {
-        if self.hdmi == [0; 4] { glass::hstx::DVI_SOCK } else { self.hdmi }
+        if self.hdmi == [0; 4] {
+            glass::hstx::DVI_SOCK
+        } else {
+            self.hdmi
+        }
     }
 
     /// The system name (Linux's hostname).
@@ -328,7 +336,9 @@ impl Config {
         if self.countdown > COUNTDOWN_MAX {
             return Err("countdown is more than 60 s");
         }
-        if self.psram_cs != CS_AUTO && !(pins::CS1_PINS.contains(&self.psram_cs) && pins::exists(self.psram_cs)) {
+        if self.psram_cs != CS_AUTO
+            && !(pins::CS1_PINS.contains(&self.psram_cs) && pins::exists(self.psram_cs))
+        {
             return Err("PSRAM CS must be GP0, GP8, GP19 or GP47");
         }
         let used = self.used_pins();
@@ -367,7 +377,9 @@ impl Config {
         }
         match self.usb {
             USB_CONSOLE => {}
-            USB_KEYBOARD if self.display == 0 => return Err("a USB keyboard needs the HDMI display (it is the console then)"),
+            USB_KEYBOARD if self.display == 0 => {
+                return Err("a USB keyboard needs the HDMI display (it is the console then)");
+            }
             USB_KEYBOARD => {}
             _ => return Err("unknown USB port setting"),
         }
@@ -386,14 +398,24 @@ impl Config {
         if !self.sd.iter().all(|&p| pins::exists(p)) {
             return Err("an SD pin this chip doesn't have");
         }
-        if self.sd.iter().enumerate().any(|(i, p)| self.sd[..i].contains(p)) {
+        if self
+            .sd
+            .iter()
+            .enumerate()
+            .any(|(i, p)| self.sd[..i].contains(p))
+        {
             return Err("an SD pin is used twice");
         }
         let [miso, _, sck, mosi] = self.sd;
-        if pins::spi_role(miso) != SpiRole::Rx || pins::spi_role(sck) != SpiRole::Sck || pins::spi_role(mosi) != SpiRole::Tx {
+        if pins::spi_role(miso) != SpiRole::Rx
+            || pins::spi_role(sck) != SpiRole::Sck
+            || pins::spi_role(mosi) != SpiRole::Tx
+        {
             return Err("SD MISO, SCK, MOSI must be SPI RX, SCK, TX pins");
         }
-        if pins::spi_block(miso) != pins::spi_block(sck) || pins::spi_block(mosi) != pins::spi_block(sck) {
+        if pins::spi_block(miso) != pins::spi_block(sck)
+            || pins::spi_block(mosi) != pins::spi_block(sck)
+        {
             return Err("SD MISO, SCK and MOSI must be on the same SPI");
         }
         Ok(())
@@ -406,7 +428,11 @@ impl Config {
         if self.psram_cs != CS_AUTO {
             l.push(self.psram_cs, "PSRAM_CS");
         }
-        for (p, n) in self.sd.iter().zip(["SD_MISO", "SD_CS", "SD_SCK", "SD_MOSI"]) {
+        for (p, n) in self
+            .sd
+            .iter()
+            .zip(["SD_MISO", "SD_CS", "SD_SCK", "SD_MOSI"])
+        {
             l.push(*p, n);
         }
         for (p, n) in self.wifi.iter().zip(["WL_ON", "WL_D", "WL_CS", "WL_CLK"]) {
@@ -416,7 +442,12 @@ impl Config {
             l.push(p, n);
         }
         if self.display != 0 {
-            let names = [["HDMI_CK+", "HDMI_CK-"], ["HDMI_D0+", "HDMI_D0-"], ["HDMI_D1+", "HDMI_D1-"], ["HDMI_D2+", "HDMI_D2-"]];
+            let names = [
+                ["HDMI_CK+", "HDMI_CK-"],
+                ["HDMI_D0+", "HDMI_D0-"],
+                ["HDMI_D1+", "HDMI_D1-"],
+                ["HDMI_D2+", "HDMI_D2-"],
+            ];
             for (p, [np, nn]) in self.hdmi_pins().into_iter().zip(names) {
                 l.push(p, np);
                 l.push(glass::hstx::partner(p), nn);
@@ -434,7 +465,10 @@ pub mod heapless_pins {
     }
     impl List {
         pub const fn new() -> Self {
-            List { items: [(0, ""); 20], len: 0 }
+            List {
+                items: [(0, ""); 20],
+                len: 0,
+            }
         }
         pub fn push(&mut self, p: u8, n: &'static str) {
             if self.len < self.items.len() {
@@ -460,7 +494,11 @@ pub fn crc32(bytes: impl Iterator<Item = u8>) -> u32 {
     for b in bytes {
         crc ^= u32::from(b);
         for _ in 0..8 {
-            crc = if crc & 1 != 0 { (crc >> 1) ^ 0xedb8_8320 } else { crc >> 1 };
+            crc = if crc & 1 != 0 {
+                (crc >> 1) ^ 0xedb8_8320
+            } else {
+                crc >> 1
+            };
         }
     }
     !crc

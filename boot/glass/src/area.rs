@@ -145,7 +145,8 @@ pub const CELL_H_MAX: usize = FONT_ROWS;
 pub const PAIRS_OFF: usize = 0x8100;
 pub const PAIRS: usize = 256;
 
-const _: () = assert!(GRID + 2 * GRID_CELLS == FONT && FONT + 2 * FONT_GLYPHS * FONT_ROWS == PAIRS_OFF);
+const _: () =
+    assert!(GRID + 2 * GRID_CELLS == FONT && FONT + 2 * FONT_GLYPHS * FONT_ROWS == PAIRS_OFF);
 const _: () = assert!(PAIRS_OFF + 4 * PAIRS == SHARED as usize);
 
 // ---- core 1's part -----------------------------------------------------------------
@@ -187,13 +188,21 @@ pub const LUT: usize = STREAM + 0x3000;
 pub const LUT_WORDS: usize = 1024;
 
 const _: () = assert!(CORE1.is_multiple_of(4096) && CORE1 >= LINUX as usize && SHARED <= LINUX);
-const _: () = assert!(BLACK.is_multiple_of(32) && BLANK + 4 * crate::hstx::BLANK_WORDS * (BLANK_OFF_LINES + BLANK_ON_LINES) <= BLACK);
-const _: () = assert!(LINES + 2 * LINES_BYTES <= LUT && LUT + 4 * LUT_WORDS == STREAM + STREAM_BYTES);
+const _: () = assert!(
+    BLACK.is_multiple_of(32)
+        && BLANK + 4 * crate::hstx::BLANK_WORDS * (BLANK_OFF_LINES + BLANK_ON_LINES) <= BLACK
+);
+const _: () =
+    assert!(LINES + 2 * LINES_BYTES <= LUT && LUT + 4 * LUT_WORDS == STREAM + STREAM_BYTES);
 const _: () = assert!(4 * crate::fb::BLOCK_LINES * crate::fb::LINE_WORDS <= LINES_BYTES);
 const _: () = assert!(VTOR.is_multiple_of(512) && VTOR >= CORE1 && VTOR + 4 * VTOR_WORDS <= LIST);
 const _: () = assert!(LIST + 16 * LIST_MAX_BLOCKS <= BLANK);
 // aligned to its size where it is, for the DMA's read ring
-const _: () = assert!(WRAP + 4 <= STREAM && (BASE as usize + STREAM).is_multiple_of(STREAM_BYTES) && STREAM + STREAM_BYTES == SIZE as usize);
+const _: () = assert!(
+    WRAP + 4 <= STREAM
+        && (BASE as usize + STREAM).is_multiple_of(STREAM_BYTES)
+        && STREAM + STREAM_BYTES == SIZE as usize
+);
 
 #[cfg(test)]
 mod tests {
@@ -203,11 +212,19 @@ mod tests {
     #[test]
     fn every_mode_fits() {
         for m in &MODES {
-            assert!(usize::from(m.v.front.max(m.v.back)) <= BLANK_OFF_LINES, "{}", m.name);
+            assert!(
+                usize::from(m.v.front.max(m.v.back)) <= BLANK_OFF_LINES,
+                "{}",
+                m.name
+            );
             assert!(usize::from(m.v.sync) <= BLANK_ON_LINES, "{}", m.name);
             assert!(crate::list::blocks(m) <= LIST_MAX_BLOCKS, "{}", m.name);
             // a line of the narrowest cells fits the stream's ring
-            assert!(4 * crate::pio::max_line_words(m.width() / 4) <= STREAM_BYTES, "{}", m.name);
+            assert!(
+                4 * crate::pio::max_line_words(m.width() / 4) <= STREAM_BYTES,
+                "{}",
+                m.name
+            );
         }
     }
 }

@@ -34,7 +34,8 @@ use std::sync::{mpsc, Arc, Mutex};
 #[global_allocator]
 static HEAP: mem::Counting = mem::Counting;
 
-const USAGE: &str = "usage: crystalx [:N] [--glass [VT]] [--tcp [ADDR]] [--depth N] [--size WxH] [--verbose]
+const USAGE: &str =
+    "usage: crystalx [:N] [--glass [VT]] [--tcp [ADDR]] [--depth N] [--size WxH] [--verbose]
   :N              display number: the socket /tmp/.X11-unix/XN (default :0)
   --glass [VT]    show it on the glass display, as console VT (default: the
                   console stdin is), input from /dev/input; ends with its
@@ -65,7 +66,15 @@ fn die<T>(m: &str) -> T {
 }
 
 fn parse_args() -> Args {
-    let mut a = Args { display: 0, glass: None, once: false, tcp: None, size: (640, 480), verbose: false, trace: false };
+    let mut a = Args {
+        display: 0,
+        glass: None,
+        once: false,
+        tcp: None,
+        size: (640, 480),
+        verbose: false,
+        trace: false,
+    };
     let mut depth = 4;
     let v: Vec<String> = std::env::args().skip(1).collect();
     let mut i = 0;
@@ -82,12 +91,20 @@ fn parse_args() -> Args {
         match s {
             _ if s.starts_with(':') => a.display = s[1..].parse().unwrap_or_else(|_| die(USAGE)),
             "--glass" => {
-                a.glass = Some(next(&mut i).map(|x| x.parse().unwrap_or_else(|_| die(USAGE))).unwrap_or(0));
+                a.glass = Some(
+                    next(&mut i)
+                        .map(|x| x.parse().unwrap_or_else(|_| die(USAGE)))
+                        .unwrap_or(0),
+                );
                 a.once = true;
             }
             "--once" => a.once = true,
             "--tcp" => a.tcp = Some(next(&mut i).unwrap_or_else(|| "127.0.0.1".into())),
-            "--depth" => depth = next(&mut i).and_then(|x| x.parse::<u8>().ok()).unwrap_or_else(|| die(USAGE)),
+            "--depth" => {
+                depth = next(&mut i)
+                    .and_then(|x| x.parse::<u8>().ok())
+                    .unwrap_or_else(|| die(USAGE))
+            }
             "--size" => {
                 let t = next(&mut i).unwrap_or_default();
                 let p: Vec<i32> = t.split('x').filter_map(|x| x.parse().ok()).collect();
@@ -200,7 +217,11 @@ fn main() {
     let mut srv = Server::new(1, args.size, mm);
     if args.verbose {
         let (now, peak) = mem::usage();
-        eprintln!("crystalx: heap {} KiB at start (peak {} KiB)", now / 1024, peak / 1024);
+        eprintln!(
+            "crystalx: heap {} KiB at start (peak {} KiB)",
+            now / 1024,
+            peak / 1024
+        );
     }
     srv.verbose = args.verbose;
     srv.trace = args.trace;
@@ -223,10 +244,17 @@ fn main() {
             line.clear();
         }
     });
-    let mut board = Board { once: args.once, ..Board::default() };
+    let mut board = Board {
+        once: args.once,
+        ..Board::default()
+    };
     #[cfg(target_os = "linux")]
     if let Some(vt) = args.glass {
-        let vt = if vt == 0 { glass::stdin_vt().unwrap_or_else(|| die("crystalx: stdin isn't a console: --glass VT")) } else { vt };
+        let vt = if vt == 0 {
+            glass::stdin_vt().unwrap_or_else(|| die("crystalx: stdin isn't a console: --glass VT"))
+        } else {
+            vt
+        };
         glass::signals(notify.clone());
         match glass::Glass::open(vt, &mut srv) {
             Ok(g) => board.glass = Some(g),
@@ -293,7 +321,9 @@ fn main() {
 /// different).
 fn damage_check(c: &mut (Vec<u8>, u64), srv: &Server) {
     let scr = srv.screen.borrow();
-    let raster::Buf::Packed { bits, v, .. } = &scr.d else { return };
+    let raster::Buf::Packed { bits, v, .. } = &scr.d else {
+        return;
+    };
     let row = scr.pw as usize * *bits as usize / 8;
     c.1 += 1;
     if c.0.len() != v.len() {
@@ -306,9 +336,17 @@ fn damage_check(c: &mut (Vec<u8>, u64), srv: &Server) {
             c.0[a * row..b * row].copy_from_slice(&v[a * row..b * row]);
         }
     }
-    let bad: Vec<usize> = (0..scr.ph as usize).filter(|&y| c.0[y * row..(y + 1) * row] != v[y * row..(y + 1) * row]).collect();
+    let bad: Vec<usize> = (0..scr.ph as usize)
+        .filter(|&y| c.0[y * row..(y + 1) * row] != v[y * row..(y + 1) * row])
+        .collect();
     if !bad.is_empty() {
-        eprintln!("damage: loop {}: {} rows not noted, {}..{}", c.1, bad.len(), bad[0], bad[bad.len() - 1] + 1);
+        eprintln!(
+            "damage: loop {}: {} rows not noted, {}..{}",
+            c.1,
+            bad.len(),
+            bad[0],
+            bad[bad.len() - 1] + 1
+        );
         c.0.copy_from_slice(v);
     }
 }

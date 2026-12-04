@@ -163,7 +163,14 @@ pub fn black_line(width: usize, hdr: &[u32; crate::hstx::HEADER_WORDS], out: &mu
 impl Screen<'_> {
     /// Line `y` of a `width` x `height` screen as stream words into `out`.
     #[inline(always)]
-    pub fn stream_line(&self, width: usize, height: usize, y: usize, hdr: &[u32; crate::hstx::HEADER_WORDS], out: &mut Out) {
+    pub fn stream_line(
+        &self,
+        width: usize,
+        height: usize,
+        y: usize,
+        hdr: &[u32; crate::hstx::HEADER_WORDS],
+        out: &mut Out,
+    ) {
         let Some(t) = self.text else {
             header(hdr, out);
             pattern(width, height, y, out);
@@ -183,7 +190,11 @@ impl Screen<'_> {
         let (r, gl) = ((y - y0) / t.ch, (y - y0) % t.ch);
         let blink_on = (self.frames / 16) & 1 == 0;
         let cursor_col = match self.cursor {
-            Some(c) if blink_on && c.row == r && c.col < t.cols && (c.first..=c.last).contains(&gl) => c.col,
+            Some(c)
+                if blink_on && c.row == r && c.col < t.cols && (c.first..=c.last).contains(&gl) =>
+            {
+                c.col
+            }
             _ => usize::MAX,
         };
         let mut attr = usize::MAX;
@@ -343,7 +354,12 @@ mod tests {
 
     /// The picture a stream makes, as RGB565 per pixel, checking each line
     /// is the header and then exactly `width` pixels.
-    fn picture(sent: &[u32], width: usize, height: usize, hdr: &[u32; hstx::HEADER_WORDS]) -> Vec<u32> {
+    fn picture(
+        sent: &[u32],
+        width: usize,
+        height: usize,
+        hdr: &[u32; hstx::HEADER_WORDS],
+    ) -> Vec<u32> {
         let per = hstx::HEADER_WORDS + width / 2;
         assert_eq!(sent.len(), per * height);
         assert_eq!(hdr[hstx::HEADER_WORDS - 1], CMD_TMDS | width as u32);
@@ -359,14 +375,27 @@ mod tests {
         px
     }
 
-    fn stream(s: &Screen, width: usize, height: usize, hdr: &[u32; hstx::HEADER_WORDS]) -> Vec<u32> {
+    fn stream(
+        s: &Screen,
+        width: usize,
+        height: usize,
+        hdr: &[u32; hstx::HEADER_WORDS],
+    ) -> Vec<u32> {
         let mut buf = vec![0u32; 1 << 20];
-        let mut out = Out { buf: buf.as_mut_ptr(), mask: (1 << 20) - 1, pos: 0 };
+        let mut out = Out {
+            buf: buf.as_mut_ptr(),
+            mask: (1 << 20) - 1,
+            pos: 0,
+        };
         let cols = s.text.map_or(0, |t| t.cols);
         for y in 0..height {
             let p = out.pos;
             s.stream_line(width, height, y, hdr, &mut out);
-            let most = if s.text.is_some() { max_line_words(cols) } else { PATTERN_LINE_WORDS };
+            let most = if s.text.is_some() {
+                max_line_words(cols)
+            } else {
+                PATTERN_LINE_WORDS
+            };
             assert!(out.pos - p <= most, "line {y}: {} words", out.pos - p);
         }
         out.put(HALT);
@@ -390,17 +419,29 @@ mod tests {
                         if s.blank || x < x0 || x >= x0 + tw || y < y0 || y >= y0 + th {
                             0
                         } else {
-                            let (c, r, gx, gl) = ((x - x0) / t.cw, (y - y0) / t.ch, (x - x0) % t.cw, (y - y0) % t.ch);
+                            let (c, r, gx, gl) = (
+                                (x - x0) / t.cw,
+                                (y - y0) / t.ch,
+                                (x - x0) % t.cw,
+                                (y - y0) % t.ch,
+                            );
                             let cell = s.grid[r * t.cols + c];
                             let mut bits = s.font[usize::from(cell & 0xff) * area::FONT_ROWS + gl];
                             let blink_on = (s.frames / 16) & 1 == 0;
                             if let Some(k) = s.cursor {
-                                if blink_on && (k.col, k.row) == (c, r) && (k.first..=k.last).contains(&gl) {
+                                if blink_on
+                                    && (k.col, k.row) == (c, r)
+                                    && (k.first..=k.last).contains(&gl)
+                                {
                                     bits = !bits;
                                 }
                             }
                             let pair = s.pairs[usize::from(cell >> 8)];
-                            if bits & (0x8000 >> gx) != 0 { pair >> 16 } else { pair & 0xffff }
+                            if bits & (0x8000 >> gx) != 0 {
+                                pair >> 16
+                            } else {
+                                pair & 0xffff
+                            }
                         }
                     }
                 });
@@ -411,7 +452,10 @@ mod tests {
 
     /// The stream's picture equals the reference, colour for colour.
     fn same_as_reference(f: &Fake, width: usize, height: usize) {
-        let m = MODES.iter().find(|m| m.width() == width).unwrap_or(&MODES[0]);
+        let m = MODES
+            .iter()
+            .find(|m| m.width() == width)
+            .unwrap_or(&MODES[0]);
         let mut hdr = hstx::active_header(m);
         hdr[hstx::HEADER_WORDS - 1] = CMD_TMDS | width as u32;
         let s = Screen::from_shared(&f.words, width, height);
@@ -421,7 +465,13 @@ mod tests {
         let want = reference(&s, width, height);
         assert_eq!(got.len(), want.len());
         if let Some(i) = (0..got.len()).find(|&i| got[i] != want[i]) {
-            panic!("pixel ({}, {}): {:#06x}, the reference {:#06x}", i % width, i / width, got[i], want[i]);
+            panic!(
+                "pixel ({}, {}): {:#06x}, the reference {:#06x}",
+                i % width,
+                i / width,
+                got[i],
+                want[i]
+            );
         }
     }
 
@@ -444,7 +494,18 @@ mod tests {
 
     #[test]
     fn text_every_width_and_colour() {
-        for (cw, ch) in [(8, 16), (6, 10), (7, 14), (10, 18), (12, 22), (16, 32), (4, 6), (5, 8), (1, 8), (9, 16)] {
+        for (cw, ch) in [
+            (8, 16),
+            (6, 10),
+            (7, 14),
+            (10, 18),
+            (12, 22),
+            (16, 32),
+            (4, 6),
+            (5, 8),
+            (1, 8),
+            (9, 16),
+        ] {
             for (w, h) in [(640, 480), (1280, 720), (848, 480), (1024, 768)] {
                 let mut f = Fake::new();
                 let (cols, rows) = ((w - 10) / cw, (h - 7) / ch);
@@ -525,7 +586,11 @@ mod tests {
     #[test]
     fn the_ring_wraps() {
         let mut buf = vec![0u32; 8];
-        let mut out = Out { buf: buf.as_mut_ptr(), mask: 7, pos: 6 };
+        let mut out = Out {
+            buf: buf.as_mut_ptr(),
+            mask: 7,
+            pos: 6,
+        };
         for v in 1..=4 {
             out.put(v);
         }

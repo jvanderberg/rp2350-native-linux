@@ -54,7 +54,11 @@ unsafe fn raw(nr: usize, a: [usize; 6]) -> isize {
 
 fn sc(nr: usize, a: [usize; 6]) -> Result<usize, i32> {
     let r = unsafe { raw(nr, a) };
-    if (-4095..0).contains(&r) { Err(-r as i32) } else { Ok(r as usize) }
+    if (-4095..0).contains(&r) {
+        Err(-r as i32)
+    } else {
+        Ok(r as usize)
+    }
 }
 
 fn cstr(s: &str) -> Vec<u8> {
@@ -66,7 +70,10 @@ fn cstr(s: &str) -> Vec<u8> {
 
 pub fn write_all(fd: i32, mut data: &[u8]) -> Result<(), i32> {
     while !data.is_empty() {
-        match sc(nr::WRITE, [fd as usize, data.as_ptr() as usize, data.len(), 0, 0, 0]) {
+        match sc(
+            nr::WRITE,
+            [fd as usize, data.as_ptr() as usize, data.len(), 0, 0, 0],
+        ) {
             Ok(0) => return Err(5),
             Ok(n) => data = &data[n..],
             Err(EINTR) => {}
@@ -93,8 +100,18 @@ pub fn munmap(p: *mut u8, len: usize) {
 
 fn open(path: &str, flags: usize, mode: usize) -> Result<i32, i32> {
     let p = cstr(path);
-    sc(nr::OPENAT, [AT_FDCWD as usize, p.as_ptr() as usize, flags | O_CLOEXEC, mode, 0, 0])
-        .map(|fd| fd as i32)
+    sc(
+        nr::OPENAT,
+        [
+            AT_FDCWD as usize,
+            p.as_ptr() as usize,
+            flags | O_CLOEXEC,
+            mode,
+            0,
+            0,
+        ],
+    )
+    .map(|fd| fd as i32)
 }
 
 fn close(fd: i32) {
@@ -106,7 +123,17 @@ fn fd_size(fd: i32) -> Result<usize, i32> {
     const AT_EMPTY_PATH: usize = 0x1000;
     const STATX_SIZE: usize = 0x200;
     let mut buf = [0u64; 32];
-    sc(nr::STATX, [fd as usize, b"\0".as_ptr() as usize, AT_EMPTY_PATH, STATX_SIZE, buf.as_mut_ptr() as usize, 0])?;
+    sc(
+        nr::STATX,
+        [
+            fd as usize,
+            b"\0".as_ptr() as usize,
+            AT_EMPTY_PATH,
+            STATX_SIZE,
+            buf.as_mut_ptr() as usize,
+            0,
+        ],
+    )?;
     // stx_size is at byte 0x28
     Ok(buf[5] as usize)
 }
@@ -125,7 +152,14 @@ impl FileAt for Fd {
 
     fn read_at(&mut self, mut off: u64, mut buf: &mut [u8]) -> Result<(), Errno> {
         while !buf.is_empty() {
-            let a = [self.fd as usize, buf.as_mut_ptr() as usize, buf.len(), 0, off as usize, (off >> 32) as usize];
+            let a = [
+                self.fd as usize,
+                buf.as_mut_ptr() as usize,
+                buf.len(),
+                0,
+                off as usize,
+                (off >> 32) as usize,
+            ];
             match sc(nr::PREAD64, a) {
                 Ok(0) => return Err(EIO),
                 Ok(n) => {
@@ -160,7 +194,8 @@ fn read_fd(fd: i32) -> Result<Vec<u8>, i32> {
     v.try_reserve_exact(hint + 1).map_err(|_| ENOMEM.0)?;
     loop {
         if v.len() == v.capacity() {
-            v.try_reserve(v.capacity().max(4096)).map_err(|_| ENOMEM.0)?;
+            v.try_reserve(v.capacity().max(4096))
+                .map_err(|_| ENOMEM.0)?;
         }
         let room = v.capacity() - v.len();
         let at = unsafe { v.as_mut_ptr().add(v.len()) } as usize;
@@ -205,14 +240,21 @@ impl ArmSys {
         argp.push(core::ptr::null());
         let mut envp: Vec<*const u8> = Vec::new();
         for e in self.env() {
-            let replaced = env.iter().any(|(k, _)| e.len() > k.len() && e.starts_with(k.as_bytes()) && e[k.len()] == b'=');
+            let replaced = env.iter().any(|(k, _)| {
+                e.len() > k.len() && e.starts_with(k.as_bytes()) && e[k.len()] == b'='
+            });
             if !replaced {
                 envp.push(e.as_ptr());
             }
         }
         envp.extend(extra.iter().map(|e| e.as_ptr()));
         envp.push(core::ptr::null());
-        Ok(CArgv { args, _extra: extra, argp, envp })
+        Ok(CArgv {
+            args,
+            _extra: extra,
+            argp,
+            envp,
+        })
     }
 }
 
@@ -222,7 +264,12 @@ impl ArmSys {
 /// one asm block that touches no memory but `*err`, where a failed exec
 /// leaves its errno. Returns the child's pid. qemu-user turns this into a
 /// plain fork, where `*err` stays 0.
-unsafe fn vfork_exec(path: *const u8, argv: *const *const u8, envp: *const *const u8, err: *mut i32) -> isize {
+unsafe fn vfork_exec(
+    path: *const u8,
+    argv: *const *const u8,
+    envp: *const *const u8,
+    err: *mut i32,
+) -> isize {
     const FLAGS: usize = 0x100 | 0x4000 | 17; // CLONE_VM | CLONE_VFORK | SIGCHLD
     let ret: isize;
     unsafe {
@@ -261,7 +308,17 @@ fn wait(pid: i32) -> Result<i32, i32> {
     // siginfo_t: si_signo, si_errno, si_code, si_pid, si_uid, si_status, ...
     let mut info = [0i32; 32];
     loop {
-        match sc(nr::WAITID, [P_PID, pid as usize, info.as_mut_ptr() as usize, WEXITED, 0, 0]) {
+        match sc(
+            nr::WAITID,
+            [
+                P_PID,
+                pid as usize,
+                info.as_mut_ptr() as usize,
+                WEXITED,
+                0,
+                0,
+            ],
+        ) {
             Err(EINTR) => {}
             Err(e) => return Err(e),
             Ok(_) if info[2] == CLD_EXITED => return Ok(info[5] & 0xff),
@@ -343,7 +400,11 @@ impl Sys for ArmSys {
         r.map_err(Errno)
     }
 
-    fn write_file_with(&mut self, path: &str, f: &mut dyn FnMut(&mut dyn FnMut(&[u8]))) -> Result<(), Errno> {
+    fn write_file_with(
+        &mut self,
+        path: &str,
+        f: &mut dyn FnMut(&mut dyn FnMut(&[u8])),
+    ) -> Result<(), Errno> {
         let fd = open(path, O_WRONLY | O_CREAT | O_TRUNC, 0o644).map_err(Errno)?;
         // the pieces are small (a header field, padding) or big (a
         // section): the small ones through a page on the stack; the first
@@ -372,7 +433,10 @@ impl Sys for ArmSys {
 
     fn remove_file(&mut self, path: &str) -> Result<(), Errno> {
         let p = cstr(path);
-        match sc(nr::UNLINKAT, [AT_FDCWD as usize, p.as_ptr() as usize, 0, 0, 0, 0]) {
+        match sc(
+            nr::UNLINKAT,
+            [AT_FDCWD as usize, p.as_ptr() as usize, 0, 0, 0, 0],
+        ) {
             Ok(_) | Err(2) => Ok(()),
             Err(e) => Err(Errno(e)),
         }
@@ -381,7 +445,18 @@ impl Sys for ArmSys {
     fn exe_path(&mut self) -> Option<String> {
         let mut buf = [0u8; 256];
         let p = b"/proc/self/exe\0";
-        let n = sc(nr::READLINKAT, [AT_FDCWD as usize, p.as_ptr() as usize, buf.as_mut_ptr() as usize, buf.len(), 0, 0]).ok()?;
+        let n = sc(
+            nr::READLINKAT,
+            [
+                AT_FDCWD as usize,
+                p.as_ptr() as usize,
+                buf.as_mut_ptr() as usize,
+                buf.len(),
+                0,
+                0,
+            ],
+        )
+        .ok()?;
         if n == 0 || n >= buf.len() {
             return None;
         }
@@ -396,7 +471,10 @@ impl Sys for ArmSys {
     /// small RAM disk.
     fn default_scratch_dir(&mut self) -> Option<String> {
         let m = self.read_file("/proc/mounts").ok()?;
-        if !m.split(|&b| b == b'\n').any(|l| l.split(|&b| b == b' ').nth(1) == Some(b"/mnt/sd")) {
+        if !m
+            .split(|&b| b == b'\n')
+            .any(|l| l.split(|&b| b == b' ').nth(1) == Some(b"/mnt/sd"))
+        {
             return None;
         }
         let d = "/mnt/sd/.tinyrust-tmp";
@@ -406,7 +484,10 @@ impl Sys for ArmSys {
 
     fn mkdir(&mut self, path: &str) -> Result<(), Errno> {
         let p = cstr(path);
-        match sc(nr::MKDIRAT, [AT_FDCWD as usize, p.as_ptr() as usize, 0o755, 0, 0, 0]) {
+        match sc(
+            nr::MKDIRAT,
+            [AT_FDCWD as usize, p.as_ptr() as usize, 0o755, 0, 0, 0],
+        ) {
             Ok(_) | Err(17) => Ok(()),
             Err(e) => Err(Errno(e)),
         }
@@ -433,7 +514,14 @@ impl Sys for ArmSys {
     fn spawn_wait(&mut self, argv: &[&str], env: &[(&str, &str)]) -> Result<i32, Errno> {
         let c = self.c_argv(argv, env)?;
         let mut err = 0i32;
-        let pid = unsafe { vfork_exec(c.args[0].as_ptr(), c.argp.as_ptr(), c.envp.as_ptr(), &mut err) };
+        let pid = unsafe {
+            vfork_exec(
+                c.args[0].as_ptr(),
+                c.argp.as_ptr(),
+                c.envp.as_ptr(),
+                &mut err,
+            )
+        };
         if (-4095..0).contains(&pid) {
             return Err(Errno(-pid as i32));
         }
@@ -446,7 +534,17 @@ impl Sys for ArmSys {
 
     fn exec(&mut self, argv: &[&str], env: &[(&str, &str)]) -> Errno {
         match self.c_argv(argv, env) {
-            Ok(c) => match sc(nr::EXECVE, [c.args[0].as_ptr() as usize, c.argp.as_ptr() as usize, c.envp.as_ptr() as usize, 0, 0, 0]) {
+            Ok(c) => match sc(
+                nr::EXECVE,
+                [
+                    c.args[0].as_ptr() as usize,
+                    c.argp.as_ptr() as usize,
+                    c.envp.as_ptr() as usize,
+                    0,
+                    0,
+                    0,
+                ],
+            ) {
                 Err(e) => Errno(e),
                 Ok(_) => EINVAL,
             },
@@ -465,7 +563,10 @@ impl Sys for ArmSys {
 
     fn now_us(&mut self) -> u64 {
         let mut ts = [0i64; 2];
-        let _ = sc(nr::CLOCK_GETTIME64, [1, ts.as_mut_ptr() as usize, 0, 0, 0, 0]);
+        let _ = sc(
+            nr::CLOCK_GETTIME64,
+            [1, ts.as_mut_ptr() as usize, 0, 0, 0, 0],
+        );
         (ts[0] * 1_000_000 + ts[1] / 1000) as u64
     }
 

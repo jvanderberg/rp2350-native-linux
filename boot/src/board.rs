@@ -55,12 +55,54 @@ pub struct CpuPreset {
 /// on the board (docs/boot-and-io.md, "CPU speed"). The last is the HDMI
 /// display's (glass::mode::MODES), five times its pixel clocks.
 pub const CPU_PRESETS: [CpuPreset; 6] = [
-    CpuPreset { khz: 150_000, vsel: 0b01011, mv: 1100, vco_mhz: 1500, pd1: 5, pd2: 2 },
-    CpuPreset { khz: 200_000, vsel: 0b01011, mv: 1100, vco_mhz: 1200, pd1: 6, pd2: 1 },
-    CpuPreset { khz: 250_000, vsel: 0b01100, mv: 1150, vco_mhz: 1500, pd1: 6, pd2: 1 },
-    CpuPreset { khz: 300_000, vsel: 0b01100, mv: 1150, vco_mhz: 1500, pd1: 5, pd2: 1 },
-    CpuPreset { khz: 348_000, vsel: 0b01111, mv: 1300, vco_mhz: 1044, pd1: 3, pd2: 1 },
-    CpuPreset { khz: 336_000, vsel: 0b01101, mv: 1200, vco_mhz: 1344, pd1: 4, pd2: 1 },
+    CpuPreset {
+        khz: 150_000,
+        vsel: 0b01011,
+        mv: 1100,
+        vco_mhz: 1500,
+        pd1: 5,
+        pd2: 2,
+    },
+    CpuPreset {
+        khz: 200_000,
+        vsel: 0b01011,
+        mv: 1100,
+        vco_mhz: 1200,
+        pd1: 6,
+        pd2: 1,
+    },
+    CpuPreset {
+        khz: 250_000,
+        vsel: 0b01100,
+        mv: 1150,
+        vco_mhz: 1500,
+        pd1: 6,
+        pd2: 1,
+    },
+    CpuPreset {
+        khz: 300_000,
+        vsel: 0b01100,
+        mv: 1150,
+        vco_mhz: 1500,
+        pd1: 5,
+        pd2: 1,
+    },
+    CpuPreset {
+        khz: 348_000,
+        vsel: 0b01111,
+        mv: 1300,
+        vco_mhz: 1044,
+        pd1: 3,
+        pd2: 1,
+    },
+    CpuPreset {
+        khz: 336_000,
+        vsel: 0b01101,
+        mv: 1200,
+        vco_mhz: 1344,
+        pd1: 4,
+        pd2: 1,
+    },
 ];
 /// `CPU_PRESETS` indices, slowest first.
 pub const ORDER: [u8; 6] = [0, 1, 2, 3, 5, 4];
@@ -70,7 +112,9 @@ const _: () = {
     let mut i = 0;
     while i < CPU_PRESETS.len() {
         let p = CPU_PRESETS[i];
-        assert!(p.vco_mhz.is_multiple_of(12) && p.vco_mhz * 1000 / p.pd1 as u32 / p.pd2 as u32 == p.khz);
+        assert!(
+            p.vco_mhz.is_multiple_of(12) && p.vco_mhz * 1000 / p.pd1 as u32 / p.pd2 as u32 == p.khz
+        );
         assert!(p.vco_mhz >= 750 && p.vco_mhz <= 1600 && p.pd1 >= p.pd2 && p.vsel <= 0b01111);
         assert!(p.mv == 550 + 50 * p.vsel);
         if i > 0 {
@@ -198,9 +242,7 @@ fn wr(addr: usize, v: u32) {
 #[inline(always)]
 fn barrier() {
     // SAFETY: memory ordering barriers only.
-    unsafe {
-        asm!("dsb sy", "isb sy")
-    };
+    unsafe { asm!("dsb sy", "isb sy") };
 }
 
 #[inline(always)]
@@ -297,7 +339,9 @@ const M0_TIMING_SLOW: u32 = 0x4000_6204;
 /// (docs/performance.md, "Flash").
 fn m0_timing_fast(sys_hz: u32, max_hz: u32) -> u32 {
     let clkdiv = qmi_clkdiv(sys_hz, max_hz);
-    let rxdelay = (sys_hz / 1_000_000 * 114).div_ceil(10_000).min(2 * clkdiv - 1);
+    let rxdelay = (sys_hz / 1_000_000 * 114)
+        .div_ceil(10_000)
+        .min(2 * clkdiv - 1);
     1 << 30 | 6 << 12 | rxdelay << 8 | clkdiv
 }
 
@@ -360,10 +404,22 @@ pub fn init_clocks(
         post_div1: cpu.pd1,
         post_div2: cpu.pd2,
     };
-    let pll_sys = setup_pll_blocking(pll_sys, xosc.operating_frequency(), pll, &mut clocks, resets).unwrap();
-    let pll_usb =
-        setup_pll_blocking(pll_usb, xosc.operating_frequency(), PLL_USB_48MHZ, &mut clocks, resets)
-            .unwrap();
+    let pll_sys = setup_pll_blocking(
+        pll_sys,
+        xosc.operating_frequency(),
+        pll,
+        &mut clocks,
+        resets,
+    )
+    .unwrap();
+    let pll_usb = setup_pll_blocking(
+        pll_usb,
+        xosc.operating_frequency(),
+        PLL_USB_48MHZ,
+        &mut clocks,
+        resets,
+    )
+    .unwrap();
     clocks.init_default(&xosc, &pll_sys, &pll_usb).unwrap();
     flash_timing(m0_timing_fast(cpu.khz * 1000, qmi_max_hz));
     clocks
@@ -414,9 +470,17 @@ pub fn psram_probe(cs: u8, sys_hz: u32) -> Option<[u8; 8]> {
 /// Bring up the PSRAM with its chip select on `cs`, or on the first of
 /// `candidates` that answers if `cs` is None, and map it writable at
 /// 0x11000000 (cached) / `PSRAM_UNCACHED`, its SCK at most `qmi_max_hz`.
-pub fn psram_init(cs: Option<u8>, candidates: &[u8], sys_hz: u32, qmi_max_hz: u32) -> Result<Psram, PsramError> {
+pub fn psram_init(
+    cs: Option<u8>,
+    candidates: &[u8],
+    sys_hz: u32,
+    qmi_max_hz: u32,
+) -> Result<Psram, PsramError> {
     let tries = cs.as_ref().map(core::slice::from_ref).unwrap_or(candidates);
-    let Some((cs, id)) = tries.iter().find_map(|&p| psram_probe(p, sys_hz).map(|id| (p, id))) else {
+    let Some((cs, id)) = tries
+        .iter()
+        .find_map(|&p| psram_probe(p, sys_hz).map(|id| (p, id)))
+    else {
         return Err(PsramError::NotFound);
     };
     let csr_clkdiv = sys_hz.div_ceil(PSRAM_MAX_CSR_CLK);
@@ -426,9 +490,17 @@ pub fn psram_init(cs: Option<u8>, candidates: &[u8], sys_hz: u32, qmi_max_hz: u3
     let max_select = ((8_000_000_000u64 >> 6) / period_fs) as u32;
     let min_deselect = 18_000_000u64.div_ceil(period_fs) as u32;
     let rxdelay = 1 + if sys_hz > 150_000_000 { clkdiv } else { 1 };
-    let timing = 1 << 30 | 2 << 28 | 3 << 23 | max_select << 17 | min_deselect << 12 | rxdelay << 8 | clkdiv;
+    let timing =
+        1 << 30 | 2 << 28 | 3 << 23 | max_select << 17 | min_deselect << 12 | rxdelay << 8 | clkdiv;
     psram_qmi_setup(csr_clkdiv, timing);
-    Ok(Psram { cs, id, size: detect_size(), clkdiv, sck_hz: sys_hz / clkdiv, timing: rd(M1_TIMING) })
+    Ok(Psram {
+        cs,
+        id,
+        size: detect_size(),
+        clkdiv,
+        sck_hz: sys_hz / clkdiv,
+        timing: rd(M1_TIMING),
+    })
 }
 
 /// The PSRAM's uncached, untranslated alias: the device's addresses
@@ -497,7 +569,10 @@ pub const BOOTSEL_MAGIC: u32 = 0xb007_5e1c;
 /// Reboot into the bootrom's USB BOOTSEL mode (picotool / mass storage).
 pub fn reboot_to_bootsel() -> ! {
     hal::reboot::reboot(
-        hal::reboot::RebootKind::BootSel { picoboot_disabled: false, msd_disabled: false },
+        hal::reboot::RebootKind::BootSel {
+            picoboot_disabled: false,
+            msd_disabled: false,
+        },
         hal::reboot::RebootArch::Arm,
     )
 }

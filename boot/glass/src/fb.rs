@@ -62,7 +62,10 @@ impl Format {
         if w & !0x1ff != 0 || (depth != 2 && depth != 4) {
             return None;
         }
-        Some(Format { depth, small: w & 0x100 != 0 })
+        Some(Format {
+            depth,
+            small: w & 0x100 != 0,
+        })
     }
     pub const fn word(self) -> u32 {
         self.depth as u32 | (self.small as u32) << 8
@@ -108,7 +111,9 @@ impl Format {
     /// fits the area.
     #[inline(always)]
     pub const fn fits(self, m: &Mode) -> bool {
-        m.width() >= SHOWN_WIDTH && m.height() >= self.shown_height() && blocks(m, self) <= area::LIST_MAX_BLOCKS
+        m.width() >= SHOWN_WIDTH
+            && m.height() >= self.shown_height()
+            && blocks(m, self) <= area::LIST_MAX_BLOCKS
     }
 }
 
@@ -158,7 +163,14 @@ pub const fn buffer(lines: u32, k: usize) -> u32 {
 /// # Safety
 /// `out` holds `blocks(m, f)` blocks.
 #[inline(always)]
-pub unsafe fn build_active(m: &Mode, f: Format, a: &Addrs, black: u32, lines: u32, out: *mut [u32; 4]) {
+pub unsafe fn build_active(
+    m: &Mode,
+    f: Format,
+    a: &Addrs,
+    black: u32,
+    lines: u32,
+    out: *mut [u32; 4],
+) {
     let fifo = a.hstx_fifo;
     let (top, bottom) = borders(m, f);
     // the black line over and over: a read ring of its 32 bytes
@@ -173,7 +185,15 @@ pub unsafe fn build_active(m: &Mode, f: Format, a: &Addrs, black: u32, lines: u3
         put(&mut b, [border, black, fifo, (top * BLACK_WORDS) as u32]);
     }
     for k in 0..picture_blocks(f) {
-        put(&mut b, [DATA, buffer(lines, k), fifo, (BLOCK_LINES * LINE_WORDS) as u32]);
+        put(
+            &mut b,
+            [
+                DATA,
+                buffer(lines, k),
+                fifo,
+                (BLOCK_LINES * LINE_WORDS) as u32,
+            ],
+        );
     }
     if bottom > 0 {
         put(&mut b, [border, black, fifo, (bottom * BLACK_WORDS) as u32]);
@@ -185,13 +205,26 @@ pub unsafe fn build_active(m: &Mode, f: Format, a: &Addrs, black: u32, lines: u3
 #[inline(always)]
 pub const fn black_line(m: &Mode) -> [u32; BLACK_WORDS] {
     let h = hstx::active_header(m);
-    [h[0], h[1], h[2], h[3], h[4], h[5], CMD_TMDS_REPEAT | m.width() as u32, 0]
+    [
+        h[0],
+        h[1],
+        h[2],
+        h[3],
+        h[4],
+        h[5],
+        CMD_TMDS_REPEAT | m.width() as u32,
+        0,
+    ]
 }
 
 /// A border of `n` black pixels: two words.
 #[inline(always)]
 const fn border(n: usize) -> [u32; 2] {
-    if n == 0 { [CMD_NOP, CMD_NOP] } else { [CMD_TMDS_REPEAT | n as u32, 0] }
+    if n == 0 {
+        [CMD_NOP, CMD_NOP]
+    } else {
+        [CMD_TMDS_REPEAT | n as u32, 0]
+    }
 }
 
 /// What every line of mode `m` has around its pixels: the first
@@ -201,7 +234,20 @@ pub const fn line_frame(m: &Mode) -> ([u32; PIXELS_AT], [u32; 2]) {
     let h = hstx::active_header(m);
     let left = (m.width() - SHOWN_WIDTH) / 2;
     let (l, r) = (border(left), border(m.width() - SHOWN_WIDTH - left));
-    ([h[0], h[1], h[2], h[3], h[4], h[5], l[0], l[1], CMD_TMDS | SHOWN_WIDTH as u32], r)
+    (
+        [
+            h[0],
+            h[1],
+            h[2],
+            h[3],
+            h[4],
+            h[5],
+            l[0],
+            l[1],
+            CMD_TMDS | SHOWN_WIDTH as u32,
+        ],
+        r,
+    )
 }
 
 /// The table of what each byte makes: `words_per_byte` pixel words for
@@ -236,7 +282,12 @@ pub unsafe fn lut(f: Format, pal: impl Fn(usize) -> u32, out: *mut u32) {
 /// `src` holds `stride` bytes (a multiple of 4) and `out` `stride * K`
 /// words; `lut` holds `256 * K`.
 #[inline(always)]
-pub unsafe fn pixels<const K: usize>(src: *const u32, stride: usize, lut: *const u32, out: *mut u32) {
+pub unsafe fn pixels<const K: usize>(
+    src: *const u32,
+    stride: usize,
+    lut: *const u32,
+    out: *mut u32,
+) {
     let mut o = out;
     for i in 0..stride / 4 {
         // SAFETY: the caller's.
@@ -259,7 +310,11 @@ pub unsafe fn pixels<const K: usize>(src: *const u32, stride: usize, lut: *const
 #[inline(always)]
 pub const fn show_at(f: Format, at: u32) -> usize {
     let at = at as usize;
-    if at % 4 == 0 && at <= area::FB_MAX - f.bytes() { at } else { 0 }
+    if at % 4 == 0 && at <= area::FB_MAX - f.bytes() {
+        at
+    } else {
+        0
+    }
 }
 
 /// Where the pointer is and how it looks, as core 1 took it at a frame's
@@ -276,13 +331,23 @@ pub struct Pointer {
 }
 
 impl Pointer {
-    pub const NONE: Pointer = Pointer { x: 0, y: 0, flags: 0, colours: 0 };
+    pub const NONE: Pointer = Pointer {
+        x: 0,
+        y: 0,
+        flags: 0,
+        colours: 0,
+    };
 
     /// From the header's words: where (x | y << 16, i16s), the flags and
     /// the colours.
     #[inline(always)]
     pub const fn from_words(at: u32, flags: u32, colours: u32) -> Pointer {
-        Pointer { x: at as u16 as i16, y: (at >> 16) as u16 as i16, flags, colours }
+        Pointer {
+            x: at as u16 as i16,
+            y: (at >> 16) as u16 as i16,
+            flags,
+            colours,
+        }
     }
 }
 
@@ -313,10 +378,18 @@ pub unsafe fn pointer_over(f: Format, p: Pointer, rows: *const u32, y: usize, ou
         if fx < 0 || fx >= w {
             continue;
         }
-        let c = if v == 1 { p.colours & 0xffff } else { p.colours >> 16 };
+        let c = if v == 1 {
+            p.colours & 0xffff
+        } else {
+            p.colours >> 16
+        };
         // a word is two pixels on the screen: one doubled pixel, or half of
         // two
-        let (word, mask, v) = if f.small { (fx, !0, c * 0x1_0001) } else { (fx >> 1, 0xffff << (fx & 1) * 16, c << (fx & 1) * 16) };
+        let (word, mask, v) = if f.small {
+            (fx, !0, c * 0x1_0001)
+        } else {
+            (fx >> 1, 0xffff << (fx & 1) * 16, c << (fx & 1) * 16)
+        };
         // SAFETY: fx < the width, so its word is in `out` (the caller's).
         unsafe {
             let o = out.add(word as usize);
@@ -354,10 +427,22 @@ mod tests {
     use std::vec::Vec;
 
     const FORMATS: [Format; 4] = [
-        Format { depth: 4, small: false },
-        Format { depth: 2, small: false },
-        Format { depth: 4, small: true },
-        Format { depth: 2, small: true },
+        Format {
+            depth: 4,
+            small: false,
+        },
+        Format {
+            depth: 2,
+            small: false,
+        },
+        Format {
+            depth: 4,
+            small: true,
+        },
+        Format {
+            depth: 2,
+            small: true,
+        },
     ];
 
     #[test]
@@ -474,10 +559,12 @@ mod tests {
                     assert_eq!(b[0] & IRQ_QUIET != 0, k == lst.len() - 1);
                 }
                 for l in 0..area::BLANK_OFF_LINES {
-                    words[area::BLANK / 4 + l * 7..][..7].copy_from_slice(&hstx::blank_line(m, false));
+                    words[area::BLANK / 4 + l * 7..][..7]
+                        .copy_from_slice(&hstx::blank_line(m, false));
                 }
                 for l in 0..area::BLANK_ON_LINES {
-                    words[area::BLANK / 4 + (area::BLANK_OFF_LINES + l) * 7..][..7].copy_from_slice(&hstx::blank_line(m, true));
+                    words[area::BLANK / 4 + (area::BLANK_OFF_LINES + l) * 7..][..7]
+                        .copy_from_slice(&hstx::blank_line(m, true));
                 }
                 words[area::BLACK / 4..][..BLACK_WORDS].copy_from_slice(&black_line(m));
                 // a random framebuffer and the table
@@ -501,9 +588,18 @@ mod tests {
                         for j in 0..BLOCK_LINES {
                             let at = buf + j * LINE_WORDS;
                             words[at..at + PIXELS_AT].copy_from_slice(&head);
-                            words[at + PIXELS_AT + PIXEL_WORDS..at + LINE_WORDS].copy_from_slice(&tail);
+                            words[at + PIXELS_AT + PIXEL_WORDS..at + LINE_WORDS]
+                                .copy_from_slice(&tail);
                             // SAFETY: sizes as `line` needs them.
-                            unsafe { line(f, fb.as_ptr(), k * BLOCK_LINES + j, lut_words.as_ptr(), words[at + PIXELS_AT..].as_mut_ptr()) };
+                            unsafe {
+                                line(
+                                    f,
+                                    fb.as_ptr(),
+                                    k * BLOCK_LINES + j,
+                                    lut_words.as_ptr(),
+                                    words[at + PIXELS_AT..].as_mut_ptr(),
+                                )
+                            };
                         }
                     }
                     sent.extend(frame_one(&words, base, &blk));
@@ -530,7 +626,11 @@ mod tests {
             .map(|i| {
                 let off = 4 * i;
                 let off = if ring > 0 { off % (1 << ring) } else { off };
-                if ctrl & INCR_READ != 0 { rd(read + off) } else { rd(read) }
+                if ctrl & INCR_READ != 0 {
+                    rd(read + off)
+                } else {
+                    rd(read)
+                }
             })
             .collect()
     }
@@ -544,7 +644,10 @@ mod tests {
         assert_eq!(show_at(two, two.bytes() as u32), two.bytes());
         assert_eq!(show_at(two, two.bytes() as u32 + 4), 0);
         assert_eq!(show_at(FORMATS[2], 6), 0, "a multiple of 4");
-        assert_eq!(show_at(FORMATS[2], FORMATS[2].bytes() as u32), FORMATS[2].bytes());
+        assert_eq!(
+            show_at(FORMATS[2], FORMATS[2].bytes() as u32),
+            FORMATS[2].bytes()
+        );
     }
 
     /// The pointer as `pointer_over` draws it, against a pixel by pixel
@@ -560,8 +663,18 @@ mod tests {
             *r = seed;
         }
         for f in FORMATS {
-            for (x, y) in [(0, 0), (-5, -3), (f.width() as i32 - 7, 9), (100, f.height() as i32 - 4), (37, 61)] {
-                let p = Pointer::from_words((x as u16 as u32) | (y as u16 as u32) << 16, area::POINTER_SHOWN, 0xaaaa | 0x5555 << 16);
+            for (x, y) in [
+                (0, 0),
+                (-5, -3),
+                (f.width() as i32 - 7, 9),
+                (100, f.height() as i32 - 4),
+                (37, 61),
+            ] {
+                let p = Pointer::from_words(
+                    (x as u16 as u32) | (y as u16 as u32) << 16,
+                    area::POINTER_SHOWN,
+                    0xaaaa | 0x5555 << 16,
+                );
                 assert_eq!((p.x as i32, p.y as i32), (x, y));
                 for sy in 0..f.shown_height() {
                     let mut out = vec![0x0001_0001u32; PIXEL_WORDS];
@@ -570,7 +683,11 @@ mod tests {
                     for sx in 0..SHOWN_WIDTH {
                         let got = out[sx / 2] >> (16 * (sx % 2)) & 0xffff;
                         let (fx, fy) = ((sx / f.scale()) as i32 - x, (sy / f.scale()) as i32 - y);
-                        let v = if (0..16).contains(&fx) && (0..16).contains(&fy) { rows[fy as usize] >> (30 - 2 * fx) & 3 } else { 0 };
+                        let v = if (0..16).contains(&fx) && (0..16).contains(&fy) {
+                            rows[fy as usize] >> (30 - 2 * fx) & 3
+                        } else {
+                            0
+                        };
                         let want = match v {
                             0 => 1,
                             1 => 0xaaaa,
@@ -594,11 +711,37 @@ mod tests {
         let pal: [u32; 16] = core::array::from_fn(|i| 0x100 + i as u32);
         let mut t = vec![0u32; area::LUT_WORDS];
         // SAFETY: LUT_WORDS is enough (`formats`).
-        unsafe { lut(Format { depth: 4, small: false }, |i| pal[i], t.as_mut_ptr()) };
+        unsafe {
+            lut(
+                Format {
+                    depth: 4,
+                    small: false,
+                },
+                |i| pal[i],
+                t.as_mut_ptr(),
+            )
+        };
         assert_eq!(t[0x3a], 0x103 | 0x10a << 16);
         // SAFETY: as above.
-        unsafe { lut(Format { depth: 2, small: true }, |i| pal[i], t.as_mut_ptr()) };
+        unsafe {
+            lut(
+                Format {
+                    depth: 2,
+                    small: true,
+                },
+                |i| pal[i],
+                t.as_mut_ptr(),
+            )
+        };
         // 0b00_01_10_11: each pixel twice
-        assert_eq!(&t[0x1b * 4..0x1b * 4 + 4], &[0x100 | 0x100 << 16, 0x101 | 0x101 << 16, 0x102 | 0x102 << 16, 0x103 | 0x103 << 16]);
+        assert_eq!(
+            &t[0x1b * 4..0x1b * 4 + 4],
+            &[
+                0x100 | 0x100 << 16,
+                0x101 | 0x101 << 16,
+                0x102 | 0x102 << 16,
+                0x103 | 0x103 << 16
+            ]
+        );
     }
 }

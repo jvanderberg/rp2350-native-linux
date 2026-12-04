@@ -10,7 +10,11 @@ fn crc32(data: &[u8], mut c: u32) -> u32 {
     for &b in data {
         c ^= b as u32;
         for _ in 0..8 {
-            c = if c & 1 != 0 { 0xedb88320 ^ (c >> 1) } else { c >> 1 };
+            c = if c & 1 != 0 {
+                0xedb88320 ^ (c >> 1)
+            } else {
+                c >> 1
+            };
         }
     }
     c
@@ -37,7 +41,12 @@ impl<W: Write> Idat<'_, W> {
 }
 
 /// A w x h image as a PNG file: row(y, buf) puts row y in buf as 0xRRGGBB.
-pub fn write(out: &mut impl Write, w: u32, h: u32, mut row_of: impl FnMut(u32, &mut [u32])) -> io::Result<()> {
+pub fn write(
+    out: &mut impl Write,
+    w: u32,
+    h: u32,
+    mut row_of: impl FnMut(u32, &mut [u32]),
+) -> io::Result<()> {
     let row = 1 + 3 * w as usize; // a filter byte, then RGB
     let raw_len = row * h as usize;
     let blocks = raw_len.div_ceil(65535).max(1);
@@ -51,7 +60,10 @@ pub fn write(out: &mut impl Write, w: u32, h: u32, mut row_of: impl FnMut(u32, &
     chunk(out, b"IHDR", &ihdr)?;
     out.write_all(&(idat_len as u32).to_be_bytes())?;
     out.write_all(b"IDAT")?;
-    let mut z = Idat { out, crc: crc32(b"IDAT", !0) };
+    let mut z = Idat {
+        out,
+        crc: crc32(b"IDAT", !0),
+    };
     z.put(&[0x78, 0x01])?;
     let (mut a, mut b) = (1u32, 0u32);
     let (mut left, mut in_block) = (raw_len, 0usize);

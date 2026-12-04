@@ -72,7 +72,8 @@ const RAW_STOP_DET: u32 = 1 << 9;
 const STATUS_RFNE: u32 = 1 << 3;
 const DATA_FIRST_BYTE: u32 = 1 << 11;
 
-static mut USB_BUS: core::mem::MaybeUninit<UsbBusAllocator<hal::usb::UsbBus>> = core::mem::MaybeUninit::uninit();
+static mut USB_BUS: core::mem::MaybeUninit<UsbBusAllocator<hal::usb::UsbBus>> =
+    core::mem::MaybeUninit::uninit();
 
 fn sio() -> &'static hal::pac::sio::RegisterBlock {
     // SAFETY: SIO's GPIO registers; the set/clear ones are atomic.
@@ -83,8 +84,13 @@ fn sio() -> &'static hal::pac::sio::RegisterBlock {
 fn pin_setup(p: u32, pad: u32) {
     // SAFETY: one pin's pad and function registers, ours.
     unsafe {
-        (*hal::pac::PADS_BANK0::ptr()).gpio(p as usize).write(|w| w.bits(pad | PAD_IE | PAD_SCHMITT | PAD_DRIVE_4MA));
-        (*hal::pac::IO_BANK0::ptr()).gpio(p as usize).gpio_ctrl().write(|w| w.bits(FUNC_SIO));
+        (*hal::pac::PADS_BANK0::ptr())
+            .gpio(p as usize)
+            .write(|w| w.bits(pad | PAD_IE | PAD_SCHMITT | PAD_DRIVE_4MA));
+        (*hal::pac::IO_BANK0::ptr())
+            .gpio(p as usize)
+            .gpio_ctrl()
+            .write(|w| w.bits(FUNC_SIO));
     }
 }
 
@@ -253,8 +259,15 @@ fn measure(clock: &Clock, o: &mut Out, p: u32, ms: u32) {
     } else {
         0.0
     };
-    let duty = if samples != 0 { high as f32 * 100.0 / samples as f32 } else { 0.0 };
-    let _ = writeln!(o, "rises={rises} falls={falls} hz={hz:.1} duty={duty:.1} samples={samples}");
+    let duty = if samples != 0 {
+        high as f32 * 100.0 / samples as f32
+    } else {
+        0.0
+    };
+    let _ = writeln!(
+        o,
+        "rises={rises} falls={falls} hz={hz:.1} duty={duty:.1} samples={samples}"
+    );
 }
 
 fn run(line: &str, o: &mut Out, clock: &Clock, t: &mut Target) -> Result<(), &'static str> {
@@ -320,7 +333,11 @@ fn run(line: &str, o: &mut Out, clock: &Clock, t: &mut Target) -> Result<(), &'s
             Ok(())
         }
         Some("i2c") => {
-            let _ = writeln!(o, "addr=0x{I2C_ADDR:02x} writes={} reads={} stops={} aborts={} ptr={}", t.writes, t.reads, t.stops, t.aborts, t.ptr);
+            let _ = writeln!(
+                o,
+                "addr=0x{I2C_ADDR:02x} writes={} reads={} stops={} aborts={} ptr={}",
+                t.writes, t.reads, t.stops, t.aborts, t.ptr
+            );
             Ok(())
         }
         Some("bootsel") => board::reboot_to_bootsel(),
@@ -332,15 +349,39 @@ fn run(line: &str, o: &mut Out, clock: &Clock, t: &mut Target) -> Result<(), &'s
 fn main() -> ! {
     let mut pac = hal::pac::Peripherals::take().unwrap();
     let mut watchdog = hal::Watchdog::new(pac.WATCHDOG);
-    let clocks = board::init_clocks(pac.XOSC, pac.CLOCKS, pac.PLL_SYS, pac.PLL_USB, &mut pac.RESETS, &mut watchdog);
+    let clocks = board::init_clocks(
+        pac.XOSC,
+        pac.CLOCKS,
+        pac.PLL_SYS,
+        pac.PLL_USB,
+        &mut pac.RESETS,
+        &mut watchdog,
+    );
     let sio = hal::Sio::new(pac.SIO);
-    let pins = hal::gpio::Pins::new(pac.IO_BANK0, pac.PADS_BANK0, sio.gpio_bank0, &mut pac.RESETS);
-    let clock = Clock { timer: hal::Timer::new_timer0(pac.TIMER0, &mut pac.RESETS, &clocks) };
+    let pins = hal::gpio::Pins::new(
+        pac.IO_BANK0,
+        pac.PADS_BANK0,
+        sio.gpio_bank0,
+        &mut pac.RESETS,
+    );
+    let clock = Clock {
+        timer: hal::Timer::new_timer0(pac.TIMER0, &mut pac.RESETS, &clocks),
+    };
 
-    let sda: hal::gpio::Pin<_, hal::gpio::FunctionI2C, hal::gpio::PullUp> = pins.gpio14.reconfigure();
-    let scl: hal::gpio::Pin<_, hal::gpio::FunctionI2C, hal::gpio::PullUp> = pins.gpio15.reconfigure();
-    let _i2c = hal::I2C::new_peripheral_event_iterator(pac.I2C1, sda, scl, &mut pac.RESETS, I2C_ADDR);
-    let mut target = Target { regs: [0; 256], ptr: 0, writes: 0, reads: 0, stops: 0, aborts: 0 };
+    let sda: hal::gpio::Pin<_, hal::gpio::FunctionI2C, hal::gpio::PullUp> =
+        pins.gpio14.reconfigure();
+    let scl: hal::gpio::Pin<_, hal::gpio::FunctionI2C, hal::gpio::PullUp> =
+        pins.gpio15.reconfigure();
+    let _i2c =
+        hal::I2C::new_peripheral_event_iterator(pac.I2C1, sda, scl, &mut pac.RESETS, I2C_ADDR);
+    let mut target = Target {
+        regs: [0; 256],
+        ptr: 0,
+        writes: 0,
+        reads: 0,
+        stops: 0,
+        aborts: 0,
+    };
     for (i, r) in target.regs.iter_mut().enumerate() {
         *r = i as u8;
     }
@@ -386,7 +427,10 @@ fn main() -> ! {
                 }
                 continue;
             }
-            let mut o = Out { buf: [0; 1024], len: 0 };
+            let mut o = Out {
+                buf: [0; 1024],
+                len: 0,
+            };
             let cmd = core::str::from_utf8(&line[..n]).unwrap_or("");
             if !cmd.trim().is_empty() {
                 match run(cmd, &mut o, &clock, &mut target) {

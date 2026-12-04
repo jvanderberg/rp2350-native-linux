@@ -45,7 +45,10 @@ impl Face {
 
     pub fn horizontal_line_metrics(&self, px: f32) -> Option<LineMetrics> {
         let s = self.f.as_scaled(self.scale(px));
-        Some(LineMetrics { ascent: s.ascent(), descent: s.descent() })
+        Some(LineMetrics {
+            ascent: s.ascent(),
+            descent: s.descent(),
+        })
     }
 
     pub fn metrics(&self, c: char, px: f32) -> Metrics {
@@ -63,12 +66,27 @@ impl Face {
         let adv = self.f.as_scaled(scale).h_advance(id);
         let g = id.with_scale_and_position(scale, point(0.0, 0.0));
         let Some(o) = self.f.outline_glyph(g) else {
-            return (Metrics { xmin: 0, ymin: 0, width: 0, height: 0, advance_width: adv }, Vec::new());
+            return (
+                Metrics {
+                    xmin: 0,
+                    ymin: 0,
+                    width: 0,
+                    height: 0,
+                    advance_width: adv,
+                },
+                Vec::new(),
+            );
         };
         // pixel bounds, y down from the baseline
         let b = o.px_bounds();
         let (w, h) = ((b.max.x - b.min.x) as usize, (b.max.y - b.min.y) as usize);
-        let m = Metrics { xmin: b.min.x as i32, ymin: -(b.max.y as i32), width: w, height: h, advance_width: adv };
+        let m = Metrics {
+            xmin: b.min.x as i32,
+            ymin: -(b.max.y as i32),
+            width: w,
+            height: h,
+            advance_width: adv,
+        };
         let mut a = Vec::new();
         if draw {
             a = vec![0u8; w * h];

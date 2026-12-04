@@ -116,7 +116,11 @@ pub fn need(rq: &[u8], n: usize) -> XRes {
 
 /// The text of a request at offset o, n bytes (lossy Latin-1).
 pub fn latin1(rq: &[u8], o: usize, n: usize) -> String {
-    rq.get(o..o + n).unwrap_or(&[]).iter().map(|&c| c as char).collect()
+    rq.get(o..o + n)
+        .unwrap_or(&[])
+        .iter()
+        .map(|&c| c as char)
+        .collect()
 }
 
 impl Server {
@@ -211,7 +215,9 @@ impl Server {
 
     /// Bytes from a client: handle every whole request in them.
     pub fn data(&mut self, cid: u32, bytes: &[u8]) {
-        let Some(c) = self.clients.get_mut(&cid) else { return };
+        let Some(c) = self.clients.get_mut(&cid) else {
+            return;
+        };
         c.inbuf.extend_from_slice(bytes);
         let mut buf = std::mem::take(&mut c.inbuf);
         let mut pos = 0;
@@ -227,7 +233,9 @@ impl Server {
             }
         }
         loop {
-            let Some(c) = self.clients.get(&cid) else { return };
+            let Some(c) = self.clients.get(&cid) else {
+                return;
+            };
             let b = &buf[pos..];
             if b.len() < 4 {
                 break;
@@ -290,7 +298,14 @@ impl Server {
                 if self.verbose {
                     eprintln!("crystalx: client {cid} refused: no or wrong MIT-MAGIC-COOKIE-1");
                 }
-                self.refuse(cid, if nl == 0 { b"No protocol specified" } else { b"Invalid MIT-MAGIC-COOKIE-1 key" });
+                self.refuse(
+                    cid,
+                    if nl == 0 {
+                        b"No protocol specified"
+                    } else {
+                        b"Invalid MIT-MAGIC-COOKIE-1 key"
+                    },
+                );
                 return None;
             }
         }
@@ -311,12 +326,16 @@ impl Server {
         p16(&mut v, vendor.len() as u16);
         p16(&mut v, MAX_REQ_WORDS as u16);
         p8(&mut v, 1); // screens
-        // every depth RENDER requires (libXrender turns RENDER off if one
-        // is missing), and the screen's; only the screen's has a visual, the
-        // rest are for pixmaps. Depths 2 and 4 take 8 bits a pixel.
+                       // every depth RENDER requires (libXrender turns RENDER off if one
+                       // is missing), and the screen's; only the screen's has a visual, the
+                       // rest are for pixmaps. Depths 2 and 4 take 8 bits a pixel.
         let vis = crate::visual::get();
         let mut depths = vec![vis.depth];
-        depths.extend([1u8, 4, 8, 15, 16, 24, 32].into_iter().filter(|&d| d != vis.depth));
+        depths.extend(
+            [1u8, 4, 8, 15, 16, 24, 32]
+                .into_iter()
+                .filter(|&d| d != vis.depth),
+        );
         let bpp = |d: u8| match d {
             1 => 1,
             2..=8 => 8,
@@ -406,7 +425,9 @@ impl Server {
     }
 
     pub fn close_client(&mut self, cid: u32) {
-        let Some(c) = self.clients.remove(&cid) else { return };
+        let Some(c) = self.clients.remove(&cid) else {
+            return;
+        };
         self.conns.retain(|_, x| *x != cid);
         let _ = c.tx.send(c.out);
         c.stream.shutdown();
@@ -459,7 +480,9 @@ impl Server {
             r.resize(32, 0);
         }
         pad(&mut r);
-        let Some(c) = self.clients.get_mut(&cid) else { return };
+        let Some(c) = self.clients.get_mut(&cid) else {
+            return;
+        };
         r[0] = 1;
         s16(&mut r, 2, c.seq);
         let n = ((r.len() - 32) / 4) as u32;
@@ -468,7 +491,9 @@ impl Server {
     }
 
     pub fn send_event(&mut self, cid: u32, ev: &[u8; 32]) {
-        let Some(c) = self.clients.get_mut(&cid) else { return };
+        let Some(c) = self.clients.get_mut(&cid) else {
+            return;
+        };
         let mut e = *ev;
         if e[0] & 0x7f != 11 {
             s16(&mut e, 2, c.seq);
@@ -477,7 +502,9 @@ impl Server {
     }
 
     fn send_error(&mut self, cid: u32, e: XErr) {
-        let Some(c) = self.clients.get_mut(&cid) else { return };
+        let Some(c) = self.clients.get_mut(&cid) else {
+            return;
+        };
         let mut v = [0u8; 32];
         v[1] = e.code;
         s16(&mut v, 2, c.seq);
@@ -512,8 +539,18 @@ impl Server {
         self.minor = if rq[0] >= 128 { rq[1] } else { 0 };
         if self.trace {
             let n = rq.len().min(48);
-            let hex: Vec<String> = rq[4..n].chunks(4).map(|c| c.iter().rev().map(|b| format!("{b:02x}")).collect()).collect();
-            eprintln!("{cid} #{} {}.{} len {} {}", self.clients.get(&cid).map_or(0, |c| c.seq), rq[0], rq[1], rq.len(), hex.join(" "));
+            let hex: Vec<String> = rq[4..n]
+                .chunks(4)
+                .map(|c| c.iter().rev().map(|b| format!("{b:02x}")).collect())
+                .collect();
+            eprintln!(
+                "{cid} #{} {}.{} len {} {}",
+                self.clients.get(&cid).map_or(0, |c| c.seq),
+                rq[0],
+                rq[1],
+                rq.len(),
+                hex.join(" ")
+            );
         }
         let r = match rq[0] {
             1..=15 | 26..=35 | 38..=44 | 93..=97 => self.window_request(cid, rq),
@@ -549,7 +586,10 @@ impl Server {
         };
         if let Err(e) = r {
             if self.verbose {
-                eprintln!("crystalx: client {} request {}.{}: error {} ({:#x})", cid, rq[0], rq[1], e.code, e.val);
+                eprintln!(
+                    "crystalx: client {} request {}.{}: error {} ({:#x})",
+                    cid, rq[0], rq[1], e.code, e.val
+                );
             }
             self.send_error(cid, e);
         }
@@ -643,7 +683,15 @@ impl Server {
     }
 
     /// Change a property (mode 0 replace, 1 prepend, 2 append) and say so.
-    pub fn set_prop(&mut self, win: u32, name: u32, ty: u32, format: u8, mode: u8, data: &[u8]) -> XRes {
+    pub fn set_prop(
+        &mut self,
+        win: u32,
+        name: u32,
+        ty: u32,
+        format: u8,
+        mode: u8,
+        data: &[u8],
+    ) -> XRes {
         let w = self.wins.get_mut(&win).ok_or(err(BAD_WINDOW, win))?;
         match w.props.iter_mut().find(|p| p.name == name) {
             Some(p) => {
@@ -664,7 +712,12 @@ impl Server {
                     }
                 }
             }
-            None => w.props.push(Prop { name, ty, format, data: data.to_vec() }),
+            None => w.props.push(Prop {
+                name,
+                ty,
+                format,
+                data: data.to_vec(),
+            }),
         }
         self.prop_notify(win, name, 0);
         self.prop_changed(win, name);
@@ -702,7 +755,9 @@ impl Server {
             }
         }
         match self.prop(win, ATOM_WM_NAME) {
-            Some(p) if self.atom_name(p.ty) == Some("UTF8_STRING") => String::from_utf8_lossy(&p.data).into_owned(),
+            Some(p) if self.atom_name(p.ty) == Some("UTF8_STRING") => {
+                String::from_utf8_lossy(&p.data).into_owned()
+            }
             Some(p) => p.data.iter().map(|&c| c as char).collect(),
             None => "X".into(),
         }
@@ -740,7 +795,13 @@ impl Server {
 
     fn get_property(&mut self, cid: u32, rq: &[u8]) -> XRes {
         need(rq, 24)?;
-        let (win, name, ty, off, len) = (g32(rq, 4), g32(rq, 8), g32(rq, 12), g32(rq, 16), g32(rq, 20));
+        let (win, name, ty, off, len) = (
+            g32(rq, 4),
+            g32(rq, 8),
+            g32(rq, 12),
+            g32(rq, 16),
+            g32(rq, 20),
+        );
         let w = self.wins.get(&win).ok_or(err(BAD_WINDOW, win))?;
         let mut r = vec![0u8; 32];
         let Some(p) = w.props.iter().find(|p| p.name == name) else {
@@ -766,7 +827,11 @@ impl Server {
         r.extend_from_slice(&p.data[i..i + l]);
         self.reply(cid, r);
         if rq[1] != 0 && after == 0 {
-            self.wins.get_mut(&win).unwrap().props.retain(|p| p.name != name);
+            self.wins
+                .get_mut(&win)
+                .unwrap()
+                .props
+                .retain(|p| p.name != name);
             self.prop_notify(win, name, 1);
         }
         Ok(())
@@ -801,7 +866,10 @@ impl Server {
         // copy what an X client selects to the window system's clipboard
         let clipboard = self.intern("CLIPBOARD", false);
         if win != 0 && (sel == clipboard || (sel == ATOM_PRIMARY && self.sync_primary)) {
-            let (utf8, prop) = (self.intern("UTF8_STRING", false), self.intern("_CRYSTALX_SEL", false));
+            let (utf8, prop) = (
+                self.intern("UTF8_STRING", false),
+                self.intern("_CRYSTALX_SEL", false),
+            );
             self.ask_owner(win, cid, SERVER_WIN, sel, utf8, prop, t);
         }
         Ok(())
@@ -821,12 +889,28 @@ impl Server {
         if win == 0 {
             self.sels.remove(&sel);
         } else {
-            self.sels.insert(sel, Sel { win, client: cid, time: t });
+            self.sels.insert(
+                sel,
+                Sel {
+                    win,
+                    client: cid,
+                    time: t,
+                },
+            );
         }
     }
 
     #[allow(clippy::too_many_arguments)]
-    fn ask_owner(&mut self, owner: u32, owner_cid: u32, requestor: u32, sel: u32, target: u32, prop: u32, t: u32) {
+    fn ask_owner(
+        &mut self,
+        owner: u32,
+        owner_cid: u32,
+        requestor: u32,
+        sel: u32,
+        target: u32,
+        prop: u32,
+        t: u32,
+    ) {
         let mut e = event(SELECTION_REQUEST);
         s32(&mut e, 4, t);
         s32(&mut e, 8, owner);
@@ -851,7 +935,13 @@ impl Server {
 
     fn convert_selection(&mut self, cid: u32, rq: &[u8]) -> XRes {
         need(rq, 24)?;
-        let (req, sel, target, prop, t) = (g32(rq, 4), g32(rq, 8), g32(rq, 12), g32(rq, 16), g32(rq, 20));
+        let (req, sel, target, prop, t) = (
+            g32(rq, 4),
+            g32(rq, 8),
+            g32(rq, 12),
+            g32(rq, 16),
+            g32(rq, 20),
+        );
         let rcid = self.wins.get(&req).ok_or(err(BAD_WINDOW, req))?.owner;
         let _ = cid;
         match self.sels.get(&sel).copied() {
@@ -877,7 +967,9 @@ impl Server {
 
     /// Answer a paste of the window system's clipboard ourselves.
     fn answer_from_os(&mut self, req: u32, target: u32, prop: u32) -> bool {
-        let Some(text) = self.os_clip.clone() else { return false };
+        let Some(text) = self.os_clip.clone() else {
+            return false;
+        };
         let prop = if prop == 0 { target } else { prop };
         let utf8 = self.intern("UTF8_STRING", false);
         let targets = self.intern("TARGETS", false);
@@ -889,9 +981,19 @@ impl Server {
             }
             self.set_prop(req, prop, ATOM_ATOM, 32, 0, &d).is_ok()
         } else if target == utf8 || target == text_a {
-            self.set_prop(req, prop, utf8, 8, 0, text.as_bytes()).is_ok()
+            self.set_prop(req, prop, utf8, 8, 0, text.as_bytes())
+                .is_ok()
         } else if target == ATOM_STRING {
-            let l: Vec<u8> = text.chars().map(|c| if (c as u32) < 256 { c as u32 as u8 } else { b'?' }).collect();
+            let l: Vec<u8> = text
+                .chars()
+                .map(|c| {
+                    if (c as u32) < 256 {
+                        c as u32 as u8
+                    } else {
+                        b'?'
+                    }
+                })
+                .collect();
             self.set_prop(req, prop, ATOM_STRING, 8, 0, &l).is_ok()
         } else {
             false
@@ -952,8 +1054,14 @@ impl Server {
             return;
         }
         let _ = cid;
-        let Some(p) = self.prop(SERVER_WIN, prop).cloned() else { return };
-        self.wins.get_mut(&SERVER_WIN).unwrap().props.retain(|q| q.name != prop);
+        let Some(p) = self.prop(SERVER_WIN, prop).cloned() else {
+            return;
+        };
+        self.wins
+            .get_mut(&SERVER_WIN)
+            .unwrap()
+            .props
+            .retain(|q| q.name != prop);
         let text = if p.ty == ATOM_STRING {
             p.data.iter().map(|&c| c as char).collect()
         } else {
@@ -1119,8 +1227,10 @@ impl Server {
                 need(rq, 12 + 4 * n)?;
                 let names: Vec<u32> = (0..n).map(|i| g32(rq, 12 + 4 * i)).collect();
                 let w = self.wins.get_mut(&win).ok_or(err(BAD_WINDOW, win))?;
-                let vals: Option<Vec<Prop>> =
-                    names.iter().map(|a| w.props.iter().find(|p| p.name == *a).cloned()).collect();
+                let vals: Option<Vec<Prop>> = names
+                    .iter()
+                    .map(|a| w.props.iter().find(|p| p.name == *a).cloned())
+                    .collect();
                 let vals = vals.ok_or(err(BAD_MATCH, 0))?;
                 if n > 0 {
                     for (i, a) in names.iter().enumerate() {
@@ -1167,5 +1277,12 @@ fn color_cell(r: u8, g: u8, b: u8) -> (u32, [u16; 3]) {
     let vis = crate::visual::get();
     let px = vis.nearest(r, g, b);
     let c = vis.rgb(px);
-    (px, [(c >> 16) as u16 * 0x101, (c >> 8 & 255) as u16 * 0x101, (c & 255) as u16 * 0x101])
+    (
+        px,
+        [
+            (c >> 16) as u16 * 0x101,
+            (c >> 8 & 255) as u16 * 0x101,
+            (c & 255) as u16 * 0x101,
+        ],
+    )
 }

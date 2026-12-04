@@ -26,11 +26,14 @@
 use core::fmt::Write as _;
 
 use crate::board::{self, CPU_PRESETS, Mhz};
-use crate::config::{self, Config, CS_AUTO, PSRAM_HIGH_POOL, QMI_REDUCED, SD_MISO, USB_CONSOLE, USB_KEYBOARD, WL_CLK, WL_DIO};
-use glass::hstx::{ADAFRUIT_HSTX, DVI_SOCK, partner};
-use glass::mode::MODES;
+use crate::config::{
+    self, CS_AUTO, Config, PSRAM_HIGH_POOL, QMI_REDUCED, SD_MISO, USB_CONSOLE, USB_KEYBOARD,
+    WL_CLK, WL_DIO,
+};
 use crate::console::{self, Console};
 use crate::{boards, boot, flash, io, pins, sd, wifi};
+use glass::hstx::{ADAFRUIT_HSTX, DVI_SOCK, partner};
+use glass::mode::MODES;
 use rp235x_hal as hal;
 
 /// Why setup opened (shown on its status line at first).
@@ -131,7 +134,10 @@ struct Line {
 }
 impl Line {
     fn new() -> Self {
-        Line { buf: [0; 200], len: 0 }
+        Line {
+            buf: [0; 200],
+            len: 0,
+        }
     }
     fn as_bytes(&self) -> &[u8] {
         &self.buf[..self.len]
@@ -229,7 +235,9 @@ fn read_key(hw: &mut Hw, st: &mut State) -> Key {
                 return Key::Redraw;
             }
         }
-        let Some(b) = console::ring_getc() else { continue };
+        let Some(b) = console::ring_getc() else {
+            continue;
+        };
         let after_cr = core::mem::replace(&mut st.cr, b == b'\r');
         return match b {
             0x1b => {
@@ -281,7 +289,11 @@ fn value(st: &State, row: Row, l: &mut Line) {
         }
         Row::Psram => {
             if c.psram_cs == CS_AUTO {
-                let _ = write!(l, "find at boot (GP0, GP8, GP19{})", if pins::count() > 47 { ", GP47" } else { "" });
+                let _ = write!(
+                    l,
+                    "find at boot (GP0, GP8, GP19{})",
+                    if pins::count() > 47 { ", GP47" } else { "" }
+                );
             } else {
                 gp(l, c.psram_cs);
             }
@@ -294,7 +306,11 @@ fn value(st: &State, row: Row, l: &mut Line) {
                     let _ = write!(l, " (MISO {}, CS {}, SCK {}, MOSI {})", miso, cs, sck, mosi);
                 }
                 None => {
-                    let _ = write!(l, "MISO GP{}, CS GP{}, SCK GP{}, MOSI GP{} (custom)", miso, cs, sck, mosi);
+                    let _ = write!(
+                        l,
+                        "MISO GP{}, CS GP{}, SCK GP{}, MOSI GP{} (custom)",
+                        miso, cs, sck, mosi
+                    );
                 }
             }
         }
@@ -352,7 +368,13 @@ fn value(st: &State, row: Row, l: &mut Line) {
 
 fn cpu_text(l: &mut Line, i: usize) {
     let p = &CPU_PRESETS[i];
-    let _ = write!(l, "{} MHz at {}.{:02} V", Mhz(p.khz), p.mv / 1000, p.mv % 1000 / 10);
+    let _ = write!(
+        l,
+        "{} MHz at {}.{:02} V",
+        Mhz(p.khz),
+        p.mv / 1000,
+        p.mv % 1000 / 10
+    );
     if i == 0 {
         let _ = write!(l, " (stock)");
     }
@@ -413,19 +435,31 @@ fn psram_choice(i: usize) -> u8 {
     if i == 0 {
         return CS_AUTO;
     }
-    pins::CS1_PINS.iter().copied().filter(|&p| pins::exists(p)).nth(i - 1).unwrap_or(CS_AUTO)
+    pins::CS1_PINS
+        .iter()
+        .copied()
+        .filter(|&p| pins::exists(p))
+        .nth(i - 1)
+        .unwrap_or(CS_AUTO)
 }
 
 /// The SD card's block of four pins, if its pins are one.
 fn sd_group(c: &Config) -> Option<usize> {
     let base = c.sd[SD_MISO];
     let g = usize::from(base / 4);
-    (base.is_multiple_of(4) && c.sd == [base, base + 1, base + 2, base + 3] && g < choices(Row::Sd)).then_some(g)
+    (base.is_multiple_of(4) && c.sd == [base, base + 1, base + 2, base + 3] && g < choices(Row::Sd))
+        .then_some(g)
 }
 
 fn sd_group_name(l: &mut Line, g: usize) {
     let base = g * 4;
-    let _ = write!(l, "GP{}-{} on SPI{}", base, base + 3, pins::spi_block(base as u8));
+    let _ = write!(
+        l,
+        "GP{}-{} on SPI{}",
+        base,
+        base + 3,
+        pins::spi_block(base as u8)
+    );
 }
 
 /// The choice a line's value is now.
@@ -471,7 +505,10 @@ fn choose(c: &mut Config, row: Row, i: usize) {
 /// What else uses pin `p`: the PSRAM, the SD card, the radio or the display
 /// (leaving out the line being chosen).
 fn pin_user(c: &Config, p: u8, except: Row) -> Option<&'static str> {
-    if except != Row::Display && c.display != 0 && c.hdmi_pins().iter().any(|&q| q == p || partner(q) == p) {
+    if except != Row::Display
+        && c.display != 0
+        && c.hdmi_pins().iter().any(|&q| q == p || partner(q) == p)
+    {
         return Some("HDMI");
     }
     if except != Row::Psram && c.psram_cs == p {
@@ -495,7 +532,11 @@ fn choice_text(c: &Config, row: Row, i: usize, l: &mut Line) {
         Row::Display => {
             display_text(l, i);
             if i > 0
-                && let Some((p, u)) = c.hdmi_pins().iter().flat_map(|&q| [q, partner(q)]).find_map(|p| pin_user(c, p, row).map(|u| (p, u)))
+                && let Some((p, u)) = c
+                    .hdmi_pins()
+                    .iter()
+                    .flat_map(|&q| [q, partner(q)])
+                    .find_map(|p| pin_user(c, p, row).map(|u| (p, u)))
             {
                 let _ = write!(l, " (GP{} in use: {})", p, u);
             }
@@ -520,7 +561,8 @@ fn choice_text(c: &Config, row: Row, i: usize, l: &mut Line) {
         Row::Sd => {
             sd_group_name(l, i);
             let base = (i * 4) as u8;
-            if let Some((p, u)) = (base..base + 4).find_map(|p| pin_user(c, p, row).map(|u| (p, u))) {
+            if let Some((p, u)) = (base..base + 4).find_map(|p| pin_user(c, p, row).map(|u| (p, u)))
+            {
                 let _ = write!(l, " (GP{} in use: {})", p, u);
             }
         }
@@ -554,7 +596,15 @@ fn label(row: Row) -> &'static str {
 }
 
 fn is_action(row: Row) -> bool {
-    matches!(row, Row::FindPsram | Row::TestSd | Row::TestRadio | Row::SaveBoot | Row::BootSaved | Row::Defaults)
+    matches!(
+        row,
+        Row::FindPsram
+            | Row::TestSd
+            | Row::TestRadio
+            | Row::SaveBoot
+            | Row::BootSaved
+            | Row::Defaults
+    )
 }
 
 // The terminal's own colours, so the screen reads well in any theme:
@@ -731,7 +781,13 @@ fn draw(hw: &mut Hw, st: &State) {
         " RP2350 Setup{:>67}",
         {
             let mut r = Line::new();
-            let _ = write!(r, "{}, {} GPIOs, running at {} MHz ", pins::chip_name(), pins::count(), hw.sys_hz / 1_000_000);
+            let _ = write!(
+                r,
+                "{}, {} GPIOs, running at {} MHz ",
+                pins::chip_name(),
+                pins::count(),
+                hw.sys_hz / 1_000_000
+            );
             r
         }
         .as_str()
@@ -743,7 +799,10 @@ fn draw(hw: &mut Hw, st: &State) {
     }
     draw_status(st);
     goto(24);
-    console::ring_write("\x1b[K  ↑↓ choose   ←→ change   Enter pick, edit or run   Esc cancel   Ctrl-L redraw".as_bytes());
+    console::ring_write(
+        "\x1b[K  ↑↓ choose   ←→ change   Enter pick, edit or run   Esc cancel   Ctrl-L redraw"
+            .as_bytes(),
+    );
     if let Some(pk) = &st.pick {
         draw_pick(st, pk);
     }
@@ -773,13 +832,18 @@ fn flush(hw: &mut Hw) {
 fn step(st: &mut State, row: Row, dir: i8) {
     if row == Row::Board {
         // a board sets every pin: only from its list, on purpose
-        status(st, format_args!("Enter opens the list of boards; one sets all of this board's pins."));
+        status(
+            st,
+            format_args!("Enter opens the list of boards; one sets all of this board's pins."),
+        );
         return;
     }
     let c = &mut st.cfg;
     let n = choices(row);
     if n > 0 {
-        let at = chosen(c, row).map_or(0, |a| (a as isize + dir as isize).rem_euclid(n as isize) as usize);
+        let at = chosen(c, row).map_or(0, |a| {
+            (a as isize + dir as isize).rem_euclid(n as isize) as usize
+        });
         choose(c, row, at);
         return;
     }
@@ -794,7 +858,11 @@ fn step(st: &mut State, row: Row, dir: i8) {
 }
 
 fn start_edit(st: &mut State, row: Row) {
-    let mut e = Edit { row, buf: [0; 64], len: 0 };
+    let mut e = Edit {
+        row,
+        buf: [0; 64],
+        len: 0,
+    };
     let mut put = |s: &[u8]| {
         let n = s.len().min(64);
         e.buf[..n].copy_from_slice(&s[..n]);
@@ -822,9 +890,17 @@ fn start_edit(st: &mut State, row: Row) {
     }
     st.edit = Some(e);
     if row == Row::HdmiPins {
-        status(st, format_args!("The + pins of CK, D0, D1, D2 (GP12-19, one per pair), then Enter."));
+        status(
+            st,
+            format_args!("The + pins of CK, D0, D1, D2 (GP12-19, one per pair), then Enter."),
+        );
     } else if row == Row::Name {
-        status(st, format_args!("Letters, digits and hyphens (Linux's hostname), then Enter; empty: rp2350."));
+        status(
+            st,
+            format_args!(
+                "Letters, digits and hyphens (Linux's hostname), then Enter; empty: rp2350."
+            ),
+        );
     } else {
         status(st, format_args!("Type, then Enter; Esc cancels."));
     }
@@ -835,7 +911,10 @@ fn finish_edit(st: &mut State) {
     let text = &e.buf[..e.len];
     let num = || -> Option<u8> {
         let s = core::str::from_utf8(text).ok()?.trim();
-        let s = s.strip_prefix("GP").or_else(|| s.strip_prefix("gp")).unwrap_or(s);
+        let s = s
+            .strip_prefix("GP")
+            .or_else(|| s.strip_prefix("gp"))
+            .unwrap_or(s);
         s.parse::<u8>().ok()
     };
     let c = &mut st.cfg;
@@ -843,7 +922,12 @@ fn finish_edit(st: &mut State) {
         Row::Name => {
             // empty: the default name
             if e.len != 0 && !config::name_ok(text) {
-                status(st, format_args!("1 to 32 letters, digits and hyphens, not starting or ending with one."));
+                status(
+                    st,
+                    format_args!(
+                        "1 to 32 letters, digits and hyphens, not starting or ending with one."
+                    ),
+                );
                 return;
             }
             c.name = [0; config::NAME_MAX];
@@ -861,7 +945,10 @@ fn finish_edit(st: &mut State) {
         }
         Row::Pass => {
             if e.len != 0 && !(8..=63).contains(&e.len) {
-                status(st, format_args!("A WPA passphrase is 8 to 63 characters (or none)."));
+                status(
+                    st,
+                    format_args!("A WPA passphrase is 8 to 63 characters (or none)."),
+                );
                 return;
             }
             c.pass = [0; 64];
@@ -870,7 +957,10 @@ fn finish_edit(st: &mut State) {
         }
         Row::Wifi(i) => {
             let Some(p) = num().filter(|&p| pins::exists(p)) else {
-                status(st, format_args!("Not a pin of this chip (GP0-GP{}).", pins::count() - 1));
+                status(
+                    st,
+                    format_args!("Not a pin of this chip (GP0-GP{}).", pins::count() - 1),
+                );
                 return;
             };
             c.wifi[i] = p;
@@ -878,9 +968,15 @@ fn finish_edit(st: &mut State) {
         Row::HdmiPins => {
             let mut pins = [0u8; 4];
             let mut n = 0;
-            let words = core::str::from_utf8(text).unwrap_or("").split([' ', ',']).filter(|w| !w.is_empty());
+            let words = core::str::from_utf8(text)
+                .unwrap_or("")
+                .split([' ', ','])
+                .filter(|w| !w.is_empty());
             for w in words {
-                let w = w.strip_prefix("GP").or_else(|| w.strip_prefix("gp")).unwrap_or(w);
+                let w = w
+                    .strip_prefix("GP")
+                    .or_else(|| w.strip_prefix("gp"))
+                    .unwrap_or(w);
                 match (w.parse::<u8>(), n < 4) {
                     (Ok(p), true) => pins[n] = p,
                     _ => n = 5,
@@ -888,7 +984,10 @@ fn finish_edit(st: &mut State) {
                 n += 1;
             }
             if n != 4 {
-                status(st, format_args!("Four pins: CK+ D0+ D1+ D2+, e.g. 14 12 18 16."));
+                status(
+                    st,
+                    format_args!("Four pins: CK+ D0+ D1+ D2+, e.g. 14 12 18 16."),
+                );
                 return;
             }
             if let Err(e) = glass::hstx::check_pins(pins) {
@@ -916,7 +1015,12 @@ fn sd_pins_ok(st: &mut State) -> bool {
         status(st, format_args!("{}.", e));
         return false;
     }
-    if let Some((p, u)) = st.cfg.sd.iter().find_map(|&p| pin_user(&st.cfg, p, Row::Sd).map(|u| (p, u))) {
+    if let Some((p, u)) = st
+        .cfg
+        .sd
+        .iter()
+        .find_map(|&p| pin_user(&st.cfg, p, Row::Sd).map(|u| (p, u)))
+    {
         status(st, format_args!("GP{} is in use: {}.", p, u));
         return false;
     }
@@ -945,8 +1049,14 @@ fn action(hw: &mut Hw, st: &mut State, row: Row) -> Option<Config> {
                 }
             }
             board::flash_clock(hw.sys_hz, st.cfg.qmi_max_hz());
-            let Ok(ps) = board::psram_init(None, &cands[..n], hw.sys_hz, st.cfg.qmi_max_hz()) else {
-                status(st, format_args!("No PSRAM answered on GP0, GP8, GP19 or GP47 (pins in use skipped)."));
+            let Ok(ps) = board::psram_init(None, &cands[..n], hw.sys_hz, st.cfg.qmi_max_hz())
+            else {
+                status(
+                    st,
+                    format_args!(
+                        "No PSRAM answered on GP0, GP8, GP19 or GP47 (pins in use skipped)."
+                    ),
+                );
                 return None;
             };
             st.cfg.psram_cs = ps.cs;
@@ -955,28 +1065,46 @@ fn action(hw: &mut Hw, st: &mut State, row: Row) -> Option<Config> {
                 let pct = u64::from(done) * 100 / (2 * u64::from(ps.size));
                 if pct != shown {
                     shown = pct;
-                    status(st, format_args!("PSRAM found on GP{}, {} KiB: testing, {}%", ps.cs, ps.size >> 10, pct));
+                    status(
+                        st,
+                        format_args!(
+                            "PSRAM found on GP{}, {} KiB: testing, {}%",
+                            ps.cs,
+                            ps.size >> 10,
+                            pct
+                        ),
+                    );
                     draw_status(st);
                 }
                 poll(hw.con);
             });
             pins::release(ps.cs);
             match r {
-                Ok(()) => status(st, format_args!(
-                    "PSRAM on GP{}: {} KiB at {} MHz, test passed.{}",
-                    ps.cs,
-                    ps.size >> 10,
-                    ps.sck_hz / 1_000_000,
-                    if ps.size > 8 << 20 { "" } else { " Nothing past 8 MiB." }
-                )),
-                Err((at, want, got)) => status(st, format_args!(
-                    "PSRAM on GP{}, {} KiB: FAILED at {:#x}, wrote {:08x}, read {:08x}.",
-                    ps.cs,
-                    ps.size >> 10,
-                    at,
-                    want,
-                    got
-                )),
+                Ok(()) => status(
+                    st,
+                    format_args!(
+                        "PSRAM on GP{}: {} KiB at {} MHz, test passed.{}",
+                        ps.cs,
+                        ps.size >> 10,
+                        ps.sck_hz / 1_000_000,
+                        if ps.size > 8 << 20 {
+                            ""
+                        } else {
+                            " Nothing past 8 MiB."
+                        }
+                    ),
+                ),
+                Err((at, want, got)) => status(
+                    st,
+                    format_args!(
+                        "PSRAM on GP{}, {} KiB: FAILED at {:#x}, wrote {:08x}, read {:08x}.",
+                        ps.cs,
+                        ps.size >> 10,
+                        at,
+                        want,
+                        got
+                    ),
+                ),
             }
         }
         Row::TestSd => {
@@ -1004,7 +1132,10 @@ fn action(hw: &mut Hw, st: &mut State, row: Row) -> Option<Config> {
         Row::TestRadio => {
             let [_, dio, _, clk] = st.cfg.wifi;
             if !(dio < 32 && clk < 32 || dio >= 16 && clk >= 16) {
-                status(st, format_args!("Wi-Fi DIO and CLK must both be in GP0-31 or in GP16-47."));
+                status(
+                    st,
+                    format_args!("Wi-Fi DIO and CLK must both be in GP0-31 or in GP16-47."),
+                );
                 return None;
             }
             status(st, format_args!("Powering the radio up..."));
@@ -1014,7 +1145,13 @@ fn action(hw: &mut Hw, st: &mut State, row: Row) -> Option<Config> {
             if v == 0xfeed_bead {
                 status(st, format_args!("The Wi-Fi radio answers."));
             } else {
-                status(st, format_args!("No Wi-Fi radio answered (read {:#010x}, want 0xfeedbead).", v));
+                status(
+                    st,
+                    format_args!(
+                        "No Wi-Fi radio answered (read {:#010x}, want 0xfeedbead).",
+                        v
+                    ),
+                );
             }
         }
         Row::SaveBoot => {
@@ -1025,11 +1162,17 @@ fn action(hw: &mut Hw, st: &mut State, row: Row) -> Option<Config> {
             let mut img = [0u8; config::LEN];
             st.cfg.encode(&mut img);
             if let Err(e) = flash::write_config(&img) {
-                status(st, format_args!("Not saved: the flash write failed ({}).", e));
+                status(
+                    st,
+                    format_args!("Not saved: the flash write failed ({}).", e),
+                );
                 return None;
             }
             if Config::load().ok() != Some(st.cfg) {
-                status(st, format_args!("Not saved: the flash reads back differently."));
+                status(
+                    st,
+                    format_args!("Not saved: the flash reads back differently."),
+                );
                 return None;
             }
             st.saved = Some(st.cfg);
@@ -1041,7 +1184,12 @@ fn action(hw: &mut Hw, st: &mut State, row: Row) -> Option<Config> {
         },
         Row::Defaults => {
             st.cfg = with_own(Config::for_board(st.cfg.board), &st.cfg);
-            status(st, format_args!("The board's defaults restored (network and name kept); not saved yet."));
+            status(
+                st,
+                format_args!(
+                    "The board's defaults restored (network and name kept); not saved yet."
+                ),
+            );
         }
         _ => {}
     }
@@ -1077,17 +1225,41 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: &mut Option<Config>, why: Why) -> Co
         cr: false,
     };
     match why {
-        Why::Empty => status(&mut st, format_args!("No board config yet: check each line, then Save and boot.")),
-        Why::Legacy => status(&mut st, format_args!("No board config yet; the network is the one wifi.sh stored. Check, then save.")),
-        Why::Invalid => status(&mut st, format_args!("The board config in flash isn't valid: check it, then save.")),
+        Why::Empty => status(
+            &mut st,
+            format_args!("No board config yet: check each line, then Save and boot."),
+        ),
+        Why::Legacy => status(
+            &mut st,
+            format_args!(
+                "No board config yet; the network is the one wifi.sh stored. Check, then save."
+            ),
+        ),
+        Why::Invalid => status(
+            &mut st,
+            format_args!("The board config in flash isn't valid: check it, then save."),
+        ),
         Why::FailedBoots(n) if hw.cpu != st.cfg.cpu => status(
             &mut st,
-            format_args!("{} failed boots in a row: running at {} MHz. Check the settings.", n, Mhz(CPU_PRESETS[0].khz)),
+            format_args!(
+                "{} failed boots in a row: running at {} MHz. Check the settings.",
+                n,
+                Mhz(CPU_PRESETS[0].khz)
+            ),
         ),
-        Why::FailedBoots(n) => status(&mut st, format_args!("{} boots in a row didn't reach Linux's init: check the settings.", n)),
+        Why::FailedBoots(n) => status(
+            &mut st,
+            format_args!(
+                "{} boots in a row didn't reach Linux's init: check the settings.",
+                n
+            ),
+        ),
         Why::Requested => status(&mut st, format_args!("Opened by 'reboot config'.")),
         Why::Key => {}
-        Why::NoPsram => status(&mut st, format_args!("No PSRAM answered: Linux needs it. Check its chip select.")),
+        Why::NoPsram => status(
+            &mut st,
+            format_args!("No PSRAM answered: Linux needs it. Check its chip select."),
+        ),
     }
     draw(hw, &st);
     let chosen = loop {
@@ -1123,7 +1295,10 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: &mut Option<Config>, why: Why) -> Co
                     st.pick = None;
                     if r == Row::Board {
                         let name = st.cfg.board().name;
-                        status(&mut st, format_args!("{} set (network and name kept); not saved yet.", name));
+                        status(
+                            &mut st,
+                            format_args!("{} set (network and name kept); not saved yet.", name),
+                        );
                     } else {
                         status(&mut st, format_args!(""));
                     }
@@ -1148,13 +1323,26 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: &mut Option<Config>, why: Why) -> Co
             continue;
         }
         let before = st.sel;
-        if row == Row::Cpu && st.cfg.display != 0 && matches!(k, Key::Left | Key::Right | Key::Enter | Key::Char(b' ')) {
-            status(&mut st, format_args!("The display's mode sets the CPU speed: change the Display line."));
+        if row == Row::Cpu
+            && st.cfg.display != 0
+            && matches!(k, Key::Left | Key::Right | Key::Enter | Key::Char(b' '))
+        {
+            status(
+                &mut st,
+                format_args!("The display's mode sets the CPU speed: change the Display line."),
+            );
             draw_status(&st);
             continue;
         }
-        if locked(&st.cfg, row) && matches!(k, Key::Left | Key::Right | Key::Enter | Key::Char(b' ')) {
-            status(&mut st, format_args!("The board's wiring sets this: the generic board (Board line) frees the pins."));
+        if locked(&st.cfg, row)
+            && matches!(k, Key::Left | Key::Right | Key::Enter | Key::Char(b' '))
+        {
+            status(
+                &mut st,
+                format_args!(
+                    "The board's wiring sets this: the generic board (Board line) frees the pins."
+                ),
+            );
             draw_status(&st);
             continue;
         }
@@ -1171,8 +1359,16 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: &mut Option<Config>, why: Why) -> Co
                 continue;
             }
             Key::Enter if choices(row) > 0 => {
-                st.pick = Some(Pick { row, at: chosen(&st.cfg, row).unwrap_or(0) });
-                status(&mut st, format_args!("Up and down to choose, Enter to take it, Esc to leave it as it was."));
+                st.pick = Some(Pick {
+                    row,
+                    at: chosen(&st.cfg, row).unwrap_or(0),
+                });
+                status(
+                    &mut st,
+                    format_args!(
+                        "Up and down to choose, Enter to take it, Esc to leave it as it was."
+                    ),
+                );
                 draw_status(&st);
                 if let Some(pk) = &st.pick {
                     draw_pick(&st, pk);

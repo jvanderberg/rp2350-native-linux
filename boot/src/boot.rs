@@ -58,7 +58,11 @@ fn wr(a: usize, v: u32) {
 /// Boots since the last one that got to Linux's init.
 pub fn failed_boots() -> u32 {
     let v = rd(POWMAN_SCRATCH0);
-    if v & BOOTS_MASK == BOOTS_MAGIC { v & !BOOTS_MASK } else { 0 }
+    if v & BOOTS_MASK == BOOTS_MAGIC {
+        v & !BOOTS_MASK
+    } else {
+        0
+    }
 }
 
 pub fn set_failed_boots(n: u32) {

@@ -26,9 +26,18 @@ fn main() {
 /// `field: "value"` (or `field: 32`, `field: &["a", "b"]`) in src/target.rs.
 fn field(src: &str, name: &str) -> String {
     let pre = format!("{name}:");
-    let line = src.lines().map(str::trim).find(|l| l.starts_with(&pre)).unwrap_or_else(|| panic!("src/target.rs: no {name}"));
+    let line = src
+        .lines()
+        .map(str::trim)
+        .find(|l| l.starts_with(&pre))
+        .unwrap_or_else(|| panic!("src/target.rs: no {name}"));
     let v = line[pre.len()..].trim().trim_end_matches(',');
-    v.trim_start_matches("&[").trim_end_matches(']').split(',').map(|x| x.trim().trim_matches('"')).collect::<Vec<_>>().join(",")
+    v.trim_start_matches("&[")
+        .trim_end_matches(']')
+        .split(',')
+        .map(|x| x.trim().trim_matches('"'))
+        .collect::<Vec<_>>()
+        .join(",")
 }
 
 fn check_target(dir: &Path) {
@@ -39,7 +48,11 @@ fn check_target(dir: &Path) {
     let file = format!("atrans/{name}.json");
     println!("cargo:rerun-if-env-changed=RP2350_LINUX");
     let repo = std::env::var_os("RP2350_LINUX").map(std::path::PathBuf::from);
-    let spec = [Some(dir.join("..")), repo].into_iter().flatten().map(|r| r.join(&file)).find(|p| p.exists());
+    let spec = [Some(dir.join("..")), repo]
+        .into_iter()
+        .flatten()
+        .map(|r| r.join(&file))
+        .find(|p| p.exists());
     let Some(spec) = spec else {
         panic!("no {file} beside this crate or in RP2350_LINUX (an rp2350-native-linux checkout): src/target.rs is checked against it");
     };
@@ -51,11 +64,19 @@ fn check_target(dir: &Path) {
         .arg(&spec)
         .output()
         .unwrap_or_else(|e| panic!("{rustc}: {e}"));
-    assert!(out.status.success(), "rustc --print cfg --target {}: {}", spec.display(), String::from_utf8_lossy(&out.stderr));
+    assert!(
+        out.status.success(),
+        "rustc --print cfg --target {}: {}",
+        spec.display(),
+        String::from_utf8_lossy(&out.stderr)
+    );
     let cfg = String::from_utf8(out.stdout).unwrap();
     let values = |key: &str| -> String {
         let pre = format!("{key}=\"");
-        cfg.lines().filter_map(|l| l.strip_prefix(&pre)?.strip_suffix('"')).collect::<Vec<_>>().join(",")
+        cfg.lines()
+            .filter_map(|l| l.strip_prefix(&pre)?.strip_suffix('"'))
+            .collect::<Vec<_>>()
+            .join(",")
     };
     let mut bad = Vec::new();
     for (f, key) in [
@@ -69,8 +90,15 @@ fn check_target(dir: &Path) {
     ] {
         let (ours, spec_v) = (field(&src, f), values(key));
         if ours != spec_v {
-            bad.push(format!("{f}: src/target.rs has {ours:?}, {} has {key}={spec_v:?}", spec.display()));
+            bad.push(format!(
+                "{f}: src/target.rs has {ours:?}, {} has {key}={spec_v:?}",
+                spec.display()
+            ));
         }
     }
-    assert!(bad.is_empty(), "src/target.rs disagrees with the target spec:\n  {}", bad.join("\n  "));
+    assert!(
+        bad.is_empty(),
+        "src/target.rs disagrees with the target spec:\n  {}",
+        bad.join("\n  ")
+    );
 }

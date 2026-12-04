@@ -26,7 +26,7 @@
 //! core 1 from `wfi`.
 
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{fence, AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, Ordering, fence};
 
 pub const IO: usize = 0x2006_8000;
 pub const IO_SIZE: usize = 0x4000;
@@ -234,8 +234,16 @@ pub struct Ring {
     base: usize,
 }
 
-pub const RX: Ring = Ring { head: NET_RX_HEAD, tail: NET_RX_TAIL, base: NET_RX_RING };
-pub const TX: Ring = Ring { head: NET_TX_HEAD, tail: NET_TX_TAIL, base: NET_TX_RING };
+pub const RX: Ring = Ring {
+    head: NET_RX_HEAD,
+    tail: NET_RX_TAIL,
+    base: NET_RX_RING,
+};
+pub const TX: Ring = Ring {
+    head: NET_TX_HEAD,
+    tail: NET_TX_TAIL,
+    base: NET_TX_RING,
+};
 
 impl Ring {
     pub fn is_empty(&self) -> bool {

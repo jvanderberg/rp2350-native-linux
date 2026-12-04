@@ -52,7 +52,7 @@ mod wifi;
 
 use core::mem::MaybeUninit;
 use core::ptr::{addr_of, addr_of_mut, write_volatile};
-use core::sync::atomic::{compiler_fence, fence, Ordering};
+use core::sync::atomic::{Ordering, compiler_fence, fence};
 
 use console::ring_print;
 use io::{rd, wr};
@@ -145,7 +145,11 @@ fn core1_loop(io: Io, sys_hz: u32) -> ! {
         let pend = rd(NVIC_ISPR0);
         let tick = rd(ICSR) & ICSR_PENDSTSET != 0;
         wr(io::DBG_PASSES, rd(io::DBG_PASSES).wrapping_add(1));
-        for (bit, at) in [(IRQ_USBCTRL, io::DBG_WAKE_USB), (IRQ_PIO0_0, io::DBG_WAKE_PIO), (IRQ_SIO_BELL, io::DBG_WAKE_BELL)] {
+        for (bit, at) in [
+            (IRQ_USBCTRL, io::DBG_WAKE_USB),
+            (IRQ_PIO0_0, io::DBG_WAKE_PIO),
+            (IRQ_SIO_BELL, io::DBG_WAKE_BELL),
+        ] {
             if pend & 1 << bit != 0 {
                 wr(at, rd(at).wrapping_add(1));
             }
@@ -167,7 +171,10 @@ fn core1_loop(io: Io, sys_hz: u32) -> ! {
         if let Some(c) = con.as_mut() {
             c.poll();
             let t = io::now_us() - started;
-            if io.keyboard && t > CONSOLE_KEEP_US && (console::out_empty() || t > CONSOLE_KEEP_MAX_US) {
+            if io.keyboard
+                && t > CONSOLE_KEEP_US
+                && (console::out_empty() || t > CONSOLE_KEEP_MAX_US)
+            {
                 // the console's done: the port is a host from here
                 drop(con.take());
                 keyboard_loop(&mut radio, &mut sd);
@@ -180,7 +187,10 @@ fn core1_loop(io: Io, sys_hz: u32) -> ! {
 /// Keyboard mode, for good: core 1's loop with the USB host in place of the
 /// console. In flash (not core1.x's `core1_loop`): the host isn't a hot path.
 #[inline(never)]
-fn keyboard_loop<F: core::future::Future<Output = ()>>(radio: &mut wifi::RadioService<F>, sd: &mut sd::SdService) -> ! {
+fn keyboard_loop<F: core::future::Future<Output = ()>>(
+    radio: &mut wifi::RadioService<F>,
+    sd: &mut sd::SdService,
+) -> ! {
     let mut host = usbhost::Host::new();
     let mut keys = usb_host::IoKeys::new();
     let mut bus = usb_host::RpBus::new();
@@ -214,7 +224,8 @@ fn sleep(display: bool) {
             return;
         }
         cortex_m::asm::wfi();
-        let woken = rd(NVIC_ISPR0) & (1 << IRQ_USBCTRL | 1 << IRQ_SIO_BELL) != 0 || rd(ICSR) & ICSR_PENDSTSET != 0;
+        let woken = rd(NVIC_ISPR0) & (1 << IRQ_USBCTRL | 1 << IRQ_SIO_BELL) != 0
+            || rd(ICSR) & ICSR_PENDSTSET != 0;
         if !display || woken {
             return;
         }
@@ -386,7 +397,11 @@ fn early() -> Rest {
     // stock speed, in case the saved one is what fails
     let loaded = config::Config::load();
     let mut cfg = loaded.unwrap_or_else(|_| config::Config::defaults_from_flash());
-    let cpu = if failed >= boot::FAILED_BOOTS_MAX { 0 } else { cfg.cpu };
+    let cpu = if failed >= boot::FAILED_BOOTS_MAX {
+        0
+    } else {
+        cfg.cpu
+    };
     let preset = &board::CPU_PRESETS[usize::from(cpu)];
     let clocks = board::init_clocks(
         preset,
@@ -403,7 +418,12 @@ fn early() -> Rest {
     board::timer_ignore_debug_halt();
     let sio = hal::Sio::new(pac.SIO);
     // the GPIO banks out of reset; the pins are used by number from here (`pins`)
-    let _ = hal::gpio::Pins::new(pac.IO_BANK0, pac.PADS_BANK0, sio.gpio_bank0, &mut pac.RESETS);
+    let _ = hal::gpio::Pins::new(
+        pac.IO_BANK0,
+        pac.PADS_BANK0,
+        sio.gpio_bank0,
+        &mut pac.RESETS,
+    );
     use hal::Clock as _;
     let sys_hz = clocks.system_clock.freq().to_Hz();
     let peri_hz = clocks.peripheral_clock.freq().to_Hz();
@@ -412,7 +432,13 @@ fn early() -> Rest {
     io::init();
     flash::init();
     // the USB console, polled here until core 1 takes it over
-    let usb = hal::usb::UsbBus::new(pac.USB, pac.USB_DPRAM, clocks.usb_clock, true, &mut pac.RESETS);
+    let usb = hal::usb::UsbBus::new(
+        pac.USB,
+        pac.USB_DPRAM,
+        clocks.usb_clock,
+        true,
+        &mut pac.RESETS,
+    );
     // SAFETY: the bus allocator is built once, here, before core 1 runs.
     let usb_bus: &'static UsbBusAllocator<hal::usb::UsbBus> =
         unsafe { (*addr_of_mut!(USB_BUS)).write(UsbBusAllocator::new(usb)) };
@@ -444,12 +470,25 @@ fn early() -> Rest {
         _ => None,
     };
     let mut saved = loaded.ok();
-    let mut hw = setup::Hw { con: &mut con, resets: &mut pac.RESETS, sys_hz, peri_hz, cpu };
+    let mut hw = setup::Hw {
+        con: &mut con,
+        resets: &mut pac.RESETS,
+        sys_hz,
+        peri_hz,
+        cpu,
+    };
     let legacy = matches!(loaded, Err(config::Missing::Legacy));
     match why {
         Some(w) => cfg = setup::run(&mut hw, cfg, &mut saved, w),
-        None if request != boot::REQ_NO_COUNTDOWN && cfg.countdown > 0 && setup::countdown(hw.con, cfg.countdown) => {
-            let w = if legacy { setup::Why::Legacy } else { setup::Why::Key };
+        None if request != boot::REQ_NO_COUNTDOWN
+            && cfg.countdown > 0
+            && setup::countdown(hw.con, cfg.countdown) =>
+        {
+            let w = if legacy {
+                setup::Why::Legacy
+            } else {
+                setup::Why::Key
+            };
             cfg = setup::run(&mut hw, cfg, &mut saved, w);
         }
         None => {}
@@ -461,7 +500,11 @@ fn early() -> Rest {
     // PSRAM first: its setup puts the QMI in direct mode, when no other core
     // may fetch from flash (core 1 starts below)
     let ps = loop {
-        let want = if cfg.psram_cs == config::CS_AUTO { None } else { Some(cfg.psram_cs) };
+        let want = if cfg.psram_cs == config::CS_AUTO {
+            None
+        } else {
+            Some(cfg.psram_cs)
+        };
         let used = cfg.used_pins();
         let mut cands = [0u8; 4];
         let mut n = 0;
@@ -474,7 +517,10 @@ fn early() -> Rest {
         match board::psram_init(want, &cands[..n], sys_hz, cfg.qmi_max_hz()) {
             Ok(p) => break p,
             Err(e) => {
-                say_now(hw.con, format_args!("nativeboot: PSRAM init failed: {:?}\n", e));
+                say_now(
+                    hw.con,
+                    format_args!("nativeboot: PSRAM init failed: {:?}\n", e),
+                );
                 cfg = setup::run(&mut hw, cfg, &mut saved, setup::Why::NoPsram);
             }
         }
@@ -513,7 +559,18 @@ struct Rest {
 /// (`early`).
 #[inline(never)]
 fn boot_linux(r: Rest) -> ! {
-    let Rest { mut con, cfg, ps, pio0, mut psm, mut ppb, mut fifo, mut resets, sys_hz, peri_hz } = r;
+    let Rest {
+        mut con,
+        cfg,
+        ps,
+        pio0,
+        mut psm,
+        mut ppb,
+        mut fifo,
+        mut resets,
+        sys_hz,
+        peri_hz,
+    } = r;
     let resets = &mut resets;
     let mem = ps.size.min(8 << 20);
     // kernel RAM: ATRANS5 -> PSRAM 0..4 MiB, ATRANS6 -> 4..8 MiB (SIZE in 4 KiB pages)
@@ -530,17 +587,25 @@ fn boot_linux(r: Rest) -> ! {
 
     // the SD card, looked for now so a card that is in is there when Linux probes
     let sd = sd::SdService::new(sd::BoardSd::new(sd::SdPins(cfg.sd), resets, peri_hz));
-    say_now(&mut con, format_args!(
-        "nativeboot: SD card (SPI{}): {}\n",
-        pins::spi_block(cfg.sd[config::SD_SCK]),
-        if sd.present() { "present" } else { "none" }
-    ));
+    say_now(
+        &mut con,
+        format_args!(
+            "nativeboot: SD card (SPI{}): {}\n",
+            pins::spi_block(cfg.sd[config::SD_SCK]),
+            if sd.present() { "present" } else { "none" }
+        ),
+    );
 
     // the Wi-Fi radio (PIO0); it comes up on core 1 while Linux boots
     let creds = wifi::Creds::from_config(cfg);
     match creds {
-        Some(c) => say(format_args!("nativeboot: Wi-Fi: joining {:?} in the background\n", c.ssid())),
-        None => say(format_args!("nativeboot: Wi-Fi: no network configured (setup)\n")),
+        Some(c) => say(format_args!(
+            "nativeboot: Wi-Fi: joining {:?} in the background\n",
+            c.ssid()
+        )),
+        None => say(format_args!(
+            "nativeboot: Wi-Fi: no network configured (setup)\n"
+        )),
     }
     let radio = wifi::driver(pio0, resets, sys_hz, wifi::RadioPins(cfg.wifi), creds);
 
@@ -560,9 +625,16 @@ fn boot_linux(r: Rest) -> ! {
     // the display: its mode must be the CPU speed (not after failed boots,
     // at the stock speed), and the tree must have room for its area
     let mode = cfg.mode().filter(|m| m.cpu_khz * 1000 == sys_hz);
-    let want = fdt::Want { display: mode.is_some(), keyboard: cfg.usb == config::USB_KEYBOARD };
+    let want = fdt::Want {
+        display: mode.is_some(),
+        keyboard: cfg.usb == config::USB_KEYBOARD,
+    };
     // PSRAM past the kernel's RAM: Linux's ATRANS high pool, if setup says so
-    let high = if cfg.psram_high == config::PSRAM_HIGH_POOL { ps.size - mem } else { 0 };
+    let high = if cfg.psram_high == config::PSRAM_HIGH_POOL {
+        ps.size - mem
+    } else {
+        0
+    };
     let tree = fdt::patch(DTB, cfg, ps.cs, mem, high, sys_hz, want);
     let display = match mode {
         Some(m) if tree.display => video::start(m, cfg.display, cfg.hdmi_pins(), sys_hz),
@@ -570,9 +642,17 @@ fn boot_linux(r: Rest) -> ! {
     };
     let keyboard = display && tree.keyboard;
 
-    let io = Io { con, radio, sd, display, keyboard };
+    let io = Io {
+        con,
+        radio,
+        sd,
+        display,
+        keyboard,
+    };
     let mut mc = hal::multicore::Multicore::new(&mut psm, &mut ppb, &mut fifo);
-    mc.cores()[1].spawn(CORE1_STACK.take().unwrap(), move || core1_loop(io, sys_hz)).unwrap();
+    mc.cores()[1]
+        .spawn(CORE1_STACK.take().unwrap(), move || core1_loop(io, sys_hz))
+        .unwrap();
 
     say(format_args!(
         "nativeboot: PSRAM {} KiB (CS GP{}) at {} MHz, kernel RAM {} KiB at 0x11400000, high pool {} KiB; kernel {:#x}, DTB {:#x}{}\n",
@@ -587,7 +667,10 @@ fn boot_linux(r: Rest) -> ! {
     ));
     if tree.disabled != 0 {
         let mut m = Msg::new();
-        let _ = core::fmt::write(&mut m, format_args!("nativeboot: core 1 has their pins, so Linux gets no:"));
+        let _ = core::fmt::write(
+            &mut m,
+            format_args!("nativeboot: core 1 has their pins, so Linux gets no:"),
+        );
         for n in fdt::disabled_names(tree.disabled) {
             let _ = core::fmt::write(&mut m, format_args!(" {}", n));
         }
@@ -601,9 +684,15 @@ fn boot_linux(r: Rest) -> ! {
                 m.name, ck, d0, d1, d2
             ));
         } else if mode.is_none() {
-            say(format_args!("nativeboot: HDMI off: {} needs the CPU at {} MHz\n", m.name, board::Mhz(m.cpu_khz)));
+            say(format_args!(
+                "nativeboot: HDMI off: {} needs the CPU at {} MHz\n",
+                m.name,
+                board::Mhz(m.cpu_khz)
+            ));
         } else {
-            say(format_args!("nativeboot: HDMI off: no room in SRAM for it (or no display node in the tree)\n"));
+            say(format_args!(
+                "nativeboot: HDMI off: no room in SRAM for it (or no display node in the tree)\n"
+            ));
         }
     }
     if keyboard {
@@ -612,7 +701,10 @@ fn boot_linux(r: Rest) -> ! {
         ));
     }
     let (used, size) = stack_used();
-    say(format_args!("nativeboot: core 0 stack: {} of {} bytes used\n", used, size));
+    say(format_args!(
+        "nativeboot: core 0 stack: {} of {} bytes used\n",
+        used, size
+    ));
     say(format_args!("nativeboot: starting Linux\n"));
     // give core 1 a moment to forward the banner if a terminal is open
     let t0 = rd(TIMERAWL);
@@ -632,7 +724,10 @@ struct Msg {
 }
 impl Msg {
     fn new() -> Self {
-        Msg { buf: [0; 192], len: 0 }
+        Msg {
+            buf: [0; 192],
+            len: 0,
+        }
     }
     fn as_str(&self) -> &str {
         core::str::from_utf8(&self.buf[..self.len]).unwrap_or("")

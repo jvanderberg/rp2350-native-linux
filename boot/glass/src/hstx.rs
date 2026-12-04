@@ -106,7 +106,10 @@ pub const fn partner(p: u8) -> u8 {
 /// Whether `pins` (+ pins of CK, D0, D1, D2) are four different pairs of
 /// GP12-GP19.
 pub fn check_pins(pins: [u8; 4]) -> Result<(), &'static str> {
-    if pins.iter().any(|&p| !(FIRST_PIN..FIRST_PIN + PINS).contains(&p)) {
+    if pins
+        .iter()
+        .any(|&p| !(FIRST_PIN..FIRST_PIN + PINS).contains(&p))
+    {
         return Err("HDMI pins must be GP12 to GP19");
     }
     for i in 0..4 {
@@ -223,7 +226,10 @@ mod tests {
             (px.rotate_right(rot) & 0xff) >> (8 - nbits)
         };
         let px = 0b10101_110011_01101;
-        assert_eq!((lane(2, px), lane(1, px), lane(0, px)), (0b10101, 0b110011, 0b01101));
+        assert_eq!(
+            (lane(2, px), lane(1, px), lane(0, px)),
+            (0b10101, 0b110011, 0b01101)
+        );
         // two pixels a word, the first in the low half
         assert_eq!((EXPAND_SHIFT >> 24 & 31, EXPAND_SHIFT >> 16 & 31), (2, 16));
     }

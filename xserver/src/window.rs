@@ -52,7 +52,18 @@ pub struct Win {
 
 impl Win {
     #[allow(clippy::too_many_arguments)]
-    pub fn new(id: u32, parent: u32, owner: u32, x: i32, y: i32, w: i32, h: i32, bw: i32, scale: i32, input_only: bool) -> Win {
+    pub fn new(
+        id: u32,
+        parent: u32,
+        owner: u32,
+        x: i32,
+        y: i32,
+        w: i32,
+        h: i32,
+        bw: i32,
+        scale: i32,
+        input_only: bool,
+    ) -> Win {
         Win {
             id,
             parent,
@@ -62,9 +73,17 @@ impl Win {
             w,
             h,
             bw,
-            depth: if input_only { 0 } else { crate::visual::get().depth },
+            depth: if input_only {
+                0
+            } else {
+                crate::visual::get().depth
+            },
             input_only,
-            pix: if input_only || scale == 0 { None } else { Some(Pix::new_ref(w, h, crate::visual::get().depth, scale)) },
+            pix: if input_only || scale == 0 {
+                None
+            } else {
+                Some(Pix::new_ref(w, h, crate::visual::get().depth, scale))
+            },
             bg: Bg::None,
             border: Bg::Pixel(0),
             bit_gravity: 0,
@@ -135,7 +154,14 @@ pub enum Cursor {
     /// a glyph of the standard cursor font (cursorfont.h)
     Shape(u16),
     /// RGBA, w x h device pixels at scale `scale`, hot spot in device pixels
-    Image { w: u32, h: u32, hx: u32, hy: u32, rgba: Vec<u8>, scale: i32 },
+    Image {
+        w: u32,
+        h: u32,
+        hx: u32,
+        hy: u32,
+        rgba: Vec<u8>,
+        scale: i32,
+    },
 }
 
 #[derive(Clone)]
@@ -177,7 +203,8 @@ fn covers(pattern: (u8, u16), detail: u8, mods: u16) -> bool {
 
 impl ButtonGrab {
     fn matches(&self, button: u8, mods: u16) -> bool {
-        covers((self.button, self.mods), button, mods) && !self.except.iter().any(|&e| covers(e, button, mods))
+        covers((self.button, self.mods), button, mods)
+            && !self.except.iter().any(|&e| covers(e, button, mods))
     }
 }
 
@@ -185,7 +212,8 @@ impl ButtonGrab {
 /// (detail, mods, its exceptions): whether the grab is left at all. A grab
 /// wider than what is let go keeps the rest, as Xorg does.
 fn ungrab(grab: (u8, u16), except: &mut Vec<(u8, u16)>, pattern: (u8, u16)) -> bool {
-    let overlaps = (grab.0 == 0 || pattern.0 == 0 || grab.0 == pattern.0) && (grab.1 == ANY_MODIFIER || pattern.1 == ANY_MODIFIER || grab.1 == pattern.1);
+    let overlaps = (grab.0 == 0 || pattern.0 == 0 || grab.0 == pattern.0)
+        && (grab.1 == ANY_MODIFIER || pattern.1 == ANY_MODIFIER || grab.1 == pattern.1);
     if !overlaps {
         return true;
     }
@@ -220,7 +248,8 @@ pub struct KeyGrab {
 
 impl KeyGrab {
     fn matches(&self, key: u8, mods: u16) -> bool {
-        covers((self.key, self.mods), key, mods) && !self.except.iter().any(|&e| covers(e, key, mods))
+        covers((self.key, self.mods), key, mods)
+            && !self.except.iter().any(|&e| covers(e, key, mods))
     }
 }
 
@@ -297,7 +326,9 @@ impl Server {
 
     pub fn toplevel_of(&self, mut win: u32) -> u32 {
         loop {
-            let Some(w) = self.wins.get(&win) else { return 0 };
+            let Some(w) = self.wins.get(&win) else {
+                return 0;
+            };
             if w.parent == ROOT || w.parent == 0 {
                 return if w.parent == 0 { 0 } else { win };
             }
@@ -307,7 +338,9 @@ impl Server {
 
     pub fn viewable(&self, mut win: u32) -> bool {
         loop {
-            let Some(w) = self.wins.get(&win) else { return false };
+            let Some(w) = self.wins.get(&win) else {
+                return false;
+            };
             if !w.mapped {
                 return false;
             }
@@ -332,7 +365,9 @@ impl Server {
 
     /// Where a window's inside starts, in root coordinates.
     pub fn root_origin(&self, win: u32) -> (i32, i32) {
-        let Some(w) = self.wins.get(&win) else { return (0, 0) };
+        let Some(w) = self.wins.get(&win) else {
+            return (0, 0);
+        };
         if w.parent == 0 {
             return (0, 0);
         }
@@ -361,8 +396,15 @@ impl Server {
 
     /// Send ev to every client that selected one of mask on win; whether any did.
     pub fn deliver(&mut self, win: u32, mask: u32, ev: &[u8; 32]) -> bool {
-        let Some(w) = self.wins.get(&win) else { return false };
-        let to: Vec<u32> = w.sel.iter().filter(|s| s.1 & mask != 0).map(|s| s.0).collect();
+        let Some(w) = self.wins.get(&win) else {
+            return false;
+        };
+        let to: Vec<u32> = w
+            .sel
+            .iter()
+            .filter(|s| s.1 & mask != 0)
+            .map(|s| s.0)
+            .collect();
         for c in &to {
             self.send_event(*c, ev);
         }
@@ -452,7 +494,12 @@ impl Server {
             5 => {
                 need(rq, 8)?;
                 let win = g32(rq, 4);
-                let kids = self.wins.get(&win).ok_or(err(BAD_WINDOW, win))?.children.clone();
+                let kids = self
+                    .wins
+                    .get(&win)
+                    .ok_or(err(BAD_WINDOW, win))?
+                    .children
+                    .clone();
                 for k in kids.into_iter().rev() {
                     if k != SERVER_WIN {
                         self.destroy_window(k);
@@ -474,7 +521,12 @@ impl Server {
             9 => {
                 need(rq, 8)?;
                 let win = g32(rq, 4);
-                let kids = self.wins.get(&win).ok_or(err(BAD_WINDOW, win))?.children.clone();
+                let kids = self
+                    .wins
+                    .get(&win)
+                    .ok_or(err(BAD_WINDOW, win))?
+                    .children
+                    .clone();
                 for k in kids {
                     self.map_window(k);
                 }
@@ -492,7 +544,12 @@ impl Server {
             11 => {
                 need(rq, 8)?;
                 let win = g32(rq, 4);
-                let kids = self.wins.get(&win).ok_or(err(BAD_WINDOW, win))?.children.clone();
+                let kids = self
+                    .wins
+                    .get(&win)
+                    .ok_or(err(BAD_WINDOW, win))?
+                    .children
+                    .clone();
                 for k in kids.into_iter().rev() {
                     self.unmap_window(k);
                 }
@@ -521,7 +578,12 @@ impl Server {
                 let mut r = vec![0u8; 32];
                 s32(&mut r, 8, ROOT);
                 s32(&mut r, 12, w.parent);
-                let kids: Vec<u32> = w.children.iter().copied().filter(|c| *c != SERVER_WIN).collect();
+                let kids: Vec<u32> = w
+                    .children
+                    .iter()
+                    .copied()
+                    .filter(|c| *c != SERVER_WIN)
+                    .collect();
                 s16(&mut r, 16, kids.len() as u16);
                 for c in kids {
                     p32(&mut r, c);
@@ -543,7 +605,9 @@ impl Server {
                 need(rq, 12)?;
                 let (button, win, mods) = (rq[1], g32(rq, 4), g16(rq, 8));
                 let w = self.wins.get_mut(&win).ok_or(err(BAD_WINDOW, win))?;
-                w.button_grabs.retain_mut(|g| g.client != cid || ungrab((g.button, g.mods), &mut g.except, (button, mods)));
+                w.button_grabs.retain_mut(|g| {
+                    g.client != cid || ungrab((g.button, g.mods), &mut g.except, (button, mods))
+                });
                 Ok(())
             }
             35 => {
@@ -571,7 +635,9 @@ impl Server {
                 need(rq, 12)?;
                 let (key, win, mods) = (rq[1], g32(rq, 4), g16(rq, 8));
                 let w = self.wins.get_mut(&win).ok_or(err(BAD_WINDOW, win))?;
-                w.key_grabs.retain_mut(|g| g.client != cid || ungrab((g.key, g.mods), &mut g.except, (key, mods)));
+                w.key_grabs.retain_mut(|g| {
+                    g.client != cid || ungrab((g.key, g.mods), &mut g.except, (key, mods))
+                });
                 Ok(())
             }
             30 => {
@@ -659,7 +725,11 @@ impl Server {
                 need(rq, 12)?;
                 let mut r = vec![0u8; 32];
                 let (w, h) = (g16(rq, 8), g16(rq, 10));
-                let (w, h) = if rq[1] == 0 { (w.min(64), h.min(64)) } else { (w, h) };
+                let (w, h) = if rq[1] == 0 {
+                    (w.min(64), h.min(64))
+                } else {
+                    (w, h)
+                };
                 s16(&mut r, 8, w);
                 s16(&mut r, 10, h);
                 self.reply(cid, r);
@@ -672,7 +742,13 @@ impl Server {
     fn create_window(&mut self, cid: u32, rq: &[u8]) -> XRes {
         need(rq, 32)?;
         let (wid, parent) = (g32(rq, 4), g32(rq, 8));
-        let (x, y, w, h, bw) = (gi16(rq, 12), gi16(rq, 14), g16(rq, 16) as i32, g16(rq, 18) as i32, g16(rq, 20) as i32);
+        let (x, y, w, h, bw) = (
+            gi16(rq, 12),
+            gi16(rq, 14),
+            g16(rq, 16) as i32,
+            g16(rq, 18) as i32,
+            g16(rq, 20) as i32,
+        );
         let class = g16(rq, 22);
         self.new_id(cid, wid)?;
         let p = self.wins.get(&parent).ok_or(err(BAD_WINDOW, parent))?;
@@ -693,7 +769,11 @@ impl Server {
         self.wins.get_mut(&parent).unwrap().children.push(wid);
         if let Err(e) = self.set_attrs(cid, wid, g32(rq, 28), &rq[32..]) {
             self.wins.remove(&wid);
-            self.wins.get_mut(&parent).unwrap().children.retain(|c| *c != wid);
+            self.wins
+                .get_mut(&parent)
+                .unwrap()
+                .children
+                .retain(|c| *c != wid);
             return Err(e);
         }
         // a new window shows its background (black where it has none)
@@ -747,7 +827,9 @@ impl Server {
                 11 => {
                     let exclusive = BUTTON_PRESS_MASK | SUBSTRUCTURE_REDIRECT_MASK | (1 << 18);
                     let w = self.wins.get_mut(&win).unwrap();
-                    if v & exclusive != 0 && w.sel.iter().any(|s| s.0 != cid && s.1 & v & exclusive != 0) {
+                    if v & exclusive != 0
+                        && w.sel.iter().any(|s| s.0 != cid && s.1 & v & exclusive != 0)
+                    {
                         return Err(err(BAD_ACCESS, 0));
                     }
                     w.sel.retain(|s| s.0 != cid);
@@ -830,7 +912,9 @@ impl Server {
         if w <= 0 || h <= 0 {
             return;
         }
-        let Some(wn) = self.wins.get(&win) else { return };
+        let Some(wn) = self.wins.get(&win) else {
+            return;
+        };
         let Some(pix) = wn.pix.clone() else { return };
         // ParentRelative: the first ancestor's background that isn't
         let (mut bgwin, mut ox, mut oy) = (win, 0, 0);
@@ -846,7 +930,11 @@ impl Server {
         let s = self.scale;
         let src = match &self.wins[&bgwin].bg {
             Bg::Pixel(v) => Src::Solid(*v),
-            Bg::Pixmap(t) => Src::Tile { p: t.clone(), ox: -ox * s, oy: -oy * s },
+            Bg::Pixmap(t) => Src::Tile {
+                p: t.clone(),
+                ox: -ox * s,
+                oy: -oy * s,
+            },
             _ if !self.wins[&win].ever_mapped => Src::Solid(0),
             _ => return,
         };
@@ -858,13 +946,22 @@ impl Server {
         if x0 >= x1 {
             return;
         }
-        let spans: Vec<(i32, i32, i32)> = ((y * s).max(0)..((y + h) * s).min(ph)).map(|r| (r, x0, x1)).collect();
-        let paint = Paint { func: 3, pm: !0, src, clip: Default::default() };
+        let spans: Vec<(i32, i32, i32)> = ((y * s).max(0)..((y + h) * s).min(ph))
+            .map(|r| (r, x0, x1))
+            .collect();
+        let paint = Paint {
+            func: 3,
+            pm: !0,
+            src,
+            clip: Default::default(),
+        };
         self.paint_win(win, paint, crate::layout::Marks::Spans(&spans));
     }
 
     pub fn map_window(&mut self, win: u32) {
-        let Some(w) = self.wins.get_mut(&win) else { return };
+        let Some(w) = self.wins.get_mut(&win) else {
+            return;
+        };
         if w.mapped || win == ROOT {
             return;
         }
@@ -901,7 +998,9 @@ impl Server {
     }
 
     pub fn unmap_window(&mut self, win: u32) {
-        let Some(w) = self.wins.get_mut(&win) else { return };
+        let Some(w) = self.wins.get_mut(&win) else {
+            return;
+        };
         if !w.mapped || win == ROOT {
             return;
         }
@@ -999,7 +1098,11 @@ impl Server {
         if old == ROOT {
             self.fe.push(FeCmd::Destroy(win));
         }
-        self.wins.get_mut(&old).unwrap().children.retain(|c| *c != win);
+        self.wins
+            .get_mut(&old)
+            .unwrap()
+            .children
+            .retain(|c| *c != win);
         self.wins.get_mut(&parent).unwrap().children.push(win);
         let w = self.wins.get_mut(&win).unwrap();
         w.parent = parent;
@@ -1100,7 +1203,9 @@ impl Server {
         self.pull(win);
         self.shown.remove(&win);
         self.layout_dirty = true;
-        let Some(wn) = self.wins.get_mut(&win) else { return };
+        let Some(wn) = self.wins.get_mut(&win) else {
+            return;
+        };
         let (ow, oh, g) = (wn.w, wn.h, wn.bit_gravity);
         wn.w = w;
         wn.h = h;
@@ -1155,7 +1260,10 @@ impl Server {
         if !self.wins.contains_key(&win) {
             return Err(err(BAD_WINDOW, win));
         }
-        let (rx, ry) = (self.input.ptr.0.floor() as i32, self.input.ptr.1.floor() as i32);
+        let (rx, ry) = (
+            self.input.ptr.0.floor() as i32,
+            self.input.ptr.1.floor() as i32,
+        );
         let (ox, oy) = self.root_origin(win);
         let mut r = vec![0u8; 32];
         r[1] = 1;
@@ -1173,7 +1281,9 @@ impl Server {
     /// The child of anc on the way down to win, or 0.
     fn child_toward(&self, anc: u32, mut win: u32) -> u32 {
         loop {
-            let Some(w) = self.wins.get(&win) else { return 0 };
+            let Some(w) = self.wins.get(&win) else {
+                return 0;
+            };
             if w.parent == anc {
                 return win;
             }
@@ -1199,7 +1309,12 @@ impl Server {
         let mut child = 0;
         for &c in self.wins[&dst].children.iter().rev() {
             let w = &self.wins[&c];
-            if w.mapped && tx >= w.x && ty >= w.y && tx < w.x + w.w + 2 * w.bw && ty < w.y + w.h + 2 * w.bw {
+            if w.mapped
+                && tx >= w.x
+                && ty >= w.y
+                && tx < w.x + w.w + 2 * w.bw
+                && ty < w.y + w.h + 2 * w.bw
+            {
                 child = c;
                 break;
             }
@@ -1224,7 +1339,14 @@ impl Server {
         } else if !self.viewable(win) {
             3 // NotViewable
         } else {
-            self.input.grab = Some(Grab { client: cid, win, owner_events: rq[1] != 0, mask, cursor, implicit: false });
+            self.input.grab = Some(Grab {
+                client: cid,
+                win,
+                owner_events: rq[1] != 0,
+                mask,
+                cursor,
+                implicit: false,
+            });
             self.update_cursor();
             // a grab with the pointer asynchronous lets a frozen one go
             if rq[10] == 1 {
@@ -1256,13 +1378,29 @@ impl Server {
                 && (g.mods == ANY_MODIFIER || mods == ANY_MODIFIER || g.mods == mods)
                 && !g.except.iter().any(|&e| covers(e, button, mods))
         };
-        if w.button_grabs.iter().any(|g| g.client != cid && overlaps(g)) {
+        if w.button_grabs
+            .iter()
+            .any(|g| g.client != cid && overlaps(g))
+        {
             return Err(err(BAD_ACCESS, win));
         }
         // the newest first, as Xorg keeps them
-        w.button_grabs.retain(|g| !(g.client == cid && g.button == button && g.mods == mods));
+        w.button_grabs
+            .retain(|g| !(g.client == cid && g.button == button && g.mods == mods));
         let sync = rq[10] == 0;
-        w.button_grabs.insert(0, ButtonGrab { client: cid, button, mods, except: Vec::new(), owner_events: rq[1] != 0, sync, mask, cursor });
+        w.button_grabs.insert(
+            0,
+            ButtonGrab {
+                client: cid,
+                button,
+                mods,
+                except: Vec::new(),
+                owner_events: rq[1] != 0,
+                sync,
+                mask,
+                cursor,
+            },
+        );
         Ok(())
     }
 
@@ -1285,9 +1423,20 @@ impl Server {
             return Err(err(BAD_ACCESS, win));
         }
         // the newest first, as Xorg keeps them
-        w.key_grabs.retain(|g| !(g.client == cid && g.key == key && g.mods == mods));
+        w.key_grabs
+            .retain(|g| !(g.client == cid && g.key == key && g.mods == mods));
         let sync = rq[12] == 0;
-        w.key_grabs.insert(0, KeyGrab { client: cid, key, mods, except: Vec::new(), owner_events: rq[1] != 0, sync });
+        w.key_grabs.insert(
+            0,
+            KeyGrab {
+                client: cid,
+                key,
+                mods,
+                except: Vec::new(),
+                owner_events: rq[1] != 0,
+                sync,
+            },
+        );
         Ok(())
     }
 
@@ -1302,14 +1451,21 @@ impl Server {
             return None;
         }
         let mods = self.input.mods & 0xff;
-        let end = if self.is_inferior_or_self(self.input.ptr_win, f) { self.input.ptr_win } else { f };
+        let end = if self.is_inferior_or_self(self.input.ptr_win, f) {
+            self.input.ptr_win
+        } else {
+            f
+        };
         let mut path = self.ancestors(end);
         path.reverse();
         if let Some(i) = under.and_then(|u| path.iter().position(|&w| w == u)) {
             path.drain(..=i);
         }
         path.into_iter().find_map(|w| {
-            let g = self.wins[&w].key_grabs.iter().find(|g| g.matches(key, mods))?;
+            let g = self.wins[&w]
+                .key_grabs
+                .iter()
+                .find(|g| g.matches(key, mods))?;
             Some(((g.client, w, g.owner_events), g.sync))
         })
     }
@@ -1318,7 +1474,9 @@ impl Server {
     /// goes on as if that grab (and any above it) weren't there; then what
     /// was held back.
     fn replay_keyboard(&mut self) {
-        let Some((key, win)) = self.input.key_replay.take() else { return self.thaw_keys() };
+        let Some((key, win)) = self.input.key_replay.take() else {
+            return self.thaw_keys();
+        };
         if !self.input.kgrab.is_some_and(|k| k.1 == win) {
             return self.thaw_keys();
         }
@@ -1361,8 +1519,21 @@ impl Server {
             path.drain(..=i);
         }
         path.into_iter().find_map(|w| {
-            let g = self.wins[&w].button_grabs.iter().find(|g| g.matches(button, mods))?;
-            Some((Grab { client: g.client, win: w, owner_events: g.owner_events, mask: g.mask, cursor: g.cursor, implicit: true }, g.sync))
+            let g = self.wins[&w]
+                .button_grabs
+                .iter()
+                .find(|g| g.matches(button, mods))?;
+            Some((
+                Grab {
+                    client: g.client,
+                    win: w,
+                    owner_events: g.owner_events,
+                    mask: g.mask,
+                    cursor: g.cursor,
+                    implicit: true,
+                },
+                g.sync,
+            ))
         })
     }
 
@@ -1400,12 +1571,18 @@ impl Server {
     /// goes on as if that grab (and any above it) weren't there; then
     /// what was held back.
     fn replay_pointer(&mut self) {
-        let Some((button, win)) = self.input.replay.take() else { return self.thaw() };
+        let Some((button, win)) = self.input.replay.take() else {
+            return self.thaw();
+        };
         if !self.input.grab.as_ref().is_some_and(|g| g.win == win) {
             return self.thaw();
         }
         self.input.grab = None;
-        let bit = if (1..=5).contains(&button) { 0x80u16 << button } else { 0 };
+        let bit = if (1..=5).contains(&button) {
+            0x80u16 << button
+        } else {
+            0
+        };
         let state = self.input.mods | (self.input.buttons & !bit);
         let held = std::mem::take(&mut self.input.frozen);
         self.press(button, state, Some(win));
@@ -1438,7 +1615,10 @@ impl Server {
     pub fn focus_window(&self) -> u32 {
         let kt = self.input.key_top;
         let f = self.input.focus;
-        if f > 1 && self.wins.contains_key(&f) && (kt == 0 || self.toplevel_of(f) == kt || f == ROOT) {
+        if f > 1
+            && self.wins.contains_key(&f)
+            && (kt == 0 || self.toplevel_of(f) == kt || f == ROOT)
+        {
             return f;
         }
         if kt != 0 {
@@ -1555,7 +1735,9 @@ impl Server {
     }
 
     pub fn input_resize(&mut self, top: u32, w: i32, h: i32) {
-        let Some(wn) = self.wins.get(&top) else { return };
+        let Some(wn) = self.wins.get(&top) else {
+            return;
+        };
         if wn.w == w && wn.h == h {
             return;
         }
@@ -1567,7 +1749,9 @@ impl Server {
     }
 
     pub fn input_move(&mut self, top: u32, x: i32, y: i32) {
-        let Some(w) = self.wins.get_mut(&top) else { return };
+        let Some(w) = self.wins.get_mut(&top) else {
+            return;
+        };
         if w.x == x && w.y == y {
             return;
         }
@@ -1579,7 +1763,9 @@ impl Server {
 
     /// Put a top level above the others (a tab brought to the front).
     pub fn input_raise(&mut self, top: u32) {
-        let Some(root) = self.wins.get_mut(&ROOT) else { return };
+        let Some(root) = self.wins.get_mut(&ROOT) else {
+            return;
+        };
         if root.children.last() == Some(&top) || !root.children.contains(&top) {
             return;
         }
@@ -1604,7 +1790,9 @@ impl Server {
     /// and whether the program chose its own position.
     pub fn size_hints(&self, top: u32) -> SizeHints {
         let mut h = SizeHints::default();
-        let Some(p) = self.prop(top, ATOM_WM_NORMAL_HINTS) else { return h };
+        let Some(p) = self.prop(top, ATOM_WM_NORMAL_HINTS) else {
+            return h;
+        };
         let v: Vec<i32> = (0..18).map(|i| g32(&p.data, i * 4) as i32).collect();
         let flags = v[0];
         h.placed = flags & 5 != 0; // USPosition | PPosition
@@ -1632,7 +1820,12 @@ impl Server {
         let w = &self.wins[&win];
         for &c in w.children.iter().rev() {
             let k = &self.wins[&c];
-            if k.mapped && x >= k.x && y >= k.y && x < k.x + k.w + 2 * k.bw && y < k.y + k.h + 2 * k.bw {
+            if k.mapped
+                && x >= k.x
+                && y >= k.y
+                && x < k.x + k.w + 2 * k.bw
+                && y < k.y + k.h + 2 * k.bw
+            {
                 return self.window_at(c, x - k.x - k.bw, y - k.y - k.bw);
             }
         }
@@ -1677,7 +1870,11 @@ impl Server {
             self.input.ptr_top = top;
             self.repoint();
         }
-        let bit = if (1..=5).contains(&button) { 0x80u16 << button } else { 0 };
+        let bit = if (1..=5).contains(&button) {
+            0x80u16 << button
+        } else {
+            0
+        };
         let state = self.input.mods | self.input.buttons;
         if press {
             self.press(button, state, None);
@@ -1704,7 +1901,12 @@ impl Server {
 
     pub fn input_key(&mut self, keycode: u8, press: bool) {
         if let Some(q) = self.input.kfrozen.as_mut() {
-            q.push(HeldKey { key: keycode, press, mods: self.input.mods, repeat: self.input.repeating });
+            q.push(HeldKey {
+                key: keycode,
+                press,
+                mods: self.input.mods,
+                repeat: self.input.repeating,
+            });
             return;
         }
         let (byte, bit) = (keycode as usize / 8, 1u8 << (keycode % 8));
@@ -1721,7 +1923,11 @@ impl Server {
     fn key_event(&mut self, keycode: u8, press: bool, under: Option<u32>) {
         let state = self.input.mods | self.input.buttons;
         let code = if press { KEY_PRESS } else { KEY_RELEASE };
-        let mask = if press { KEY_PRESS_MASK } else { KEY_RELEASE_MASK };
+        let mask = if press {
+            KEY_PRESS_MASK
+        } else {
+            KEY_RELEASE_MASK
+        };
         if press && self.input.kgrab.is_none() {
             if let Some((g, sync)) = self.passive_key_grab(keycode, under) {
                 self.input.kgrab = Some(g);
@@ -1733,7 +1939,11 @@ impl Server {
             }
         }
         if let Some((c, w, owner)) = self.input.kgrab {
-            if !(owner && self.propagate(self.input.ptr_win, mask, Some(c), 0, code, keycode, state).is_some()) {
+            if !(owner
+                && self
+                    .propagate(self.input.ptr_win, mask, Some(c), 0, code, keycode, state)
+                    .is_some())
+            {
                 let ev = self.input_event(code, keycode, w, 0, state);
                 self.send_event(c, &ev);
             }
@@ -1748,8 +1958,16 @@ impl Server {
         if f == 0 {
             return;
         }
-        let src = if self.is_inferior_or_self(self.input.ptr_win, f) { self.input.ptr_win } else { f };
-        let stop = if f == ROOT { 0 } else { self.wins.get(&f).map_or(0, |w| w.parent) };
+        let src = if self.is_inferior_or_self(self.input.ptr_win, f) {
+            self.input.ptr_win
+        } else {
+            f
+        };
+        let stop = if f == ROOT {
+            0
+        } else {
+            self.wins.get(&f).map_or(0, |w| w.parent)
+        };
         self.propagate(src, mask, None, stop, code, keycode, state);
         self.flush();
     }
@@ -1765,7 +1983,12 @@ impl Server {
             let menu = self.wins[&ROOT].children.iter().rev().copied().find(|t| {
                 let w = &self.wins[t];
                 let (x0, y0) = (w.x as f64, w.y as f64);
-                w.mapped && w.override_redirect && px >= x0 && py >= y0 && px < x0 + (w.w + 2 * w.bw) as f64 && py < y0 + (w.h + 2 * w.bw) as f64
+                w.mapped
+                    && w.override_redirect
+                    && px >= x0
+                    && py >= y0
+                    && px < x0 + (w.w + 2 * w.bw) as f64
+                    && py < y0 + (w.h + 2 * w.bw) as f64
             });
             if let Some(m) = menu {
                 self.input.ptr_top = m;
@@ -1826,11 +2049,21 @@ impl Server {
             self.cross_event(ENTER_NOTIFY, b, INFERIOR, a, state);
         } else {
             self.cross_event(LEAVE_NOTIFY, a, NONLINEAR, a, state);
-            let up: Vec<u32> = aa.iter().copied().take_while(|w| *w != common).skip(1).collect();
+            let up: Vec<u32> = aa
+                .iter()
+                .copied()
+                .take_while(|w| *w != common)
+                .skip(1)
+                .collect();
             for w in up {
                 self.cross_event(LEAVE_NOTIFY, w, NONLINEAR_VIRTUAL, a, state);
             }
-            let down: Vec<u32> = ba.iter().copied().take_while(|w| *w != common).skip(1).collect();
+            let down: Vec<u32> = ba
+                .iter()
+                .copied()
+                .take_while(|w| *w != common)
+                .skip(1)
+                .collect();
             for w in down.into_iter().rev() {
                 self.cross_event(ENTER_NOTIFY, w, NONLINEAR_VIRTUAL, b, state);
             }
@@ -1839,15 +2072,32 @@ impl Server {
     }
 
     fn cross_event(&mut self, code: u8, win: u32, detail: u8, toward: u32, state: u16) {
-        let mask = if code == ENTER_NOTIFY { ENTER_WINDOW_MASK } else { LEAVE_WINDOW_MASK };
-        if !self.wins.get(&win).is_some_and(|w| w.all_masks() & mask != 0) {
+        let mask = if code == ENTER_NOTIFY {
+            ENTER_WINDOW_MASK
+        } else {
+            LEAVE_WINDOW_MASK
+        };
+        if !self
+            .wins
+            .get(&win)
+            .is_some_and(|w| w.all_masks() & mask != 0)
+        {
             return;
         }
-        let child = if toward != win && self.is_inferior_or_self(toward, win) { self.child_toward(win, toward) } else { 0 };
+        let child = if toward != win && self.is_inferior_or_self(toward, win) {
+            self.child_toward(win, toward)
+        } else {
+            0
+        };
         let mut e = self.input_event(code, detail, win, child, state);
         let focus = self.focus_window();
         e[30] = 0; // mode Normal
-        e[31] = 0x02 | if self.is_inferior_or_self(focus, win) && focus != 0 { 1 } else { 0 };
+        e[31] = 0x02
+            | if self.is_inferior_or_self(focus, win) && focus != 0 {
+                1
+            } else {
+                0
+            };
         if let Some(g) = &self.input.grab {
             // during a grab, crossing events go only to the grabbing client
             let c = g.client;
@@ -1861,7 +2111,10 @@ impl Server {
 
     /// A key, button, motion or crossing event for window win.
     fn input_event(&self, code: u8, detail: u8, win: u32, child: u32, state: u16) -> [u8; 32] {
-        let (rx, ry) = (self.input.ptr.0.floor() as i32, self.input.ptr.1.floor() as i32);
+        let (rx, ry) = (
+            self.input.ptr.0.floor() as i32,
+            self.input.ptr.1.floor() as i32,
+        );
         let (ox, oy) = self.root_origin(win);
         let mut e = event(code);
         e[1] = detail;
@@ -1882,7 +2135,16 @@ impl Server {
     /// someone selected it (only client `only`, if given), not past `stop`.
     /// Returns the window and the first client it went to.
     #[allow(clippy::too_many_arguments)]
-    fn propagate(&mut self, src: u32, mask: u32, only: Option<u32>, stop: u32, code: u8, detail: u8, state: u16) -> Option<(u32, u32)> {
+    fn propagate(
+        &mut self,
+        src: u32,
+        mask: u32,
+        only: Option<u32>,
+        stop: u32,
+        code: u8,
+        detail: u8,
+        state: u16,
+    ) -> Option<(u32, u32)> {
         let mut w = src;
         let mut child = 0;
         loop {
@@ -1934,7 +2196,16 @@ impl Server {
         let (id, src, mask) = (g32(rq, 4), g32(rq, 8), g32(rq, 12));
         self.new_id(cid, id)?;
         let sp = self.pixmaps.get(&src).ok_or(err(BAD_PIXMAP, src))?.clone();
-        let mp = if mask != 0 { Some(self.pixmaps.get(&mask).ok_or(err(BAD_PIXMAP, mask))?.clone()) } else { None };
+        let mp = if mask != 0 {
+            Some(
+                self.pixmaps
+                    .get(&mask)
+                    .ok_or(err(BAD_PIXMAP, mask))?
+                    .clone(),
+            )
+        } else {
+            None
+        };
         let fore = [g16(rq, 16), g16(rq, 18), g16(rq, 20)].map(|v| (v >> 8) as u8);
         let back = [g16(rq, 22), g16(rq, 24), g16(rq, 26)].map(|v| (v >> 8) as u8);
         let s = self.scale;
@@ -1950,7 +2221,17 @@ impl Server {
                 rgba.extend_from_slice(&[c[0], c[1], c[2], if vis { 255 } else { 0 }]);
             }
         }
-        self.cursors.insert(id, Rc::new(Cursor::Image { w, h, hx, hy, rgba, scale: s }));
+        self.cursors.insert(
+            id,
+            Rc::new(Cursor::Image {
+                w,
+                h,
+                hx,
+                hy,
+                rgba,
+                scale: s,
+            }),
+        );
         Ok(())
     }
 
@@ -1973,7 +2254,11 @@ impl Server {
         }
         let mut c = self.input.grab.as_ref().map_or(0, |g| g.cursor);
         if c == 0 {
-            let mut w = if self.input.grab.is_some() { self.input.grab.as_ref().unwrap().win } else { self.input.ptr_win };
+            let mut w = if self.input.grab.is_some() {
+                self.input.grab.as_ref().unwrap().win
+            } else {
+                self.input.ptr_win
+            };
             while let Some(win) = self.wins.get(&w) {
                 if win.cursor != 0 {
                     c = win.cursor;

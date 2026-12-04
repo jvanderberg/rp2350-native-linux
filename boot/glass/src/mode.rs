@@ -57,7 +57,13 @@ impl Mode {
 }
 
 const fn ax(active: u16, front: u16, sync: u16, back: u16, positive: bool) -> Axis {
-    Axis { active, front, sync, back, positive }
+    Axis {
+        active,
+        front,
+        sync,
+        back,
+        positive,
+    }
 }
 
 /// All at 336 MHz, so the mode can change while Linux runs (no new CPU
@@ -68,17 +74,47 @@ const fn ax(active: u16, front: u16, sync: u16, back: u16, positive: bool) -> Ax
 /// HDMI lines toggling at them the radio couldn't find its network.
 pub const MODES: [Mode; 5] = [
     // 33.6 MHz, 1066 x 525 (31.5 kHz)
-    Mode { name: "640x480 at 60 Hz", cpu_khz: 336_000, hstx_div: 2, h: ax(640, 16, 96, 314, false), v: ax(480, 10, 2, 33, false) },
+    Mode {
+        name: "640x480 at 60 Hz",
+        cpu_khz: 336_000,
+        hstx_div: 2,
+        h: ax(640, 16, 96, 314, false),
+        v: ax(480, 10, 2, 33, false),
+    },
     // 33.6 MHz, 1088 x 517 (30.9 kHz), the PicoMite's timing
-    Mode { name: "848x480 at 60 Hz", cpu_khz: 336_000, hstx_div: 2, h: ax(848, 16, 112, 112, true), v: ax(480, 8, 6, 23, true) },
+    Mode {
+        name: "848x480 at 60 Hz",
+        cpu_khz: 336_000,
+        hstx_div: 2,
+        h: ax(848, 16, 112, 112, true),
+        v: ax(480, 8, 6, 23, true),
+    },
     // 67.2 MHz, 1390 x 806 (48.3 kHz)
-    Mode { name: "1024x768 at 60 Hz", cpu_khz: 336_000, hstx_div: 1, h: ax(1024, 24, 136, 206, false), v: ax(768, 3, 6, 29, false) },
+    Mode {
+        name: "1024x768 at 60 Hz",
+        cpu_khz: 336_000,
+        hstx_div: 1,
+        h: ax(1024, 24, 136, 206, false),
+        v: ax(768, 3, 6, 29, false),
+    },
     // 67.2 MHz, 1493 x 750 (45 kHz)
-    Mode { name: "1280x720 at 60 Hz", cpu_khz: 336_000, hstx_div: 1, h: ax(1280, 32, 40, 141, true), v: ax(720, 5, 5, 20, true) },
+    Mode {
+        name: "1280x720 at 60 Hz",
+        cpu_khz: 336_000,
+        hstx_div: 1,
+        h: ax(1280, 32, 40, 141, true),
+        v: ax(720, 5, 5, 20, true),
+    },
     // CEA's 720p30: lines twice as long as at 60 Hz, so core 1 has twice
     // the time to draw them. 67.2 MHz, 2987 x 750 (22.5 kHz; TVs and
     // capture cards take it, not every monitor)
-    Mode { name: "1280x720 at 30 Hz", cpu_khz: 336_000, hstx_div: 1, h: ax(1280, 1447, 40, 220, true), v: ax(720, 5, 5, 20, true) },
+    Mode {
+        name: "1280x720 at 30 Hz",
+        cpu_khz: 336_000,
+        hstx_div: 1,
+        h: ax(1280, 1447, 40, 220, true),
+        v: ax(720, 5, 5, 20, true),
+    },
 ];
 
 /// The mode the board config's `display` value names (1-based; 0 is off).
@@ -108,7 +144,13 @@ mod tests {
             let hstx = m.cpu_khz / u32::from(m.hstx_div);
             for k in 1..40 {
                 let f = k * hstx;
-                assert!(!(2_400_000..=2_484_000).contains(&f), "{} at {} MHz: {} MHz", m.name, m.cpu_khz / 1000, f / 1000);
+                assert!(
+                    !(2_400_000..=2_484_000).contains(&f),
+                    "{} at {} MHz: {} MHz",
+                    m.name,
+                    m.cpu_khz / 1000,
+                    f / 1000
+                );
             }
         }
     }

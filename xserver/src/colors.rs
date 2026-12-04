@@ -14,8 +14,12 @@ fn table() -> &'static HashMap<String, (u8, u8, u8)> {
         let mut m = HashMap::new();
         for line in RGB_TXT.lines() {
             let mut it = line.split_whitespace();
-            let (Some(r), Some(g), Some(b)) = (it.next(), it.next(), it.next()) else { continue };
-            let (Ok(r), Ok(g), Ok(b)) = (r.parse(), g.parse(), b.parse()) else { continue };
+            let (Some(r), Some(g), Some(b)) = (it.next(), it.next(), it.next()) else {
+                continue;
+            };
+            let (Ok(r), Ok(g), Ok(b)) = (r.parse(), g.parse(), b.parse()) else {
+                continue;
+            };
             let name: String = it.collect::<Vec<_>>().join(" ").to_ascii_lowercase();
             m.insert(name, (r, g, b));
         }
@@ -54,5 +58,7 @@ pub fn lookup(name: &str) -> Option<(u8, u8, u8)> {
         return None;
     }
     let t = table();
-    t.get(&n).copied().or_else(|| t.get(&n.replace(' ', "")).copied())
+    t.get(&n)
+        .copied()
+        .or_else(|| t.get(&n.replace(' ', "")).copied())
 }
