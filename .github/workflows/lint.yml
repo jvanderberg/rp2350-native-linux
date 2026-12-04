@@ -1,0 +1,118 @@
+# rustfmt and clippy (warnings are errors) on every Rust crate, on pushes
+# and pull requests to main.
+#
+# Each crate is linted for the target it is built for: its
+# .cargo/config.toml's, on the toolchain its rust-toolchain.toml names.
+#
+# Not linted here:
+# - boot/cyw43: embassy's cyw43 0.7.0, vendored through boot's
+#   [patch.crates-io] with one change and kept as upstream has it (it is
+#   not a workspace member, so neither cargo fmt nor clippy takes it in);
+# - tinyrust/: a submodule, its own repository's (tinyrust-board's path
+#   dependency: checked out, not linted).
+name: lint
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: lint-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rustfmt:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: true # tinyrust: cargo fmt reads tinyrust-board's metadata
+
+      - name: Rust (rust-toolchain.toml)
+        run: |
+          rustup toolchain install
+          rustup component add rustfmt
+
+      - name: cargo fmt --check
+        run: |
+          set -e
+          for d in boot claude-remote tools/pintester xserver; do
+            echo "::group::$d"
+            (cd "$d" && cargo fmt --all --check)
+            echo "::endgroup::"
+          done
+          # not --all: that would take in its path dependency, ../tinyrust
+          (cd tinyrust-board && rustup toolchain install && rustup component add rustfmt && cargo fmt --check)
+
+  clippy:
+    name: clippy (${{ matrix.name }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # The stub, for thumbv8m.main-none-eabihf (its .cargo/config.toml),
+          # then sdcard, glass and usbhost with their unit tests, which run
+          # on the host.
+          - name: boot
+            os: ubuntu-24.04
+            dir: boot
+            run: |
+              cargo clippy --locked --workspace -- -D warnings
+              cargo clippy --locked -p sdcard -p glass -p usbhost --all-targets --target "$HOST" -- -D warnings
+          # thumbv7m-none-eabi (.cargo/config.toml)
+          - name: claude-remote
+            os: ubuntu-24.04
+            dir: claude-remote
+            run: cargo clippy --locked -- -D warnings
+          # riscv32imac-unknown-none-elf (.cargo/config.toml)
+          - name: pintester
+            os: ubuntu-24.04
+            dir: tools/pintester
+            run: cargo clippy --locked -- -D warnings
+          # thumbv7m-none-eabi, as build.sh builds it; needs the tinyrust
+          # submodule (no Cargo.lock: tinyrust-board's is made by its build)
+          - name: tinyrust-board
+            os: ubuntu-24.04
+            dir: tinyrust-board
+            submodules: true
+            run: cargo clippy --target thumbv7m-none-eabi -- -D warnings
+          # The board build is std from source on a custom target spec
+          # (build.sh, -Z build-std), which clippy doesn't need: Linux is the
+          # board's OS, so the host build here has the same code. macOS is
+          # build.sh's other host, without the glass display and its input.
+          - name: xserver (linux)
+            os: ubuntu-24.04
+            dir: xserver
+            run: cargo clippy --locked --all-targets -- -D warnings
+          - name: xserver (macos)
+            os: macos-15
+            dir: xserver
+            run: cargo clippy --locked --all-targets -- -D warnings
+    defaults:
+      run:
+        working-directory: ${{ matrix.dir }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          submodules: ${{ matrix.submodules || false }}
+
+      - name: Rust (rust-toolchain.toml)
+        run: |
+          rustup toolchain install # the channel and targets of the crate's rust-toolchain.toml
+          rustup component add clippy
+          echo "HOST=$(rustc -vV | sed -n 's/^host: //p')" >> "$GITHUB_ENV"
+          rustup show active-toolchain
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: ${{ matrix.dir }}
+          key: ${{ matrix.name }}
+
+      - name: cargo clippy
+        run: ${{ matrix.run }}
