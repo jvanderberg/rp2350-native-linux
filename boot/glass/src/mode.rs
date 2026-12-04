@@ -164,7 +164,11 @@ mod tests {
     #[test]
     fn shapes() {
         for m in &MODES {
-            assert!(m.v.active as usize % LINES_PER_BLOCK == 0, "{}", m.name);
+            assert!(
+                (m.v.active as usize).is_multiple_of(LINES_PER_BLOCK),
+                "{}",
+                m.name
+            );
             assert!(m.h.active % 4 == 0, "{}", m.name);
             assert!((1..=3).contains(&m.hstx_div));
             assert!(m.pixel_hz() <= 75_000_000);

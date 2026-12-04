@@ -72,7 +72,6 @@ const CELL_ALIASES: [(&str, i32, i32, bool); 20] = [
 #[derive(Clone, Copy, Debug)]
 pub struct Spec {
     pub face: u8,
-    pub px: i32,
     pub spacing: char,
     pub cell_w: i32, // monospaced: every character this wide
     pub ascent: i32,
@@ -132,11 +131,9 @@ pub struct Font {
     metrics: RefCell<HashMap<u32, Option<CharInfo>>>,
 }
 
-impl Font {
-    pub fn is_cursor(&self) -> bool {
-        self.spec.is_none()
-    }
-}
+/// Text's coverage: its box in device pixels (x, y, w, h) and a byte of
+/// coverage for each of its pixels.
+type Coverage = (i32, i32, i32, i32, Vec<u8>);
 
 struct Bitmap {
     xmin: i32,
@@ -180,7 +177,6 @@ impl Catalog {
             let (em, ascent, descent) = self.mono_cell(face, cell_w, px);
             return Spec {
                 face,
-                px,
                 spacing,
                 cell_w,
                 ascent,
@@ -199,7 +195,6 @@ impl Catalog {
         };
         Spec {
             face,
-            px,
             spacing,
             cell_w,
             ascent: lm.ascent.round() as i32,
@@ -379,7 +374,6 @@ impl Catalog {
             // xterm's blank pointer: a font of tiny empty cells
             let spec = Spec {
                 face: MONO,
-                px: 2,
                 spacing: 'c',
                 cell_w: 1,
                 ascent: 2,
@@ -470,14 +464,7 @@ impl Catalog {
 
     /// Lay out code points from pen (x, y) in X pixels; returns the device
     /// coverage box and its coverage, and the pen's end.
-    fn coverage(
-        &self,
-        f: &Font,
-        s: i32,
-        x: i32,
-        y: i32,
-        text: &[u32],
-    ) -> (Option<(i32, i32, i32, i32, Vec<u8>)>, i32) {
+    fn coverage(&self, f: &Font, s: i32, x: i32, y: i32, text: &[u32]) -> (Option<Coverage>, i32) {
         let Some(sp) = f.spec else { return (None, x) };
         let mut pen = x;
         let mut pieces = Vec::new();
@@ -969,7 +956,7 @@ mod tests {
             let mut out = Vec::new();
             cat.each_name("", &mut |n, s| {
                 if glob(pat.as_bytes(), n.as_bytes()) {
-                    out.push((n.to_string(), s().px));
+                    out.push((n.to_string(), format!("{:?}", s())));
                 }
                 true
             });
@@ -987,7 +974,7 @@ mod tests {
             let mut pruned = Vec::new();
             cat.each_name(literal(pat), &mut |n, s| {
                 if glob(pat.as_bytes(), n.as_bytes()) {
-                    pruned.push((n.to_string(), s().px));
+                    pruned.push((n.to_string(), format!("{:?}", s())));
                 }
                 true
             });

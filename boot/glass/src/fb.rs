@@ -176,7 +176,7 @@ pub unsafe fn build_active(
     // the black line over and over: a read ring of its 32 bytes
     let border = DATA | ring_size(5);
     // SAFETY: the caller's (no bounds check: core 1's handler can't panic).
-    let mut put = |b: &mut usize, blk: [u32; 4]| {
+    let put = |b: &mut usize, blk: [u32; 4]| {
         unsafe { *out.add(*b) = blk };
         *b += 1;
     };
@@ -310,7 +310,7 @@ pub unsafe fn pixels<const K: usize>(
 #[inline(always)]
 pub const fn show_at(f: Format, at: u32) -> usize {
     let at = at as usize;
-    if at % 4 == 0 && at <= area::FB_MAX - f.bytes() {
+    if at.is_multiple_of(4) && at <= area::FB_MAX - f.bytes() {
         at
     } else {
         0
@@ -388,7 +388,7 @@ pub unsafe fn pointer_over(f: Format, p: Pointer, rows: *const u32, y: usize, ou
         let (word, mask, v) = if f.small {
             (fx, !0, c * 0x1_0001)
         } else {
-            (fx >> 1, 0xffff << (fx & 1) * 16, c << (fx & 1) * 16)
+            (fx >> 1, 0xffff << ((fx & 1) * 16), c << ((fx & 1) * 16))
         };
         // SAFETY: fx < the width, so its word is in `out` (the caller's).
         unsafe {

@@ -127,7 +127,7 @@ fn fd_size(fd: i32) -> Result<usize, i32> {
         nr::STATX,
         [
             fd as usize,
-            b"\0".as_ptr() as usize,
+            c"".as_ptr() as usize,
             AT_EMPTY_PATH,
             STATX_SIZE,
             buf.as_mut_ptr() as usize,

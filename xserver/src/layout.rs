@@ -323,7 +323,7 @@ impl Server {
         let scr = self.screen.borrow();
         let n = (out.len() / scr.pw as usize).min((scr.ph - y0).max(0) as usize);
         for r in 0..n {
-            let at = ((y0 as usize + r) * scr.pw as usize) as usize;
+            let at = (y0 as usize + r) * scr.pw as usize;
             scr.d
                 .read_to(at, &mut out[r * scr.pw as usize..(r + 1) * scr.pw as usize]);
         }

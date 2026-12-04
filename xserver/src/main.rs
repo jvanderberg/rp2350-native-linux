@@ -148,10 +148,10 @@ struct Board {
 /// device; false to quit.
 fn handle(srv: &mut Server, board: &mut Board, msg: Msg, notify: &Notify) -> bool {
     match msg {
-        Msg::Accept(serial, stream, display) => match srv.free_client_id() {
+        Msg::Accept(serial, stream) => match srv.free_client_id() {
             Some(cid) => match net::start(serial, stream, notify.clone()) {
                 Ok((tx, s)) => {
-                    srv.connect(cid, tx, s, display);
+                    srv.connect(cid, tx, s);
                     srv.conns.insert(serial, cid);
                     board.had_client = true;
                     if srv.verbose {
@@ -193,8 +193,6 @@ fn handle(srv: &mut Server, board: &mut Board, msg: Msg, notify: &Notify) -> boo
                 }
             }
         }
-        #[cfg(not(target_os = "linux"))]
-        Msg::Signal(_) | Msg::Input(..) => {}
         Msg::Cmd(line) => {
             if !control::run(srv, &line) {
                 return false;
@@ -313,6 +311,7 @@ fn main() {
         srv.dirty_rows.clear();
     }
     // the console back as it was (Glass's drop)
+    #[cfg(target_os = "linux")]
     drop(board);
 }
 

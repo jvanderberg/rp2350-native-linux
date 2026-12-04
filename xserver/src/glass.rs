@@ -614,7 +614,7 @@ impl Glass {
                 let (at, len) = (a as usize * row, (b - a) as usize * row);
                 let src = v[at..at + len].as_ptr();
                 self.settle();
-                if src as usize % 4 == 0 && c.copy(src, at, len) {
+                if (src as usize).is_multiple_of(4) && c.copy(src, at, len) {
                     return;
                 }
             }

@@ -196,13 +196,15 @@ mod tests {
         assert!(check_pins(ADAFRUIT_HSTX).is_ok());
         assert!(check_pins([14, 15, 18, 16]).is_err());
         assert!(check_pins([11, 12, 18, 16]).is_err());
+        // a lane's bit register: its two bits' sources
+        let lane = |a: u32, b: u32| a | b << 8;
         let r = bit_regs(DVI_SOCK);
         assert_eq!(r[2], BIT_CLK);
         assert_eq!(r[3], BIT_CLK | BIT_INV);
-        assert_eq!(r[0], 0 | 1 << 8);
-        assert_eq!(r[1], (0 | 1 << 8) | BIT_INV);
-        assert_eq!(r[6], 10 | 11 << 8);
-        assert_eq!(r[4], 20 | 21 << 8);
+        assert_eq!(r[0], lane(0, 1));
+        assert_eq!(r[1], lane(0, 1) | BIT_INV);
+        assert_eq!(r[6], lane(10, 11));
+        assert_eq!(r[4], lane(20, 21));
         // the + pin odd: its - pin is the one below
         let r = bit_regs([15, 13, 19, 17]);
         assert_eq!(r[3], BIT_CLK);
@@ -225,7 +227,8 @@ mod tests {
             let (rot, nbits) = (f & 31, (f >> 5 & 7) + 1);
             (px.rotate_right(rot) & 0xff) >> (8 - nbits)
         };
-        let px = 0b10101_110011_01101;
+        // red, green, blue
+        let px = 0b10101 << 11 | 0b110011 << 5 | 0b01101;
         assert_eq!(
             (lane(2, px), lane(1, px), lane(0, px)),
             (0b10101, 0b110011, 0b01101)

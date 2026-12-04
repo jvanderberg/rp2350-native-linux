@@ -43,11 +43,10 @@ pub struct Gc {
     pub dash_off: i32,
     pub dashes: Vec<u8>,
     pub arc_mode: u8,
-    pub depth: u8,
 }
 
 impl Gc {
-    pub fn new(depth: u8) -> Gc {
+    pub fn new() -> Gc {
         Gc {
             func: 3,
             pm: !0,
@@ -72,7 +71,6 @@ impl Gc {
             dash_off: 0,
             dashes: vec![4, 4],
             arc_mode: 1,
-            depth,
         }
     }
 }
@@ -274,15 +272,10 @@ impl Server {
                 need(rq, 16)?;
                 let (id, d) = (g32(rq, 4), g32(rq, 8));
                 self.new_id(cid, id)?;
-                let (pix, _) = self.drawable(d).or_else(|_| {
-                    if self.wins.contains_key(&d) {
-                        Ok((self.dummy.clone(), None))
-                    } else {
-                        Err(err(BAD_DRAWABLE, d))
-                    }
-                })?;
-                let depth = pix.borrow().depth;
-                let mut gc = Gc::new(depth);
+                if self.drawable(d).is_err() && !self.wins.contains_key(&d) {
+                    return Err(err(BAD_DRAWABLE, d));
+                }
+                let mut gc = Gc::new();
                 self.set_gc_values(&mut gc, g32(rq, 12), &rq[16..])?;
                 self.gcs.insert(id, gc);
                 Ok(())
@@ -561,7 +554,6 @@ impl Server {
                     paint.src = Src::Img {
                         d: Rc::new(d),
                         w: x1 - x0,
-                        h: b1 - b0,
                         x0: x0 + ox,
                         y0: b0 + oy,
                     };
@@ -963,7 +955,6 @@ impl Server {
             paint.src = Src::Img {
                 d: Rc::new(img),
                 w: iw,
-                h: bh * s,
                 x0: dx * s,
                 y0: by,
             };

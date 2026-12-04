@@ -415,10 +415,7 @@ fn main() -> ! {
             board::reboot_to_bootsel();
         }
         let mut buf = [0u8; 64];
-        let got = match serial.read(&mut buf) {
-            Ok(k) => k,
-            Err(_) => 0,
-        };
+        let got = serial.read(&mut buf).unwrap_or_default();
         for &c in &buf[..got] {
             if c != b'\n' && c != b'\r' {
                 if n < line.len() {

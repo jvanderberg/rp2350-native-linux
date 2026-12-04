@@ -376,18 +376,29 @@ pub fn flash_clock(sys_hz: u32, max_hz: u32) {
     flash_timing(m0_timing_fast(sys_hz, max_hz));
 }
 
+/// The peripherals `init_clocks` takes over.
+pub struct ClockPeripherals {
+    pub xosc: hal::pac::XOSC,
+    pub clocks: hal::pac::CLOCKS,
+    pub pll_sys: hal::pac::PLL_SYS,
+    pub pll_usb: hal::pac::PLL_USB,
+}
+
 /// Bring up the clocks at `cpu` (see the module docs), the flash's SCK at
 /// most `qmi_max_hz`, and return the clock manager.
 pub fn init_clocks(
     cpu: &CpuPreset,
     qmi_max_hz: u32,
-    xosc: hal::pac::XOSC,
-    clocks: hal::pac::CLOCKS,
-    pll_sys: hal::pac::PLL_SYS,
-    pll_usb: hal::pac::PLL_USB,
+    p: ClockPeripherals,
     resets: &mut hal::pac::RESETS,
     watchdog: &mut hal::Watchdog,
 ) -> hal::clocks::ClocksManager {
+    let ClockPeripherals {
+        xosc,
+        clocks,
+        pll_sys,
+        pll_usb,
+    } = p;
     use fugit::RateExtU32;
     use hal::pll::{common_configs::PLL_USB_48MHZ, setup_pll_blocking};
     let xosc = hal::xosc::setup_xosc_blocking(xosc, XTAL_HZ.Hz()).unwrap();

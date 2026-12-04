@@ -8,7 +8,7 @@ use crate::font::{Catalog, Font};
 use crate::net::Stream;
 use crate::proto::*;
 use crate::raster::{Pix, PixRef};
-use crate::window::{Cursor, Input, Win};
+use crate::window::{Input, Win};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::sync::mpsc::Sender;
@@ -23,8 +23,6 @@ pub struct Client {
     pub seq: u16,
     pub setup: bool,
     pub bigreq: bool,
-    /// the display number it connected to (each terminal tab has its own)
-    pub display: u32,
 }
 
 #[derive(Clone)]
@@ -47,14 +45,14 @@ pub enum FeCmd {
     Show(u32),
     Hide(u32),
     Destroy(u32),
-    Configure(u32),
-    Title(u32),
-    Hints(u32),
-    Cursor(u32),
-    Raise(u32),
-    Focus(u32),
+    Configure,
+    Title,
+    Hints,
+    Cursor,
+    Raise,
+    Focus,
     Bell,
-    Clipboard(String),
+    Clipboard,
 }
 
 pub struct Server {
@@ -73,7 +71,7 @@ pub struct Server {
     pub pixmaps: HashMap<u32, PixRef>,
     pub gcs: HashMap<u32, Gc>,
     pub fonts: HashMap<u32, Rc<Font>>,
-    pub cursors: HashMap<u32, Rc<Cursor>>,
+    pub cursors: HashSet<u32>,
     pub colormaps: HashSet<u32>,
     pub sels: HashMap<u32, Sel>,
     pub cat: Catalog,
@@ -140,7 +138,7 @@ impl Server {
             pixmaps: HashMap::new(),
             gcs: HashMap::new(),
             fonts: HashMap::new(),
-            cursors: HashMap::new(),
+            cursors: HashSet::new(),
             colormaps: HashSet::new(),
             sels: HashMap::new(),
             cat: Catalog::new(),
@@ -166,7 +164,7 @@ impl Server {
         }
         s.colormaps.insert(COLORMAP);
         s.wins.insert(ROOT, Win::root(screen.0, screen.1));
-        let mut sw = Win::new(SERVER_WIN, ROOT, 0, -1, -1, 1, 1, 0, 0, true);
+        let mut sw = Win::new(ROOT, 0, -1, -1, 1, 1, 0, 0, true);
         sw.owner = 0;
         s.wins.insert(SERVER_WIN, sw);
         s.wins.get_mut(&ROOT).unwrap().children.push(SERVER_WIN);
@@ -185,7 +183,7 @@ impl Server {
 
     // ---- clients ----
 
-    pub fn connect(&mut self, cid: u32, tx: Sender<Vec<u8>>, stream: Stream, display: u32) {
+    pub fn connect(&mut self, cid: u32, tx: Sender<Vec<u8>>, stream: Stream) {
         self.clients.insert(
             cid,
             Client {
@@ -197,7 +195,6 @@ impl Server {
                 seq: 0,
                 setup: false,
                 bigreq: false,
-                display,
             },
         );
     }
@@ -461,7 +458,7 @@ impl Server {
         self.pixmaps.retain(|id, _| !mine(id));
         self.gcs.retain(|id, _| !mine(id));
         self.fonts.retain(|id, _| !mine(id));
-        self.cursors.retain(|id, _| !mine(id));
+        self.cursors.retain(|id| !mine(id));
         self.colormaps.retain(|id| !mine(id));
         self.sels.retain(|_, s| s.client != cid);
         if self.input.frozen.is_some() && self.input.grab.is_none() {
@@ -528,7 +525,7 @@ impl Server {
             || self.pixmaps.contains_key(&id)
             || self.gcs.contains_key(&id)
             || self.fonts.contains_key(&id)
-            || self.cursors.contains_key(&id)
+            || self.cursors.contains(&id)
             || self.colormaps.contains(&id)
     }
 
@@ -741,9 +738,9 @@ impl Server {
         }
         let net_name = self.atom_ids.get("_NET_WM_NAME").copied();
         if name == ATOM_WM_NAME || Some(name) == net_name {
-            self.fe.push(FeCmd::Title(win));
+            self.fe.push(FeCmd::Title);
         } else if name == ATOM_WM_NORMAL_HINTS {
-            self.fe.push(FeCmd::Hints(win));
+            self.fe.push(FeCmd::Hints);
         }
     }
 
@@ -1054,21 +1051,16 @@ impl Server {
             return;
         }
         let _ = cid;
-        let Some(p) = self.prop(SERVER_WIN, prop).cloned() else {
+        if self.prop(SERVER_WIN, prop).is_none() {
             return;
-        };
+        }
         self.wins
             .get_mut(&SERVER_WIN)
             .unwrap()
             .props
             .retain(|q| q.name != prop);
-        let text = if p.ty == ATOM_STRING {
-            p.data.iter().map(|&c| c as char).collect()
-        } else {
-            String::from_utf8_lossy(&p.data).into_owned()
-        };
         self.os_clip = None;
-        self.fe.push(FeCmd::Clipboard(text));
+        self.fe.push(FeCmd::Clipboard);
     }
 
     // ---- colours ----

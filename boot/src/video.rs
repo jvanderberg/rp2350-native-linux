@@ -697,7 +697,7 @@ fn copy_step(m: &'static Mode, f: Format, target: usize, k: Option<usize>) {
         // written before it reads them again: with it more than half a
         // picture past the copy's first row, that is too soon, so the
         // next frame (rows it has yet to read it follows down)
-        let rows = fb::picture_blocks(f) * fb::BLOCK_LINES >> f.small as usize;
+        let rows = (fb::picture_blocks(f) * fb::BLOCK_LINES) >> f.small as usize;
         c.state = match k {
             Some(k)
                 if (((k + 1) * fb::BLOCK_LINES) >> f.small as usize) as u32

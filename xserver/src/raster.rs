@@ -48,6 +48,7 @@ pub enum Buf {
 /// glass framebuffer, `Mem::raw`). A copy is always the process's own.
 pub enum Mem {
     Own(Vec<u8>),
+    #[cfg(any(target_os = "linux", test))]
     Raw(*mut u8, usize),
 }
 
@@ -57,6 +58,7 @@ impl Mem {
     /// # Safety
     /// They stay valid, and nothing else holds a reference to them, for as
     /// long as this does.
+    #[cfg(any(target_os = "linux", test))]
     pub unsafe fn raw(p: *mut u8, len: usize) -> Mem {
         Mem::Raw(p, len)
     }
@@ -74,6 +76,7 @@ impl std::ops::Deref for Mem {
         match self {
             Mem::Own(v) => v,
             // SAFETY: `raw`'s contract.
+            #[cfg(any(target_os = "linux", test))]
             Mem::Raw(p, n) => unsafe { std::slice::from_raw_parts(*p, *n) },
         }
     }
@@ -84,6 +87,7 @@ impl std::ops::DerefMut for Mem {
         match self {
             Mem::Own(v) => v,
             // SAFETY: `raw`'s contract.
+            #[cfg(any(target_os = "linux", test))]
             Mem::Raw(p, n) => unsafe { std::slice::from_raw_parts_mut(*p, *n) },
         }
     }
@@ -282,7 +286,9 @@ impl Buf {
     }
     pub fn copy_within(&mut self, r: std::ops::Range<usize>, to: usize) {
         match self {
-            Buf::Packed { bits, v, .. } if r.start.abs_diff(to) % (8 / *bits as usize) == 0 => {
+            Buf::Packed { bits, v, .. }
+                if r.start.abs_diff(to).is_multiple_of(8 / *bits as usize) =>
+            {
                 // in the same place in their bytes: whole bytes in the middle
                 let per = 8 / *bits as usize;
                 let n = r.end - r.start;
@@ -508,9 +514,7 @@ mod tests {
                         // within one buffer
                         let mut w: Vec<u32> = (0..n).map(|i| s.get(i)).collect();
                         let orig = w.clone();
-                        for i in 0..len {
-                            w[a + i] = orig[b + i];
-                        }
+                        w[a..a + len].copy_from_slice(&orig[b..b + len]);
                         let mut t = s.clone();
                         t.copy_within(b..b + len, a);
                         assert_eq!(
@@ -678,11 +682,10 @@ pub enum Src {
         bg: Option<u32>,
         plane: u32,
     },
-    /// an image w x h whose top left is at (x0, y0) of the destination
+    /// an image w wide whose top left is at (x0, y0) of the destination
     Img {
         d: Rc<Vec<u32>>,
         w: i32,
-        h: i32,
         x0: i32,
         y0: i32,
     },

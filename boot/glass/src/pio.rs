@@ -428,13 +428,12 @@ mod tests {
                             let cell = s.grid[r * t.cols + c];
                             let mut bits = s.font[usize::from(cell & 0xff) * area::FONT_ROWS + gl];
                             let blink_on = (s.frames / 16) & 1 == 0;
-                            if let Some(k) = s.cursor {
-                                if blink_on
-                                    && (k.col, k.row) == (c, r)
-                                    && (k.first..=k.last).contains(&gl)
-                                {
-                                    bits = !bits;
-                                }
+                            if let Some(k) = s.cursor
+                                && blink_on
+                                && (k.col, k.row) == (c, r)
+                                && (k.first..=k.last).contains(&gl)
+                            {
+                                bits = !bits;
                             }
                             let pair = s.pairs[usize::from(cell >> 8)];
                             if bits & (0x8000 >> gx) != 0 {
@@ -553,7 +552,7 @@ mod tests {
         f.text(80, 30, cw, ch);
         font(&mut f, cw, ch);
         for i in 0..80 * 30 {
-            f.cell(i, 0x1f00 | (i % 200) as u16 + 1);
+            f.cell(i, 0x1f00 | ((i % 200) as u16 + 1));
         }
         f.set(area::CURSOR_OFF, 5 | 7 << 16);
         f.set(area::CURSOR_SHAPE_OFF, area::CURSOR_SHOWN | 14 | 15 << 8);

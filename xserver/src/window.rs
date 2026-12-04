@@ -12,7 +12,6 @@
 use crate::proto::*;
 use crate::raster::{Paint, Pix, PixRef, Src};
 use crate::server::{need, FeCmd, Prop, Server};
-use std::rc::Rc;
 
 pub enum Bg {
     None,
@@ -22,7 +21,6 @@ pub enum Bg {
 }
 
 pub struct Win {
-    pub id: u32,
     pub parent: u32,
     pub children: Vec<u32>, // bottom to top
     pub x: i32,
@@ -53,7 +51,6 @@ pub struct Win {
 impl Win {
     #[allow(clippy::too_many_arguments)]
     pub fn new(
-        id: u32,
         parent: u32,
         owner: u32,
         x: i32,
@@ -65,7 +62,6 @@ impl Win {
         input_only: bool,
     ) -> Win {
         Win {
-            id,
             parent,
             children: Vec::new(),
             x,
@@ -102,7 +98,7 @@ impl Win {
         }
     }
     pub fn root(w: i32, h: i32) -> Win {
-        let mut r = Win::new(ROOT, 0, 0, 0, 0, w, h, 0, 0, false);
+        let mut r = Win::new(0, 0, 0, 0, w, h, 0, 0, false);
         r.mapped = true;
         r.ever_mapped = true;
         r.bg = Bg::Pixel(0);
@@ -148,20 +144,6 @@ impl SizeHints {
         }
         (fw.max(1), fh.max(1))
     }
-}
-
-pub enum Cursor {
-    /// a glyph of the standard cursor font (cursorfont.h)
-    Shape(u16),
-    /// RGBA, w x h device pixels at scale `scale`, hot spot in device pixels
-    Image {
-        w: u32,
-        h: u32,
-        hx: u32,
-        hy: u32,
-        rgba: Vec<u8>,
-        scale: i32,
-    },
 }
 
 #[derive(Clone)]
@@ -386,10 +368,6 @@ impl Server {
             self.dirty.insert(top);
         }
         self.layout_dirty = true;
-    }
-
-    pub fn win_pix(&self, win: u32) -> Option<PixRef> {
-        self.wins.get(&win)?.pix.clone()
     }
 
     // ---- events ----
@@ -763,7 +741,7 @@ impl Server {
         if input_only && bw != 0 {
             return Err(err(BAD_MATCH, 0));
         }
-        let mut win = Win::new(wid, parent, cid, x, y, w, h, bw, self.scale, input_only);
+        let mut win = Win::new(parent, cid, x, y, w, h, bw, self.scale, input_only);
         win.cursor = 0;
         self.wins.insert(wid, win);
         self.wins.get_mut(&parent).unwrap().children.push(wid);
@@ -840,7 +818,7 @@ impl Server {
                 12 => self.wins.get_mut(&win).unwrap().dnp = v,
                 13 => self.wins.get_mut(&win).unwrap().colormap = v,
                 14 => {
-                    if v != 0 && !self.cursors.contains_key(&v) {
+                    if v != 0 && !self.cursors.contains(&v) {
                         return Err(err(BAD_CURSOR, v));
                     }
                     self.wins.get_mut(&win).unwrap().cursor = v;
@@ -1167,7 +1145,7 @@ impl Server {
                 _ => p.children.push(win),
             }
             if parent == ROOT && mode == 0 {
-                self.fe.push(FeCmd::Raise(win));
+                self.fe.push(FeCmd::Raise);
             }
         }
         let w = self.wins.get_mut(&win).unwrap();
@@ -1178,7 +1156,7 @@ impl Server {
             self.resize_window(win, wd, ht);
         }
         if parent == ROOT && (resized || moved) {
-            self.fe.push(FeCmd::Configure(win));
+            self.fe.push(FeCmd::Configure);
         }
         if resized || moved || stack.is_some() {
             self.configure_notify(win, false);
@@ -1364,7 +1342,7 @@ impl Server {
         need(rq, 24)?;
         let (win, mask, cursor) = (g32(rq, 4), g16(rq, 8) as u32, g32(rq, 16));
         let (button, mods) = (rq[20], g16(rq, 22));
-        if cursor != 0 && !self.cursors.contains_key(&cursor) {
+        if cursor != 0 && !self.cursors.contains(&cursor) {
             return Err(err(BAD_CURSOR, cursor));
         }
         if mods != ANY_MODIFIER && mods & !0xff != 0 {
@@ -1652,7 +1630,7 @@ impl Server {
         if f > 1 {
             let top = self.toplevel_of(f);
             if top != 0 && top != self.input.key_top {
-                self.fe.push(FeCmd::Focus(top));
+                self.fe.push(FeCmd::Focus);
             }
         }
     }
@@ -1718,20 +1696,6 @@ impl Server {
         if let Some((wp, a)) = self.wm_protocols_has(top, "WM_TAKE_FOCUS") {
             self.client_message(top, wp, a);
         }
-    }
-
-    /// The close button.
-    pub fn input_close(&mut self, top: u32) {
-        if !self.wins.contains_key(&top) {
-            return;
-        }
-        if let Some((wp, a)) = self.wm_protocols_has(top, "WM_DELETE_WINDOW") {
-            self.client_message(top, wp, a);
-        } else {
-            let owner = self.wins[&top].owner;
-            self.close_client(owner);
-        }
-        self.flush();
     }
 
     pub fn input_resize(&mut self, top: u32, w: i32, h: i32) {
@@ -1853,14 +1817,6 @@ impl Server {
         self.flush();
     }
 
-    pub fn input_leave(&mut self, top: u32) {
-        if self.input.ptr_top == top && self.input.buttons == 0 {
-            self.input.ptr_top = 0;
-            self.repoint();
-            self.flush();
-        }
-    }
-
     pub fn input_button(&mut self, top: u32, button: u8, press: bool) {
         if let Some(q) = self.input.frozen.as_mut() {
             q.push(Held::Button(top, button, press));
@@ -1892,6 +1848,7 @@ impl Server {
 
     /// A held key repeating: a release, then a press (the release isn't
     /// sent to clients that asked XKB for detectable auto-repeat).
+    #[cfg(target_os = "linux")]
     pub fn input_key_repeat(&mut self, keycode: u8) {
         self.input.repeating = true;
         self.input_key(keycode, false);
@@ -2195,43 +2152,14 @@ impl Server {
         need(rq, 32)?;
         let (id, src, mask) = (g32(rq, 4), g32(rq, 8), g32(rq, 12));
         self.new_id(cid, id)?;
-        let sp = self.pixmaps.get(&src).ok_or(err(BAD_PIXMAP, src))?.clone();
-        let mp = if mask != 0 {
-            Some(
-                self.pixmaps
-                    .get(&mask)
-                    .ok_or(err(BAD_PIXMAP, mask))?
-                    .clone(),
-            )
-        } else {
-            None
-        };
-        let fore = [g16(rq, 16), g16(rq, 18), g16(rq, 20)].map(|v| (v >> 8) as u8);
-        let back = [g16(rq, 22), g16(rq, 24), g16(rq, 26)].map(|v| (v >> 8) as u8);
-        let s = self.scale;
-        let (hx, hy) = (g16(rq, 28) as u32 * s as u32, g16(rq, 30) as u32 * s as u32);
-        let sp = sp.borrow();
-        let (w, h) = (sp.pw as u32, sp.ph as u32);
-        let mut rgba = Vec::with_capacity((w * h * 4) as usize);
-        for y in 0..h as i32 {
-            for x in 0..w as i32 {
-                let on = sp.at(x, y) & 1 != 0;
-                let vis = mp.as_ref().is_none_or(|m| m.borrow().at(x, y) & 1 != 0);
-                let c = if on { fore } else { back };
-                rgba.extend_from_slice(&[c[0], c[1], c[2], if vis { 255 } else { 0 }]);
-            }
+        // the window system draws its own pointer: a cursor is its id
+        if !self.pixmaps.contains_key(&src) {
+            return Err(err(BAD_PIXMAP, src));
         }
-        self.cursors.insert(
-            id,
-            Rc::new(Cursor::Image {
-                w,
-                h,
-                hx,
-                hy,
-                rgba,
-                scale: s,
-            }),
-        );
+        if mask != 0 && !self.pixmaps.contains_key(&mask) {
+            return Err(err(BAD_PIXMAP, mask));
+        }
+        self.cursors.insert(id);
         Ok(())
     }
 
@@ -2239,9 +2167,10 @@ impl Server {
         need(rq, 32)?;
         let (id, font) = (g32(rq, 4), g32(rq, 8));
         self.new_id(cid, id)?;
-        let f = self.fonts.get(&font).ok_or(err(BAD_FONT, font))?;
-        let glyph = if f.is_cursor() { g16(rq, 16) } else { 68 };
-        self.cursors.insert(id, Rc::new(Cursor::Shape(glyph)));
+        if !self.fonts.contains_key(&font) {
+            return Err(err(BAD_FONT, font));
+        }
+        self.cursors.insert(id);
         Ok(())
     }
 
@@ -2254,10 +2183,9 @@ impl Server {
         }
         let mut c = self.input.grab.as_ref().map_or(0, |g| g.cursor);
         if c == 0 {
-            let mut w = if self.input.grab.is_some() {
-                self.input.grab.as_ref().unwrap().win
-            } else {
-                self.input.ptr_win
+            let mut w = match &self.input.grab {
+                Some(g) => g.win,
+                None => self.input.ptr_win,
             };
             while let Some(win) = self.wins.get(&w) {
                 if win.cursor != 0 {
@@ -2272,7 +2200,7 @@ impl Server {
         }
         if self.input.cursor_shown != (top, c) {
             self.input.cursor_shown = (top, c);
-            self.fe.push(FeCmd::Cursor(top));
+            self.fe.push(FeCmd::Cursor);
         }
     }
 

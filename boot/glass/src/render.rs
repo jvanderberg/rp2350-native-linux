@@ -147,6 +147,11 @@ pub mod tests {
     pub struct Fake {
         pub words: Vec<u32>,
     }
+    impl Default for Fake {
+        fn default() -> Fake {
+            Fake::new()
+        }
+    }
     impl Fake {
         pub fn new() -> Fake {
             Fake {

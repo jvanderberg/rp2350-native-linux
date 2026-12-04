@@ -406,10 +406,12 @@ fn early() -> Rest {
     let clocks = board::init_clocks(
         preset,
         cfg.qmi_max_hz(),
-        pac.XOSC,
-        pac.CLOCKS,
-        pac.PLL_SYS,
-        pac.PLL_USB,
+        board::ClockPeripherals {
+            xosc: pac.XOSC,
+            clocks: pac.CLOCKS,
+            pll_sys: pac.PLL_SYS,
+            pll_usb: pac.PLL_USB,
+        },
         &mut pac.RESETS,
         &mut watchdog,
     );
