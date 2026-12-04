@@ -1,15 +1,17 @@
 # rustfmt and clippy (warnings are errors) on every Rust crate, on pushes
 # and pull requests to main.
 #
-# Each crate is linted for the target it is built for: its
-# .cargo/config.toml's, on the toolchain its rust-toolchain.toml names.
+# Each crate is linted for the target it is built for (its
+# .cargo/config.toml's), on the toolchain of the nearest rust-toolchain.toml:
+# tinyrust-board's own, the repository's for the rest.
 #
 # Not linted here:
 # - boot/cyw43: embassy's cyw43 0.7.0, vendored through boot's
 #   [patch.crates-io] with one change and kept as upstream has it (it is
 #   not a workspace member, so neither cargo fmt nor clippy takes it in);
 # - tinyrust/: a submodule, its own repository's (tinyrust-board's path
-#   dependency: checked out, not linted).
+#   dependency: checked out, not linted);
+# - extras/rust/: tinyrust programs compiled on the board, not cargo crates.
 name: lint
 
 on:
@@ -23,7 +25,8 @@ permissions:
 
 concurrency:
   group: lint-${{ github.ref }}
-  cancel-in-progress: true
+  # a newer push to a PR replaces its run; every push to main keeps its own
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   rustfmt:
@@ -57,13 +60,15 @@ jobs:
       matrix:
         include:
           # The stub, for thumbv8m.main-none-eabihf (its .cargo/config.toml),
-          # then sdcard, glass and usbhost with their unit tests, which run
-          # on the host.
+          # also without core1-sram (load.sh's STUB_CARGO_FLAGS), then
+          # sdcard, glass and usbhost with their unit tests, which run on
+          # the host.
           - name: boot
             os: ubuntu-24.04
             dir: boot
             run: |
               cargo clippy --locked --workspace -- -D warnings
+              cargo clippy --locked --workspace --no-default-features -- -D warnings
               cargo clippy --locked -p sdcard -p glass -p usbhost --all-targets --target "$HOST" -- -D warnings
           # thumbv7m-none-eabi (.cargo/config.toml)
           - name: claude-remote
@@ -82,10 +87,20 @@ jobs:
             dir: tinyrust-board
             submodules: true
             run: cargo clippy --target thumbv7m-none-eabi -- -D warnings
-          # The board build is std from source on a custom target spec
-          # (build.sh, -Z build-std), which clippy doesn't need: Linux is the
-          # board's OS, so the host build here has the same code. macOS is
-          # build.sh's other host, without the glass display and its input.
+          # The board build, as build.sh builds it: std from source for the
+          # ATRANS target spec (32-bit Arm, musl). Checking needs no board
+          # sysroot: nothing is linked.
+          - name: xserver (board)
+            os: ubuntu-24.04
+            dir: xserver
+            components: rust-src
+            run: >-
+              RUSTC_BOOTSTRAP=1 cargo clippy --locked --release
+              -Z build-std=std,panic_abort -Z json-target-spec
+              --target ../atrans/thumbv7em-atrans-linux-musleabi.json
+              --all-targets -- -D warnings
+          # build.sh host: Linux, and macOS (without the glass display and
+          # its input)
           - name: xserver (linux)
             os: ubuntu-24.04
             dir: xserver
@@ -105,7 +120,7 @@ jobs:
       - name: Rust (rust-toolchain.toml)
         run: |
           rustup toolchain install # the channel and targets of the crate's rust-toolchain.toml
-          rustup component add clippy
+          rustup component add clippy ${{ matrix.components }}
           echo "HOST=$(rustc -vV | sed -n 's/^host: //p')" >> "$GITHUB_ENV"
           rustup show active-toolchain
 
