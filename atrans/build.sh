@@ -8,8 +8,10 @@
 #              host/, packages in target/)
 #   extras     the ATRANS tests and busybox, cross-compiled -> /work/atrans-extras
 #              (the extras/ programs are not in the image)
+#   sysroot    /out/atrans-sysroot.tar.gz alone, for the host's Rust builds
+#              (needs only the toolchain)
 #   root       /out/atrans-root (+ /out/atrans-root.tar.gz, /out/atrans-sysroot.tar.gz)
-#   all        all three
+#   all        toolchain, extras and root
 #   make ARGS  make in the Buildroot output (e.g. make dropbear-rebuild)
 set -euo pipefail
 JOBS=$(nproc)
@@ -99,10 +101,18 @@ root() {
   /native/atrans/install-root.sh "$BR" "$EX" "$ROOT"
 }
 
+sysroot() {
+  short_names
+  local sr=/work/atrans-sysroot
+  /native/atrans/make-sysroot.sh "$BR" "$sr"
+  tar -C "$sr" --owner=0 --group=0 -czf /out/atrans-sysroot.tar.gz .
+}
+
 case "$stage" in
   toolchain) toolchain;;
   extras) v3_default; extras;;
   root) root;;
+  sysroot) sysroot;;
   all) toolchain; extras; root;;
   make) shift; buildroot_copy; v3_default; make -C $BR "$@";;
   *) echo "unknown stage $stage" >&2; exit 2;;
