@@ -772,15 +772,17 @@ pub fn crc7(data: &[u8]) -> u8 {
     crc & 0x7F
 }
 
-/// A static, not a const: one copy with a name of its own (a board can
-/// place it, as nativeboot does in SRAM, core1.x).
-static CRC16_TABLE: [u16; 256] = {
-    let mut t = [0u16; 256];
+/// CRC16-CCITT of each nibble value, a nibble at a time: 32 bytes, where
+/// a byte table is 512 (a board's hot path takes block CRCs elsewhere:
+/// nativeboot's DMA sniffer). A static, not a const: one copy with a name
+/// of its own (a board can place it, as nativeboot does in SRAM, core1.x).
+static CRC16_TABLE: [u16; 16] = {
+    let mut t = [0u16; 16];
     let mut i = 0;
-    while i < 256 {
-        let mut c = (i as u16) << 8;
+    while i < 16 {
+        let mut c = (i as u16) << 12;
         let mut k = 0;
-        while k < 8 {
+        while k < 4 {
             c = if c & 0x8000 != 0 {
                 (c << 1) ^ 0x1021
             } else {
@@ -802,7 +804,8 @@ pub fn crc16(data: &[u8]) -> u16 {
 /// The CRC16 of what `crc` covers, then `b`.
 #[inline(always)]
 pub fn crc16_byte(crc: u16, b: u8) -> u16 {
-    (crc << 8) ^ CRC16_TABLE[usize::from((crc >> 8) as u8 ^ b)]
+    let crc = (crc << 4) ^ CRC16_TABLE[usize::from((crc >> 12) as u8 ^ (b >> 4))];
+    (crc << 4) ^ CRC16_TABLE[usize::from((crc >> 12) as u8 ^ (b & 0x0f))]
 }
 
 #[cfg(test)]

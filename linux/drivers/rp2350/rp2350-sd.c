@@ -5,25 +5,31 @@
  * CRCs, retries, insertion and removal). There is no MMC
  * layer: the SD protocol runs on core 1.
  *
- * One request at a time, through the SD card control block of the I/O area
- * (rp2350-io.h): its sector, its direction and up to RPIO_BLK_MAX_SEGS
- * buffers in RAM. Core 1 sends a write straight from them (PSRAM, through
- * the XIP cache both cores share), but never writes them: the blocks of a
- * read come through SRAM slots, and the interrupt copies each one out
- * (rpsd_copy). Core 0 cleans and invalidates the XIP cache by set/way, two
- * operations per line (rp2350-atrans.c), so a line core 1 dirtied between
- * the two would be lost; with only core 0 writing PSRAM, nothing can be.
- * Each copy is checked against the block's CRC16 (stats: mismatch, which
- * should stay 0). Core 1 rings RPIO_BELL_BLK for each block, when it is done,
- * and when the card changed (the size is 0 while there is none); a change
- * updates the capacity (a uevent) and marks the media changed. Partitions
- * are reread by userspace (S03sd: partprobe).
+ * Core 1 has one request at a time, through the SD card control block of
+ * the I/O area (rp2350-io.h): its sector, its direction and up to
+ * RPIO_BLK_MAX_SEGS buffers in RAM. The block layer may queue
+ * RPSD_QUEUE_DEPTH; the rest wait here (pending), and the interrupt that
+ * ends one request hands core 1 the next, so the card isn't left idle
+ * until the block layer comes back. Core 1 sends a write straight from the
+ * buffers (PSRAM, through the XIP cache both cores share), but never
+ * writes them: the blocks of a read come through SRAM slots, and the
+ * interrupt copies each one out (rpsd_copy). Core 0 cleans and invalidates
+ * the XIP cache by set/way, two operations per line (rp2350-atrans.c), so
+ * a line core 1 dirtied between the two would be lost; with only core 0
+ * writing PSRAM, nothing can be. Core 1 has checked each block's CRC16 on
+ * the wire; with verify_crc set, each copy is checked against it again
+ * (stats: mismatch, which should stay 0), at the cost of a pass over every
+ * block in interrupt context. Core 1 rings RPIO_BELL_BLK for each block,
+ * when it is done, and when the card changed (the size is 0 while there is
+ * none); a change updates the capacity (a uevent) and marks the media
+ * changed. Partitions are reread by userspace (S03sd: partprobe).
  */
 #include <linux/blk-mq.h>
 #include <linux/crc-itu-t.h>
 #include <linux/interrupt.h>
 #include <linux/io.h>
 #include <linux/module.h>
+#include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
 #include <linux/workqueue.h>
@@ -32,6 +38,19 @@
 
 #define RPSD_MINORS	16
 #define RPSD_MAX_BYTES	(64 * 1024)
+#define RPSD_QUEUE_DEPTH	2
+
+/* check each read block's copy against its CRC16 (core 1 has checked the
+ * block itself): a debugging aid, off by default */
+static bool verify_crc;
+module_param(verify_crc, bool, 0644);
+MODULE_PARM_DESC(verify_crc, "check each read block copied out against its CRC16");
+
+/* a request's buffers, physically contiguous ones merged (queue_rq) */
+struct rpsd_cmd {
+	u32 op, nseg;
+	u32 addr[RPIO_BLK_MAX_SEGS], len[RPIO_BLK_MAX_SEGS];
+};
 
 struct rpsd {
 	void __iomem *io;
@@ -40,12 +59,10 @@ struct rpsd {
 	struct gendisk *disk;
 	spinlock_t lock;
 	struct request *cur;		/* the request core 1 has */
+	struct list_head pending;	/* queued behind it */
 	u32 req;			/* its number */
 	u32 gen;			/* the card generation last seen */
 	struct work_struct change;
-	/* the request's buffers, where read blocks may go */
-	u32 seg_addr[RPIO_BLK_MAX_SEGS], seg_len[RPIO_BLK_MAX_SEGS];
-	u32 nseg;
 	u32 copied;			/* read blocks copied out (RD_COPIED) */
 	u32 mismatch, bad_dest;		/* copies off their CRC; stray slots */
 };
@@ -63,22 +80,43 @@ static u64 rpsd_sectors(struct rpsd *s)
 	return (u64)hi << 32 | lo;
 }
 
+/* Hand `rq` to core 1 (s->lock held, core 1 idle). */
+static void rpsd_start(struct rpsd *s, struct request *rq)
+{
+	struct rpsd_cmd *c = blk_mq_rq_to_pdu(rq);
+
+	for (u32 i = 0; i < c->nseg; i++) {
+		writel(c->addr[i], s->io + RPIO_BLK_SEGS + 8 * i);
+		writel(c->len[i], s->io + RPIO_BLK_SEGS + 8 * i + 4);
+	}
+	writel(c->op, s->io + RPIO_BLK_OP);
+	writel(c->nseg, s->io + RPIO_BLK_NSEG);
+	writel(lower_32_bits(blk_rq_pos(rq)), s->io + RPIO_BLK_SECTOR_LO);
+	writel(upper_32_bits(blk_rq_pos(rq)), s->io + RPIO_BLK_SECTOR_HI);
+	s->cur = rq;
+	s->req++;
+	wmb();
+	writel(s->req, s->io + RPIO_BLK_REQ);
+	rpio_ring_core1(RPIO_BELL1_BLK);
+}
+
 static blk_status_t rpsd_queue_rq(struct blk_mq_hw_ctx *hctx, const struct blk_mq_queue_data *bd)
 {
 	struct rpsd *s = hctx->queue->queuedata;
 	struct request *rq = bd->rq;
+	struct rpsd_cmd *c = blk_mq_rq_to_pdu(rq);
 	struct req_iterator iter;
 	struct bio_vec bv;
 	unsigned long flags;
-	u32 op, n = 0, last_addr = 0, last_len = 0;
+	u32 n = 0;
 
 	blk_mq_start_request(rq);
 	switch (req_op(rq)) {
 	case REQ_OP_READ:
-		op = RPIO_BLK_OP_READ;
+		c->op = RPIO_BLK_OP_READ;
 		break;
 	case REQ_OP_WRITE:
-		op = RPIO_BLK_OP_WRITE;
+		c->op = RPIO_BLK_OP_WRITE;
 		break;
 	default:
 		return BLK_STS_IOERR;
@@ -89,36 +127,25 @@ static blk_status_t rpsd_queue_rq(struct blk_mq_hw_ctx *hctx, const struct blk_m
 	rq_for_each_segment(bv, rq, iter) {
 		u32 a = (u32)bvec_virt(&bv);
 
-		if (n && last_addr + last_len == a) {
-			last_len += bv.bv_len;
-			writel(last_len, s->io + RPIO_BLK_SEGS + 8 * (n - 1) + 4);
+		if (n && c->addr[n - 1] + c->len[n - 1] == a) {
+			c->len[n - 1] += bv.bv_len;
 			continue;
 		}
 		if (n == RPIO_BLK_MAX_SEGS)
 			return BLK_STS_IOERR;
-		writel(a, s->io + RPIO_BLK_SEGS + 8 * n);
-		writel(bv.bv_len, s->io + RPIO_BLK_SEGS + 8 * n + 4);
-		s->seg_addr[n] = a;
-		last_addr = a;
-		last_len = bv.bv_len;
+		c->addr[n] = a;
+		c->len[n] = bv.bv_len;
 		n++;
 	}
 	if (!n)
 		return BLK_STS_IOERR;
-	for (u32 i = 0; i < n; i++)
-		s->seg_len[i] = readl(s->io + RPIO_BLK_SEGS + 8 * i + 4);
-	s->nseg = n;
-	writel(op, s->io + RPIO_BLK_OP);
-	writel(n, s->io + RPIO_BLK_NSEG);
-	writel(lower_32_bits(blk_rq_pos(rq)), s->io + RPIO_BLK_SECTOR_LO);
-	writel(upper_32_bits(blk_rq_pos(rq)), s->io + RPIO_BLK_SECTOR_HI);
+	c->nseg = n;
 	spin_lock_irqsave(&s->lock, flags);
-	s->cur = rq;
-	s->req++;
-	wmb();
-	writel(s->req, s->io + RPIO_BLK_REQ);
+	if (s->cur)
+		list_add_tail(&rq->queuelist, &s->pending);
+	else
+		rpsd_start(s, rq);
 	spin_unlock_irqrestore(&s->lock, flags);
-	rpio_ring_core1(RPIO_BELL1_BLK);
 	return BLK_STS_OK;
 }
 
@@ -139,8 +166,13 @@ static void rpsd_change(struct work_struct *w)
 /* the block in a slot is for one of the current request's buffers */
 static bool rpsd_dest_ok(struct rpsd *s, u32 a)
 {
-	for (u32 i = 0; i < s->nseg; i++)
-		if (a >= s->seg_addr[i] && a - s->seg_addr[i] <= s->seg_len[i] - RPIO_BLK_RD_SLOT_LEN)
+	struct rpsd_cmd *c;
+
+	if (!s->cur)
+		return false;
+	c = blk_mq_rq_to_pdu(s->cur);
+	for (u32 i = 0; i < c->nseg; i++)
+		if (a >= c->addr[i] && a - c->addr[i] <= c->len[i] - RPIO_BLK_RD_SLOT_LEN)
 			return true;
 	return false;
 }
@@ -153,22 +185,22 @@ static void rpsd_copy(struct rpsd *s)
 	if (filled == s->copied)
 		return;
 	rmb();
-	while (s->copied != filled) {
+	for (; s->copied != filled; s->copied++) {
 		u32 k = s->copied % RPIO_BLK_RD_SLOTS;
 		u32 a = readl(s->io + RPIO_BLK_RD_DEST + 4 * k);
-		u16 crc = readl(s->io + RPIO_BLK_RD_CRC + 4 * k);
 		void __iomem *slot = s->io + RPIO_BLK_RD_SLOT + RPIO_BLK_RD_SLOT_LEN * k;
 
-		if (!s->cur || !rpsd_dest_ok(s, a)) {
+		if (!rpsd_dest_ok(s, a)) {
 			s->bad_dest++;
-		} else {
-			memcpy_fromio((void *)a, slot, RPIO_BLK_RD_SLOT_LEN);
-			if (crc_itu_t(0, (void *)a, RPIO_BLK_RD_SLOT_LEN) != crc) {
-				s->mismatch++;
-				memcpy_fromio((void *)a, slot, RPIO_BLK_RD_SLOT_LEN);
-			}
+			continue;
 		}
-		s->copied++;
+		memcpy_fromio((void *)a, slot, RPIO_BLK_RD_SLOT_LEN);
+		if (unlikely(READ_ONCE(verify_crc)) &&
+		    crc_itu_t(0, (void *)a, RPIO_BLK_RD_SLOT_LEN) !=
+		    (u16)readl(s->io + RPIO_BLK_RD_CRC + 4 * k)) {
+			s->mismatch++;
+			memcpy_fromio((void *)a, slot, RPIO_BLK_RD_SLOT_LEN);
+		}
 	}
 	mb();
 	writel(s->copied, s->io + RPIO_BLK_RD_COPIED);
@@ -192,6 +224,13 @@ static irqreturn_t rpsd_irq(int irq, void *data)
 		s->cur = NULL;
 		if (readl(s->io + RPIO_BLK_STATUS))
 			st = BLK_STS_IOERR;
+		/* core 1 starts on the next at once */
+		if (!list_empty(&s->pending)) {
+			struct request *next = list_first_entry(&s->pending, struct request, queuelist);
+
+			list_del_init(&next->queuelist);
+			rpsd_start(s, next);
+		}
 	}
 	spin_unlock(&s->lock);
 	if (rq)
@@ -258,6 +297,7 @@ static int rpsd_probe(struct platform_device *pdev)
 	if (irq < 0)
 		return irq;
 	spin_lock_init(&s->lock);
+	INIT_LIST_HEAD(&s->pending);
 	INIT_WORK(&s->change, rpsd_change);
 	s->req = readl(s->io + RPIO_BLK_DONE);
 	s->gen = readl(s->io + RPIO_BLK_GEN);
@@ -274,7 +314,8 @@ static int rpsd_probe(struct platform_device *pdev)
 	rpsd_major = ret;
 	s->tag_set.ops = &rpsd_mq_ops;
 	s->tag_set.nr_hw_queues = 1;
-	s->tag_set.queue_depth = 1;
+	s->tag_set.queue_depth = RPSD_QUEUE_DEPTH;
+	s->tag_set.cmd_size = sizeof(struct rpsd_cmd);
 	s->tag_set.numa_node = NUMA_NO_NODE;
 	s->tag_set.flags = BLK_MQ_F_SHOULD_MERGE;
 	ret = blk_mq_alloc_tag_set(&s->tag_set);
