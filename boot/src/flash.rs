@@ -33,7 +33,8 @@
 //! The stub writes the board config sector (`config`) through the same
 //! routine, with `write_config`, from core 0 before core 1 starts: only
 //! then is that sector open (`CONFIG_OPEN`), and with no core 1 there is
-//! nothing to park.
+//! nothing to park. Setup also reads what /home holds (`home`) and can make
+//! it an empty jffs2 (`format_home`), from core 0 in the same way.
 
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering};
@@ -333,4 +334,96 @@ pub fn write_config(image: &[u8; crate::config::LEN]) -> Result<(), i32> {
     })();
     CONFIG_OPEN.store(false, Ordering::SeqCst);
     r
+}
+
+/// /home's jffs2 erase block: rp2350-flash.c's (four sectors). Linux's
+/// overlay-init mounts /home only if one of them starts with a node.
+const HOME_BLOCK: u32 = 16 * 1024;
+/// The node at the start of each erase block of an empty jffs2, as
+/// `flash_eraseall -j` writes it: a cleanmarker. Magic 0x1985, node type
+/// 0x2003, length 12, then the CRC-32 of those 8 bytes (jffs2's, seed 0 and
+/// no final inversion), all little-endian.
+const CLEANMARKER: [u8; 12] = [
+    0x85, 0x19, 0x03, 0x20, 0x0c, 0x00, 0x00, 0x00, 0xb1, 0xb0, 0x1e, 0xe4,
+];
+const JFFS2_MAGIC: u32 = 0x1985;
+
+/// What the /home flash region holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Home {
+    /// jffs2 (an erase block starts with a node): Linux mounts it, and
+    /// /home and /root are kept across reboots.
+    Jffs2,
+    /// Erased throughout: /home is in RAM until it is initialized.
+    Erased,
+    /// Something else (another firmware's files or code): /home is in RAM,
+    /// and Linux leaves the flash as it is.
+    Other,
+}
+
+/// What /home holds, read through the uncached alias: the same test as
+/// overlay-init's (a node's magic at an erase block's start), then
+/// whether the whole region is erased.
+pub fn home() -> Home {
+    let mut a = REGION_START;
+    while a < REGION_END {
+        if rd(a - XIP_BASE + XIP_NOCACHE_NOALLOC) & 0xffff == JFFS2_MAGIC {
+            return Home::Jffs2;
+        }
+        a += HOME_BLOCK;
+    }
+    if blank(REGION_START, REGION_END - REGION_START) {
+        Home::Erased
+    } else {
+        Home::Other
+    }
+}
+
+/// Core 0, before core 1 starts (setup): erase /home and write a
+/// cleanmarker at the start of each erase block, an empty jffs2, as
+/// `flash_eraseall -j` makes it. `progress(done, of)` runs after each
+/// sector (to poll the console and feed the watchdog: a full erase takes
+/// about 12 s; sectors already erased are skipped). Returns the routine's
+/// error, or -EIO (-5) if the flash doesn't read back as written.
+pub fn format_home(mut progress: impl FnMut(u32, u32)) -> Result<(), i32> {
+    if CORE1_UP.load(Ordering::SeqCst) {
+        return Err(-16);
+    }
+    let sectors = (REGION_END - REGION_START) / SECTOR;
+    for i in 0..sectors {
+        // SAFETY: the routine, with interrupts masked inside; a sector address.
+        let e = unsafe { nb_flash_entry(OP_ERASE, REGION_START + i * SECTOR, 0) };
+        if e != 0 {
+            return Err(e);
+        }
+        progress(i + 1, sectors);
+    }
+    for j in 0..PAGE as usize {
+        let b = CLEANMARKER.get(j).copied().unwrap_or(0xff);
+        // SAFETY: the I/O area's page buffer, 256 bytes.
+        unsafe { write_volatile((FL_PAGE_BUF + j) as *mut u8, b) };
+    }
+    let mut a = REGION_START;
+    while a < REGION_END {
+        // SAFETY: as above; a page address.
+        let e = unsafe { nb_flash_entry(OP_PROGRAM, a, 0) };
+        if e != 0 {
+            return Err(e);
+        }
+        a += HOME_BLOCK;
+    }
+    let marker = CLEANMARKER.len() as u32;
+    let mut a = REGION_START;
+    while a < REGION_END {
+        let n = a - XIP_BASE + XIP_NOCACHE_NOALLOC;
+        let same = (0..marker).all(|k| {
+            // SAFETY: the uncached XIP alias of the /home region.
+            unsafe { read_volatile((n + k) as *const u8) == CLEANMARKER[k as usize] }
+        });
+        if !same || !blank(a + marker, HOME_BLOCK - marker) {
+            return Err(-5);
+        }
+        a += HOME_BLOCK;
+    }
+    Ok(())
 }

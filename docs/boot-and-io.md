@@ -54,13 +54,39 @@ writes it: Linux's flash routine refuses that sector.
 | SD card clock | Safe, Slow, Normal (the default), Fast or Super, each shown with the clock it gives at the CPU speed chosen: about 12.5 and 25 MHz (the card's default-speed mode), about 50 MHz (its high-speed mode), then overclocked for a card and wiring that take it ([SD card](#sd-card)) |
 | Wi-Fi radio | WL_ON, DIO, CS, CLK: any pins, with DIO and CLK both in GP0–31 or both in GP16–47 (PIO0 sees 32 at a time; an SD card on PIO0 has to share that window) |
 | Wi-Fi network | name and WPA passphrase (none for an open network) |
+| Root password | none (the default: root logs in without one), or a password typed twice, kept as its SHA-256-crypt hash only ([below](#the-root-password)). Picking a board or restoring the defaults keeps it |
 | Display | off, or an HDMI mode ([HDMI display and USB keyboards](display.md)) |
 | HDMI pins | the + pins of the CK, D0, D1 and D2 pairs in GP12–19 (the DVI Sock's by default; `14 12 16 18` for Adafruit's 22-pin HSTX FPC and its DVI adapter) |
 | USB port (Linux) | the console, or a host for keyboards (only with the display on) |
 | Setup countdown | 0–60 s, 10 by default |
 
+Setup's **Home (/home)** line isn't part of the config. It shows what the
+1 MiB `/home` flash region holds: `jffs2`, which Linux mounts, so `/home`
+and `/root` are kept across reboots; `erased`; or `other data` (another
+firmware's files or code). Only `jffs2` is mounted: otherwise `/home` is in
+RAM. **Initialize /home** (or Enter on the line) erases the region and
+writes a jffs2 cleanmarker at the start of each 16 KiB erase block, as
+`flash_eraseall -j` does: an empty jffs2. It asks for `y` first unless the
+region is already erased. A full erase takes about 12 seconds. Firmware
+updates don't touch the region.
+
 The sector has space reserved for options to come; it is zero now and
 covered by the CRC.
+
+### The root password
+
+Setup keeps root's password as a SHA-256-crypt hash (`$5$`, 5000 rounds, a
+16-character salt from the times of the keys pressed in setup:
+`boot/rootpw`), never the password itself. The stub hands it to Linux in
+the device tree (`/chosen/rp2350,root-hash`). The kernel takes the property
+out of the live tree and wipes it there, because `/proc/device-tree` is
+readable by everyone, and offers the hash to root alone as
+`/proc/rp2350/root_hash` (`linux/mach-rp2350/board.c`). `overlay-init`
+writes it into root's `/etc/shadow` entry in the overlay. So the console,
+telnet and SSH logins all ask for it, and Dropbear accepts it as well as
+public keys. A `passwd` lasts until reboot, as any change outside `/home`
+does: each boot starts from setup's password. With none set, root's
+password stays empty, as in the image.
 
 **When setup opens.** When the sector holds no valid config (a new board
 starts in setup and waits for a terminal); after two boots in a row that
@@ -71,11 +97,16 @@ images: a network only) isn't a config, but it boots the defaults with that
 network, as before, so a board without a terminal keeps booting; save in
 setup to replace it.
 
-**The screen.** Up and down choose a line, and left and right change its
-value; the screen scrolls when the lines don't all fit. Enter on Board, CPU speed, PSRAM chip select, PSRAM past 8 MiB, Flash/PSRAM clock,
+**The screen.** Setup asks the terminal for its height (the cursor's
+position at the bottom right corner) when it opens, on Ctrl-L and when a
+terminal connects, and takes all of it: one line a row, scrolling only
+on a terminal too short for them all (resize, then Ctrl-L). A terminal
+that doesn't answer is taken as 24 lines. Up and down choose a line, and
+left and right change its value. Enter on Board, CPU speed, PSRAM chip select, PSRAM past 8 MiB, Flash/PSRAM clock,
 SD card clock, Display or USB port opens a list of the choices (up and down, Enter to take one; a choice
-whose pins something else uses says so). On the SD card pins, the Wi-Fi lines, the HDMI pins
-and the countdown, Enter types a value. On an action, it runs it. Esc cancels, and Ctrl-L draws the
+whose pins something else uses says so). On the SD card pins, the Wi-Fi lines, the HDMI pins,
+the network, the root password (shown as stars, and typed twice) and the
+countdown, Enter types a value. On an action, it runs it. Esc cancels, and Ctrl-L draws the
 screen again. The actions find the PSRAM and test it (its chip
 select, its size, and every word written and read back twice, with an
 address-dependent pattern and its complement: a few seconds for 16 MiB), test the SD
@@ -84,7 +115,7 @@ spread over the card, and a 1 KiB request at each run's end rewritten
 with what it held and read back; it reports failed tries, and a card that
 fell back from an overclock; pins the radio or the PSRAM has are
 refused) and the radio (it powers the chip and reads its bus test word,
-0xFEEDBEAD), save and boot, boot the saved settings (dropping what was
+0xFEEDBEAD), initialize `/home` (above), save and boot, boot the saved settings (dropping what was
 changed on the screen), and restore the defaults (the board's). Saving checks the config first:
 no pin used twice, the SD pins on one SPI block, a passphrase of 8 to 63
 characters. A new CPU speed takes a reboot, which skips the countdown.
@@ -417,7 +448,8 @@ read slot, core 1 still answers the park request.
 
 - It writes only `/home` (0x10100000–0x101FFFFF) and a scratch region
   (0x10FF0000–0x10FFFFFF). The board config sector is written only by
-  the stub's setup screen, before Linux runs.
+  the stub's setup screen, before Linux runs. Setup also uses the routine
+  to initialize `/home`.
 - A 4 KiB erase stalls the whole system for about 45 ms. The `stats` file
   in the flash device's sysfs directory has the longest stall.
 
@@ -436,7 +468,7 @@ The kernel mounts the squashfs (`root=/dev/mtdblock1`) and runs
    binds it over `/bin/busybox`, if it fits ([memory.md](memory.md)).
 4. Mounts `/home`, but only if the flash region already holds jffs2 (it
    looks for a node's magic). It never formats or erases it; without jffs2,
-   `/home` is in RAM.
+   `/home` is in RAM until setup's **Initialize /home** makes one.
 5. Binds `/home/root` over `/root`.
 6. Writes `/proc/rp2350/boot_ok` (the boot got this far: see "Failed
    boots" above).

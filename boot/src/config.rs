@@ -1,8 +1,8 @@
 //! The board config: what this board has where (the PSRAM's chip select,
 //! the SD card's and the Wi-Fi radio's pins), the CPU speed, the Wi-Fi
 //! network, how long the boot waits for a key, the HDMI display and what
-//! the USB port is while Linux runs, and the system name (Linux's
-//! hostname). It is set in the setup
+//! the USB port is while Linux runs, the system name (Linux's hostname)
+//! and root's password (its hash only, `rootpw`). It is set in the setup
 //! screen (`setup`), the only place that writes it, and kept in the 4 KB
 //! flash sector at `ADDR`. Linux never writes it (flash.rs refuses the
 //! sector to Linux); the stub tells Linux what it needs through the device
@@ -26,7 +26,8 @@
 //! | 132 | PSRAM past 8 MiB (0: unused; 1: Linux's ATRANS high pool), flash and PSRAM clock (`QMI_*`), SD card clock (`SD_*`, a signed byte), 0 |
 //! | 136 | system name length (0: `NAME_DEFAULT`), 0, 0, 0 |
 //! | 140 | system name (32 bytes): Linux's hostname |
-//! | 172 | reserved for options to come, zero (covered by the CRC) |
+//! | 172 | root's password: its SHA-256-crypt hash, `rootpw::HASH_LEN` (63) bytes; all zero: none |
+//! | 235 | reserved for options to come, zero (covered by the CRC) |
 //! | 1024 | not used |
 //!
 //! The sector as tools/wifi.sh left it (magic "WIFI", the network only) is
@@ -85,11 +86,16 @@ pub struct Config {
     /// The system name, Linux's hostname (`name`); length 0: `NAME_DEFAULT`.
     pub name: [u8; NAME_MAX],
     pub name_len: u8,
+    /// Root's password, as /etc/shadow has it (`rootpw::hash`); all zero:
+    /// none, so logins ask for none.
+    pub root: [u8; rootpw::HASH_LEN],
 }
 
 /// The system name when none is set.
 pub const NAME_DEFAULT: &[u8] = b"rp2350";
 pub const NAME_MAX: usize = 32;
+/// Where root's password hash is in the sector.
+const ROOT: usize = 172;
 
 /// Whether `n` can be a system name: a hostname label (RFC 1123), 1 to
 /// `NAME_MAX` letters, digits and hyphens, no hyphen first or last.
@@ -177,6 +183,7 @@ impl Config {
         sd_clock: SD_NORMAL,
         name: [0; NAME_MAX],
         name_len: 0,
+        root: [0; rootpw::HASH_LEN],
     };
 
     /// The most the flash and PSRAM clock may be (`board::qmi_clkdiv`).
@@ -253,6 +260,11 @@ impl Config {
         }
     }
 
+    /// Whether root has a password.
+    pub fn root_set(&self) -> bool {
+        self.root != [0; rootpw::HASH_LEN]
+    }
+
     pub fn ssid(&self) -> &[u8] {
         &self.ssid[..usize::from(self.ssid_len).min(32)]
     }
@@ -297,7 +309,11 @@ impl Config {
             sd_clock: b(134) as i8,
             name: [0; NAME_MAX],
             name_len: b(136),
+            root: [0; rootpw::HASH_LEN],
         };
+        for i in 0..rootpw::HASH_LEN {
+            c.root[i] = b(ROOT + i);
+        }
         for i in 0..NAME_MAX {
             c.name[i] = b(140 + i);
         }
@@ -362,6 +378,7 @@ impl Config {
         out[134] = self.sd_clock as u8;
         out[136] = self.name_len;
         out[140..140 + NAME_MAX].copy_from_slice(&self.name);
+        out[ROOT..ROOT + rootpw::HASH_LEN].copy_from_slice(&self.root);
         let crc = crc32(out[12..LEN].iter().copied());
         out[8..12].copy_from_slice(&crc.to_le_bytes());
     }
@@ -395,6 +412,9 @@ impl Config {
         self.check_pio0()?;
         if usize::from(self.name_len) > NAME_MAX || !name_ok(self.name()) {
             return Err("a system name is 1 to 32 letters, digits and hyphens");
+        }
+        if self.root_set() && !rootpw::valid(&self.root) {
+            return Err("root's password isn't a SHA-256-crypt hash: set it again");
         }
         if self.ssid_len > 32 || self.pass_len > 64 {
             return Err("network name or passphrase too long");

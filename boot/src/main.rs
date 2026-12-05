@@ -720,6 +720,11 @@ fn boot_linux(r: Rest) -> ! {
             ));
         }
     }
+    if cfg.root_set() && !tree.root_hash {
+        say(format_args!(
+            "nativeboot: root's password is set, but the device tree has no /chosen/rp2350,root-hash: Linux keeps its own\n"
+        ));
+    }
     if keyboard {
         say(format_args!(
             "nativeboot: the USB port takes keyboards from Linux's start: no console here until `reboot config`\n"

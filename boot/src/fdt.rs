@@ -30,6 +30,10 @@
 //!
 //! - `/chosen/bootargs` ends with `hostname=` and the system name (the
 //!   config's), which the kernel takes as its hostname before init runs.
+//! - `/chosen/rp2350,root-hash`: root's password hash (`rootpw`), or ""
+//!   for none. The kernel takes it out of the tree, so only root can read
+//!   it (`/proc/rp2350/root_hash`, linux/mach-rp2350/board.c), and
+//!   overlay-init puts it in /etc/shadow.
 //!
 //! `/chosen/rp2350,boot-watchdog` says the kernel feeds the watchdog the
 //! stub starts (linux/mach-rp2350/board.c); `Patched::watchdog` reports it.
@@ -161,6 +165,8 @@ pub struct Patched {
     /// The display (and the keyboards) are Linux's: the tree has them.
     pub display: bool,
     pub keyboard: bool,
+    /// The tree has `/chosen/rp2350,root-hash`, so root's password reaches Linux.
+    pub root_hash: bool,
 }
 
 /// What the stub wants Linux to have of the display.
@@ -288,6 +294,7 @@ pub fn patch(
         disabled: 0,
         display: false,
         keyboard: false,
+        root_hash: false,
     };
     // SAFETY: the tree in flash (XIP), read only; its size from its header.
     let rd = |at: usize| unsafe { u32::from_be(read_volatile((dtb as usize + at) as *const u32)) };
@@ -311,6 +318,7 @@ pub fn patch(
             disabled: b.disabled,
             display: b.display,
             keyboard: b.keyboard,
+            root_hash: b.root_hash,
         },
         None => fallback,
     }
@@ -321,6 +329,7 @@ pub struct Built {
     pub disabled: u8,
     pub display: bool,
     pub keyboard: bool,
+    pub root_hash: bool,
 }
 
 /// The value of property `name` of the node named `node` (at any depth).
@@ -379,8 +388,8 @@ fn sram_text_less_display(reg: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// The rewrite itself: `src` (a whole tree) into `out`. Returns whether
-/// /chosen asks for the boot watchdog, what was disabled and whether the
-/// display is in, or None if `src` isn't a tree this understands or `out`
+/// /chosen asks for the boot watchdog, what was disabled, whether the
+/// display is in and whether /chosen has the root hash placeholder, or None if `src` isn't a tree this understands or `out`
 /// is too small.
 /// `high`: PSRAM past the kernel's RAM (device offset, size), if any.
 #[allow(clippy::too_many_arguments)]
@@ -476,6 +485,7 @@ pub fn build(
     }
     let struct_out = w.len;
     let mut watchdog = false;
+    let mut root_hash = false;
     let mut stack: [&[u8]; 8] = [b""; 8];
     let mut depth = 0usize;
     let mut i = off_struct;
@@ -511,6 +521,9 @@ pub fn build(
                 let name = name_at(nameoff as usize);
                 if node == b"chosen" && name == b"rp2350,boot-watchdog" {
                     watchdog = true;
+                }
+                if node == b"chosen" && name == b"rp2350,root-hash" {
+                    root_hash = true;
                 }
                 let mut prop = |v: &mut dyn FnMut(&mut Writer)| {
                     w.u32(FDT_PROP);
@@ -622,6 +635,12 @@ pub fn build(
                         w.bytes(c.name());
                         w.bytes(b"\0");
                     }),
+                    (b"chosen", b"rp2350,root-hash") => prop(&mut |w| {
+                        if c.root_set() {
+                            w.bytes(&c.root);
+                        }
+                        w.bytes(b"\0");
+                    }),
                     _ => prop(&mut |w| w.bytes(value)),
                 }
                 i += 12 + vlen.next_multiple_of(4);
@@ -651,6 +670,7 @@ pub fn build(
         disabled,
         display,
         keyboard,
+        root_hash,
     })
 }
 

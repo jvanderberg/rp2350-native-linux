@@ -11,9 +11,17 @@
 //! Keys: up/down choose a line, left/right change its value, Enter opens a
 //! line's list (board, CPU speed, PSRAM chip select, PSRAM past 8 MiB, flash
 //! and PSRAM clock, SD card pins, display, USB port), edits its text (system
-//! name, Wi-Fi pins and network, HDMI pins, countdown) or runs the action, Esc cancels,
-//! Ctrl-L draws the screen again. The screen scrolls when there are more
-//! lines than fit.
+//! name, Wi-Fi pins and network, root password, HDMI pins, countdown) or
+//! runs the action, Esc cancels, Ctrl-L draws the screen again.
+//!
+//! The screen takes the terminal's height (`terminal_lines`, asked when
+//! setup opens, on Ctrl-L and when a terminal connects): one row a line, and
+//! it scrolls only on a terminal too short for them all. A terminal that
+//! doesn't answer is taken as 24 lines.
+//!
+//! The root password is typed twice (shown as stars) and kept as its hash
+//! only (`rootpw`); Linux puts it in /etc/shadow at each boot. Its salt
+//! comes from the times of the keys pressed in setup.
 //!
 //! The board line (`boards`) sets every pin to that board's in one go, and
 //! its other defaults (the network and the system name are kept). A known board's pins are its
@@ -22,6 +30,11 @@
 //!
 //! The display's mode sets the CPU speed (`glass::mode`): choosing a mode
 //! sets it, and the CPU speed line can't change while the display is on.
+//!
+//! The Home line shows what the /home flash region holds (`flash::home`):
+//! jffs2, which Linux mounts, or nothing it mounts, so /home is in RAM. Its
+//! action (Enter on the line, or Initialize /home) makes it an empty jffs2
+//! (`flash::format_home`), after a y if there is anything to lose.
 
 use core::fmt::Write as _;
 
@@ -71,19 +84,22 @@ enum Row {
     Wifi(usize),
     Ssid,
     Pass,
+    RootPw,
     Display,
     HdmiPins,
     Usb,
     Countdown,
+    Home,
     FindPsram,
     TestSd,
     TestRadio,
+    InitHome,
     SaveBoot,
     BootSaved,
     Defaults,
 }
 
-const ROWS: [Row; 24] = [
+const ROWS: [Row; 27] = [
     Row::Board,
     Row::Name,
     Row::Cpu,
@@ -98,23 +114,28 @@ const ROWS: [Row; 24] = [
     Row::Wifi(3),
     Row::Ssid,
     Row::Pass,
+    Row::RootPw,
     Row::Display,
     Row::HdmiPins,
     Row::Usb,
     Row::Countdown,
+    Row::Home,
     Row::FindPsram,
     Row::TestSd,
     Row::TestRadio,
+    Row::InitHome,
     Row::SaveBoot,
     Row::BootSaved,
     Row::Defaults,
 ];
 const WIFI_LABELS: [&str; 4] = ["Wi-Fi WL_ON", "Wi-Fi DIO", "Wi-Fi CS", "Wi-Fi CLK"];
 /// The screen line of the first row shown, under the title; the actions
-/// (marked `>`) follow the settings. Lines 2 to 22 show `VISIBLE` rows,
-/// scrolled to keep the chosen one in view.
+/// (marked `>`) follow the settings. The rows take the lines from there to
+/// the status line, the one before the last (`State::lines`), scrolled to
+/// keep the chosen one in view if they don't all fit.
 const FIRST_LINE: usize = 2;
-const VISIBLE: usize = 21;
+/// The terminal's height when it doesn't say (and the least taken).
+const DEFAULT_LINES: usize = 24;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Key {
@@ -173,9 +194,18 @@ struct State {
     sel: usize,
     /// The first row shown.
     top: usize,
+    /// The terminal's height (`terminal_lines`).
+    lines: usize,
     edit: Option<Edit>,
+    /// The root password typed the first time, until it is typed again.
+    pw_first: Option<Edit>,
+    /// The times of the keys pressed, mixed: the root password's salt.
+    noise: u64,
     pick: Option<Pick>,
     status: Line,
+    /// What the /home flash holds (read when setup opens and after an
+    /// initialize).
+    home: flash::Home,
     dtr: bool,
     /// The last byte was a CR (a terminal may send CR LF for Enter).
     cr: bool,
@@ -286,6 +316,9 @@ fn read_key(hw: &mut Hw, st: &mut State) -> Key {
         let Some(b) = console::ring_getc() else {
             continue;
         };
+        st.noise = (st.noise ^ io::now_us())
+            .wrapping_mul(0x9e37_79b9_7f4a_7c15)
+            .rotate_left(29);
         let after_cr = core::mem::replace(&mut st.cr, b == b'\r');
         return match b {
             0x1b => {
@@ -372,6 +405,13 @@ fn value(st: &State, row: Row, l: &mut Line) {
                 let _ = write!(l, "   (PIO0)");
             }
         }
+        Row::RootPw => {
+            let _ = l.write_str(if c.root_set() {
+                "set: console, telnet and SSH logins ask for it"
+            } else {
+                "none: root logs in without one"
+            });
+        }
         Row::Ssid => {
             if c.ssid_len == 0 {
                 let _ = write!(l, "(none: no Wi-Fi)");
@@ -414,6 +454,13 @@ fn value(st: &State, row: Row, l: &mut Line) {
             if c.countdown == 0 {
                 let _ = write!(l, " (no countdown: 'reboot config' opens setup)");
             }
+        }
+        Row::Home => {
+            let _ = l.write_str(match st.home {
+                flash::Home::Jffs2 => "jffs2: kept across reboots",
+                flash::Home::Erased => "erased: in RAM until initialized",
+                flash::Home::Other => "other data, not jffs2: in RAM until initialized",
+            });
         }
         _ => {}
     }
@@ -648,13 +695,16 @@ fn label(row: Row) -> &'static str {
         Row::Wifi(i) => WIFI_LABELS[i],
         Row::Ssid => "Wi-Fi network",
         Row::Pass => "Wi-Fi passphrase",
+        Row::RootPw => "Root password",
         Row::Display => "Display",
         Row::HdmiPins => "HDMI pins",
         Row::Usb => "USB port (Linux)",
         Row::Countdown => "Setup countdown",
+        Row::Home => "Home (/home)",
         Row::FindPsram => "Find and test the PSRAM",
         Row::TestSd => "Test the SD card",
         Row::TestRadio => "Test the Wi-Fi radio",
+        Row::InitHome => "Initialize /home (erases it)",
         Row::SaveBoot => "Save and boot",
         Row::BootSaved => "Boot the saved settings",
         Row::Defaults => "Restore the defaults",
@@ -667,6 +717,7 @@ fn is_action(row: Row) -> bool {
         Row::FindPsram
             | Row::TestSd
             | Row::TestRadio
+            | Row::InitHome
             | Row::SaveBoot
             | Row::BootSaved
             | Row::Defaults
@@ -712,13 +763,30 @@ fn line_of(st: &State, i: usize) -> usize {
     FIRST_LINE + i - st.top
 }
 
-fn shown(st: &State, i: usize) -> bool {
-    (st.top..st.top + VISIBLE).contains(&i)
+/// How many rows the screen shows: the lines between the title and the
+/// status line.
+fn visible(st: &State) -> usize {
+    st.lines - 1 - FIRST_LINE
 }
 
-/// Scroll so the chosen row is shown; whether the screen moved.
+/// The status line; the keys' line is under it, the last.
+fn status_line(st: &State) -> usize {
+    st.lines - 1
+}
+
+fn shown(st: &State, i: usize) -> bool {
+    (st.top..st.top + visible(st)).contains(&i)
+}
+
+/// Scroll so the chosen row is shown, with no blank lines under the last
+/// row; whether the screen moved.
 fn scroll(st: &mut State) -> bool {
-    let top = st.top.min(st.sel).max((st.sel + 1).saturating_sub(VISIBLE));
+    let vis = visible(st);
+    let top = st
+        .top
+        .min(ROWS.len().saturating_sub(vis))
+        .min(st.sel)
+        .max((st.sel + 1).saturating_sub(vis));
     let moved = top != st.top;
     st.top = top;
     moved
@@ -737,7 +805,9 @@ fn draw_pick(st: &State, pk: &Pick) {
         w = w.max(t.len);
     }
     let w = w.min(MAX_W);
-    let top = (line_of(st, st.sel) + 1).min(22 - (n + 2)).max(FIRST_LINE);
+    let top = (line_of(st, st.sel) + 1)
+        .min(status_line(st).saturating_sub(n + 3))
+        .max(FIRST_LINE);
     let edge = |line: usize, l: &str, r: &str| {
         goto_at(line, COL);
         console::ring_write(BODY);
@@ -802,7 +872,13 @@ fn draw_row(st: &State, i: usize) {
         Some(e) => {
             // the end of what is typed, if it is longer than the line
             let from = (e.len + 1).saturating_sub(width);
-            let _ = v.write_str(core::str::from_utf8(&e.buf[from..e.len]).unwrap_or(""));
+            if row == Row::RootPw {
+                for _ in from..e.len {
+                    let _ = v.write_str("*");
+                }
+            } else {
+                let _ = v.write_str(core::str::from_utf8(&e.buf[from..e.len]).unwrap_or(""));
+            }
             let _ = v.write_str("_");
         }
         None => {
@@ -833,7 +909,7 @@ fn draw_row(st: &State, i: usize) {
 }
 
 fn draw_status(st: &State) {
-    goto(23);
+    goto(status_line(st));
     console::ring_write(BODY);
     console::ring_write(b"\x1b[K  ");
     console::ring_write(NOTE);
@@ -866,12 +942,12 @@ fn draw(hw: &mut Hw, st: &State) {
         .as_str()
     );
     console::ring_write(l.as_bytes());
-    for i in st.top..ROWS.len().min(st.top + VISIBLE) {
+    for i in st.top..ROWS.len().min(st.top + visible(st)) {
         draw_row(st, i);
         flush(hw);
     }
     draw_status(st);
-    goto(24);
+    goto(st.lines);
     console::ring_write(
         "\x1b[K  ↑↓ choose   ←→ change   Enter pick, edit or run   Esc cancel   Ctrl-L redraw"
             .as_bytes(),
@@ -891,6 +967,49 @@ impl core::fmt::Display for Line {
     fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+/// The terminal's height: the cursor sent to the bottom right corner, then
+/// its position asked for (DSR 6, answered `ESC [ line ; column R`), and
+/// put back. `DEFAULT_LINES` if no answer comes in 300 ms, at least that,
+/// and at most 200. Keys pressed meanwhile are dropped.
+#[inline(never)]
+fn terminal_lines(hw: &mut Hw) -> usize {
+    console::ring_write(b"\x1b7\x1b[999;999H\x1b[6n\x1b8");
+    flush(hw);
+    let t0 = io::now_us();
+    // 0: wait for ESC; 1: '['; 2: the line's digits; 3: the column's
+    let (mut state, mut n) = (0, 0usize);
+    while io::now_us() - t0 < 300_000 {
+        poll(hw.con);
+        let Some(b) = console::ring_getc() else {
+            continue;
+        };
+        state = match (state, b) {
+            (_, 0x1b) => 1,
+            (1, b'[') => {
+                n = 0;
+                2
+            }
+            (2, b'0'..=b'9') => {
+                n = (n * 10 + usize::from(b - b'0')).min(1000);
+                2
+            }
+            (2, b';') => 3,
+            (3, b'0'..=b'9') => 3,
+            (3, b'R') => return n.clamp(DEFAULT_LINES, 200),
+            _ => 0,
+        };
+    }
+    DEFAULT_LINES
+}
+
+/// The terminal's height asked again (it may have been resized), then the
+/// whole screen.
+fn redraw(hw: &mut Hw, st: &mut State) {
+    st.lines = terminal_lines(hw);
+    scroll(st);
+    draw(hw, st);
 }
 
 /// Let the console send what is queued (while a terminal takes it).
@@ -945,6 +1064,7 @@ fn step(st: &mut State, row: Row, dir: i8) {
     }
 }
 
+#[inline(never)]
 fn start_edit(st: &mut State, row: Row) {
     let mut e = Edit {
         row,
@@ -961,6 +1081,8 @@ fn start_edit(st: &mut State, row: Row) {
         Row::Name => put(st.cfg.name()),
         Row::Ssid => put(st.cfg.ssid()),
         Row::Pass => put(st.cfg.pass()),
+        // typed new each time: only its hash is kept
+        Row::RootPw => {}
         Row::Wifi(i) => {
             let _ = write!(l, "{}", st.cfg.wifi[i]);
             put(l.as_bytes())
@@ -994,6 +1116,11 @@ fn start_edit(st: &mut State, row: Row) {
             st,
             format_args!("The + pins of CK, D0, D1, D2 (GP12-19, one per pair), then Enter."),
         );
+    } else if row == Row::RootPw {
+        status(
+            st,
+            format_args!("The new password, then Enter (empty: none); Esc keeps it as it is."),
+        );
     } else if row == Row::Name {
         status(
             st,
@@ -1025,8 +1152,13 @@ fn four_pins(text: &[u8]) -> Option<[u8; 4]> {
     (n == 4).then_some(pins)
 }
 
+#[inline(never)]
 fn finish_edit(st: &mut State) {
     let Some(e) = st.edit.take() else { return };
+    if e.row == Row::RootPw {
+        root_password(st, e);
+        return;
+    }
     let text = &e.buf[..e.len];
     let num = || -> Option<u8> {
         let s = core::str::from_utf8(text).ok()?.trim();
@@ -1126,6 +1258,59 @@ fn finish_edit(st: &mut State) {
     status(st, format_args!(""));
 }
 
+/// The root password typed: the first time, ask for it again; the second,
+/// if the two match, keep its hash. Empty the first time: no password.
+#[inline(never)]
+fn root_password(st: &mut State, mut e: Edit) {
+    let first = st.pw_first.take();
+    if e.len == 0 && first.is_none() {
+        st.cfg.root = [0; rootpw::HASH_LEN];
+        status(
+            st,
+            format_args!("No root password: root logs in without one. Not saved yet."),
+        );
+        return;
+    }
+    let Some(mut f) = first else {
+        st.pw_first = Some(e);
+        st.edit = Some(Edit {
+            row: Row::RootPw,
+            buf: [0; 64],
+            len: 0,
+        });
+        status(st, format_args!("Once more, to check it, then Enter."));
+        return;
+    };
+    if f.buf[..f.len] == e.buf[..e.len] {
+        st.cfg.root = rootpw::hash(&e.buf[..e.len], &salt(st.noise));
+        status(st, format_args!("Root password set; not saved yet."));
+    } else {
+        status(
+            st,
+            format_args!("The two didn't match: the root password is as it was."),
+        );
+    }
+    f.buf.fill(0);
+    e.buf.fill(0);
+}
+
+/// A salt for the root password: the key times (`State::noise`) and the
+/// time now, spread over its bytes (splitmix64). It only has to differ
+/// from board to board and from one password to the next.
+fn salt(noise: u64) -> [u8; rootpw::SALT_BYTES] {
+    let mut x = noise ^ io::now_us();
+    let mut s = [0u8; rootpw::SALT_BYTES];
+    for chunk in s.chunks_mut(8) {
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+        let mut z = x;
+        z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+        z ^= z >> 31;
+        chunk.copy_from_slice(&z.to_le_bytes()[..chunk.len()]);
+    }
+    s
+}
+
 /// Whether the SD card's pins can be tried: valid on their own, and none
 /// the radio or the PSRAM has.
 fn sd_pins_ok(st: &mut State) -> bool {
@@ -1145,6 +1330,7 @@ fn sd_pins_ok(st: &mut State) -> bool {
     true
 }
 
+#[inline(never)]
 fn action(hw: &mut Hw, st: &mut State, row: Row) -> Option<Config> {
     match row {
         Row::FindPsram => {
@@ -1319,30 +1505,8 @@ fn action(hw: &mut Hw, st: &mut State, row: Row) -> Option<Config> {
                 );
             }
         }
-        Row::SaveBoot => {
-            if let Err(e) = st.cfg.check() {
-                status(st, format_args!("Not saved: {}.", e));
-                return None;
-            }
-            let mut img = [0u8; config::LEN];
-            st.cfg.encode(&mut img);
-            if let Err(e) = flash::write_config(&img) {
-                status(
-                    st,
-                    format_args!("Not saved: the flash write failed ({}).", e),
-                );
-                return None;
-            }
-            if Config::load().ok() != Some(st.cfg) {
-                status(
-                    st,
-                    format_args!("Not saved: the flash reads back differently."),
-                );
-                return None;
-            }
-            st.saved = Some(st.cfg);
-            return Some(st.cfg);
-        }
+        Row::InitHome => init_home(hw, st),
+        Row::SaveBoot => return save(st),
         Row::BootSaved => match st.saved {
             Some(c) => return Some(c),
             None => status(st, format_args!("Nothing is saved yet: save first.")),
@@ -1361,8 +1525,80 @@ fn action(hw: &mut Hw, st: &mut State, row: Row) -> Option<Config> {
     None
 }
 
-/// `c` with the network and the system name of `from`.
+/// Save and boot: the config checked, written, read back. Its own frame,
+/// not `action`'s: the sector image (1 KiB) would otherwise stay on core
+/// 0's small stack (8 KiB, main.rs) through the tests too.
+#[inline(never)]
+fn save(st: &mut State) -> Option<Config> {
+    if let Err(e) = st.cfg.check() {
+        status(st, format_args!("Not saved: {}.", e));
+        return None;
+    }
+    let mut img = [0u8; config::LEN];
+    st.cfg.encode(&mut img);
+    if let Err(e) = flash::write_config(&img) {
+        status(
+            st,
+            format_args!("Not saved: the flash write failed ({}).", e),
+        );
+        return None;
+    }
+    if Config::load().ok() != Some(st.cfg) {
+        status(
+            st,
+            format_args!("Not saved: the flash reads back differently."),
+        );
+        return None;
+    }
+    st.saved = Some(st.cfg);
+    Some(st.cfg)
+}
+
+/// Make /home an empty jffs2, asking first unless it is erased already.
+#[inline(never)]
+fn init_home(hw: &mut Hw, st: &mut State) {
+    let ask = match st.home {
+        flash::Home::Erased => None,
+        flash::Home::Jffs2 => Some("files, /root, SSH host keys"),
+        flash::Home::Other => Some("data that isn't jffs2"),
+    };
+    if let Some(what) = ask {
+        status(
+            st,
+            format_args!("Erase /home ({})? y erases it, other keys cancel.", what),
+        );
+        draw_status(st);
+        if !matches!(read_key(hw, st), Key::Char(b'y' | b'Y')) {
+            status(st, format_args!("/home left as it was."));
+            return;
+        }
+    }
+    let mut shown = u32::MAX;
+    let r = flash::format_home(|done, of| {
+        let pct = done * 100 / of;
+        if pct != shown {
+            shown = pct;
+            status(st, format_args!("Initializing /home: {}%", pct));
+            draw_status(st);
+        }
+        poll(hw.con);
+    });
+    st.home = flash::home();
+    match r {
+        Ok(()) => status(
+            st,
+            format_args!("/home is an empty jffs2: Linux mounts it from the next boot on."),
+        ),
+        Err(e) => status(
+            st,
+            format_args!("Not initialized: the flash write failed ({}).", e),
+        ),
+    }
+}
+
+/// `c` with the network, the system name and the root password of `from`.
 fn with_own(mut c: Config, from: &Config) -> Config {
+    c.root = from.root;
     c.name = from.name;
     c.name_len = from.name_len;
     c.ssid = from.ssid;
@@ -1383,9 +1619,13 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: &mut Option<Config>, why: Why) -> Co
         saved: *saved,
         sel: 0,
         top: 0,
+        lines: DEFAULT_LINES,
         edit: None,
+        pw_first: None,
+        noise: io::now_us(),
         pick: None,
         status: Line::new(),
+        home: flash::home(),
         dtr: console::terminal_open(),
         cr: false,
     };
@@ -1426,7 +1666,7 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: &mut Option<Config>, why: Why) -> Co
             format_args!("No PSRAM answered: Linux needs it. Check its chip select."),
         ),
     }
-    draw(hw, &st);
+    redraw(hw, &mut st);
     let chosen = loop {
         let k = read_key(hw, &mut st);
         let row = ROWS[st.sel];
@@ -1439,10 +1679,13 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: &mut Option<Config>, why: Why) -> Co
                 Key::Back => e.len = e.len.saturating_sub(1),
                 Key::Enter => finish_edit(&mut st),
                 Key::Esc => {
-                    st.edit = None;
+                    // nothing typed for the root password stays behind
+                    for e in [st.edit.take(), st.pw_first.take()].iter_mut().flatten() {
+                        e.buf.fill(0);
+                    }
                     status(&mut st, format_args!(""));
                 }
-                Key::Redraw => draw(hw, &st),
+                Key::Redraw => redraw(hw, &mut st),
                 _ => {}
             }
             draw_row(&st, st.sel);
@@ -1477,7 +1720,7 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: &mut Option<Config>, why: Why) -> Co
                     continue;
                 }
                 Key::Redraw => {
-                    draw(hw, &st);
+                    redraw(hw, &mut st);
                     continue;
                 }
                 _ => continue,
@@ -1516,6 +1759,11 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: &mut Option<Config>, why: Why) -> Co
             Key::Down => st.sel = (st.sel + 1) % ROWS.len(),
             Key::Left => step(&mut st, row, -1),
             Key::Right | Key::Char(b' ') => step(&mut st, row, 1),
+            Key::Enter if row == Row::Home => {
+                init_home(hw, &mut st);
+                draw(hw, &st);
+                continue;
+            }
             Key::Enter if is_action(row) => {
                 if let Some(c) = action(hw, &mut st, row) {
                     break c;
@@ -1542,7 +1790,7 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: &mut Option<Config>, why: Why) -> Co
             }
             Key::Enter => start_edit(&mut st, row),
             Key::Redraw => {
-                draw(hw, &st);
+                redraw(hw, &mut st);
                 continue;
             }
             _ => continue,

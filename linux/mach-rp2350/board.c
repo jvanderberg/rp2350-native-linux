@@ -6,10 +6,12 @@
 #include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/of.h>
 #include <linux/printk.h>
 #include <linux/proc_fs.h>
 #include <linux/reboot.h>
 #include <linux/seq_file.h>
+#include <linux/slab.h>
 #include <linux/string.h>
 #include <linux/timer.h>
 #include <linux/uaccess.h>
@@ -169,6 +171,33 @@ static const struct proc_ops next_boot_ops = {
 	.proc_write = next_boot_write,
 };
 
+/*
+ * Root's password hash, from the stub's setup (boot/src/fdt.rs puts it in
+ * /chosen/rp2350,root-hash, "" for none). /proc/device-tree is readable by
+ * everyone, so the property comes out of the live tree (and its value is
+ * wiped there) and the hash is offered to root alone, as
+ * /proc/rp2350/root_hash, which overlay-init puts in /etc/shadow.
+ */
+static char *root_hash;
+
+static void __init rp2350_take_root_hash(void)
+{
+	struct property *p = of_chosen ? of_find_property(of_chosen, "rp2350,root-hash", NULL) : NULL;
+
+	if (!p)
+		return;
+	if (p->length > 1 && ((char *)p->value)[p->length - 1] == 0)
+		root_hash = kstrdup(p->value, GFP_KERNEL);
+	of_remove_property(of_chosen, p);
+	memzero_explicit(p->value, p->length);
+}
+
+static int root_hash_show(struct seq_file *m, void *v)
+{
+	seq_printf(m, "%s\n", root_hash);
+	return 0;
+}
+
 static int __init rp2350_boot_init(void)
 {
 	struct proc_dir_entry *d;
@@ -178,11 +207,14 @@ static int __init rp2350_boot_init(void)
 		timer_setup(&boot_wd, boot_wd_feed, 0);
 		boot_wd_feed(&boot_wd);
 	}
+	rp2350_take_root_hash();
 	d = proc_mkdir("rp2350", NULL);
 	if (!d)
 		return -ENOMEM;
 	proc_create("boot_ok", 0600, d, &boot_ok_ops);
 	proc_create("next_boot", 0600, d, &next_boot_ops);
+	if (root_hash)
+		proc_create_single("root_hash", 0400, d, root_hash_show);
 	return 0;
 }
 core_initcall(rp2350_boot_init);
