@@ -127,6 +127,56 @@ the `echo` pipelines), so it is read through the cached one.
 Linking the kernel's `.data` and `.bss` into SRAM (`SRAM_DATA=1`) gains
 about 3%, within run-to-run noise: kernel data is not where the misses are.
 
+### The free SRAM: kernel stacks and the shell's hot code
+
+Without the HDMI display, the 168 KiB of SRAM between the kernel's hot code
+and the I/O area goes to what misses the XIP cache most
+([memory.md](memory.md#the-free-sram)): thirteen 8 KiB kernel stacks for
+the tasks ATRANS processes fork, and 64 KiB of `busybox-atrans`'s hottest
+code (`busybox-atrans-sram`, [atrans.md](atrans.md#the-sram-text)).
+
+`tools/perf-bench.py`, each column in the same boot, the features turned
+off at run time (`echo "stacks off" > /proc/sram`; `busybox-atrans-sram`
+unbound), with a `busybox-atrans` process resident throughout:
+
+| | neither | stacks | SRAM text | both |
+|---|---|---|---|---|
+| Pipe round trip, ATRANS | 379–382 µs | 303–305 µs | 381–382 µs | 302–306 µs |
+| ATRANS switch | 83.6–84.3 µs | 70.9–71.5 µs | 83.3–85.0 µs | 70.8–72.0 µs |
+| Small fork | 2.44–2.48 ms | 1.78–1.81 ms | 2.46–2.53 ms | 1.73–1.80 ms |
+| `vfork` + exec `true` | 4.58–4.61 ms | 3.48–3.61 ms | 4.57–4.58 ms | 3.37–3.62 ms |
+| 2000-iteration `ash` loop | 0.88 s | 0.88 s | 0.14 s | 0.14 s |
+| XIP cache hits in the `ash` loop | 94.1% | 94.1% | 99.6% | 99.6% |
+| 30 × `echo x \| cat` | 0.37 s | 0.31 s | 0.32 s | 0.27 s |
+| `seq 3000 \| sed \| grep` | 0.42 s | 0.41 s | 0.17 s | 0.16–0.17 s |
+| `md5sum` 512 KiB | 0.18 s | 0.17 s | 0.17 s | 0.16–0.17 s |
+
+"neither" is the baseline (`docs/perf-baseline.json`) within noise; brk,
+mmap and `getpid` don't change. The stacks take a seventh off every
+ATRANS switch and a quarter off `fork`: a kernel stack in PSRAM is dirty
+in the XIP cache at every switch's flush and missing after it. The SRAM
+text makes the shell loop six times faster: at 94% hits, the misses were
+most of its time, and with 99% of the shell's samples in SRAM almost none
+are left.
+
+The SRAM text holds 59 of its 64 KiB: the 318 functions with the most samples per
+byte in six shell workloads, about 98% of `busybox-atrans`'s samples
+(`hot-utext.py` estimates 16 bytes of veneers a function; the linker adds
+376 veneers). 32 KiB would cover 87%, 48 KiB 96.5%. To choose them again,
+profile `busybox-atrans` with a `CONFIG_RP2350_PCSAMPLE` kernel (user-mode
+samples are odd addresses), then
+
+```sh
+tools/hot-utext.py busybox_unstripped.map atrans/busybox-sram.lds.inc 62 *.bin
+```
+
+with the map of the `busybox-atrans` that was profiled (`/work/atrans-busybox`).
+
+With no `busybox-atrans` process running, every exec of an applet loads
+its 468 KiB of text again, and a `vfork` + exec of `true` takes about
+0.4 s instead of 4.6 ms: benchmark with a shell logged in, which keeps it
+resident, on the console or over ssh.
+
 ## SD card
 
 32 MiB with `dd bs=64k` after `drop_caches`, writes with `conv=fsync`:
