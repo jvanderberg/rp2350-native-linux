@@ -30,6 +30,7 @@
 #include <linux/mm.h>
 #include <linux/mman.h>
 #include <linux/seq_file.h>
+#include <asm/rp2350-sram.h>
 #include "rp2350-atrans-internal.h"
 
 #define M33_MPU_TYPE	((void __iomem *)0xe000ed90)
@@ -151,9 +152,10 @@ unsigned long rp2350_atrans_dev_mmap(struct file *file, unsigned long len, unsig
 		return addr;
 	end = addr + len;
 	/* 32-byte MPU granules; never over the windows the MPU already
-	 * covers (overlapping regions fault) */
+	 * covers, nor the SRAM text (overlapping regions fault) */
 	if ((addr & 0x1f) || end <= addr || overlaps(addr, end, ATRANS_WINDOW, ATRANS_WEND) ||
-	    overlaps(addr, end, ATRANS_TEXT, ATRANS_TEND))
+	    overlaps(addr, end, ATRANS_TEXT, ATRANS_TEND) ||
+	    (rp2350_sram_utext_ok() && overlaps(addr, end, RP2350_SRAM_UTEXT, RP2350_SRAM_UTEXT_END)))
 		return -EINVAL;
 	for (i = 0; i < ATRANS_NDEV; i++) {
 		struct rp2350_atrans_dev *d = &a->dev[i];

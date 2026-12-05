@@ -73,6 +73,7 @@ struct atrans_text {
 	struct timespec64 mtime;
 	unsigned long kva, size;	/* block: window offset 0 = ATRANS_TEXT */
 	unsigned long start, end;	/* lowest text p_vaddr, highest end */
+	unsigned long hot_end;		/* end of its SRAM text (RP2350_SRAM_UTEXT up), 0: none */
 	int users;			/* processes (mms), under text_lock */
 };
 

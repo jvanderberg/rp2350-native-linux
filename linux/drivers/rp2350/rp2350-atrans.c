@@ -68,11 +68,24 @@
 #include <linux/workqueue.h>
 #include <asm/mmu_context.h>
 #include <asm/rp2350-atrans.h>
+#include <asm/rp2350-sram.h>
 #include <asm/thread_notify.h>
 #include "rp2350-atrans-internal.h"
 
 static LIST_HEAD(texts);
 static DEFINE_MUTEX(text_lock);
+
+/*
+ * SRAM text (rp2350-sram.c): a v3 program may also link read-only code at
+ * RP2350_SRAM_UTEXT, its hottest functions, which then run from SRAM
+ * instead of through the XIP cache. There is one such region, so one such
+ * text at a time: utext is the text whose code is there, under text_lock,
+ * and the region is free again once that text's last user is gone. An exec
+ * that fills it holds utext_mutex, so the same program exec'd twice at once
+ * fills it once.
+ */
+static struct atrans_text *utext;
+static DEFINE_MUTEX(utext_mutex);
 
 unsigned long loaded;			/* kva of the block ATRANS4 maps, 0: none */
 static unsigned long loaded_text;	/* kva of the text block ATRANS7 maps */
@@ -82,6 +95,14 @@ static inline unsigned long mm_tsize(struct mm_struct *mm)
 	struct rp2350_atrans_mm *a = mm ? mm->context.atrans : NULL;
 
 	return a && a->text ? a->text->size : 0;
+}
+
+/* the size of mm's SRAM text (from RP2350_SRAM_UTEXT), 0: none */
+static inline unsigned long mm_hsize(struct mm_struct *mm)
+{
+	struct rp2350_atrans_mm *a = mm ? mm->context.atrans : NULL;
+
+	return a && a->text && a->text->hot_end ? a->text->hot_end - RP2350_SRAM_UTEXT : 0;
 }
 
 static struct {
@@ -118,6 +139,8 @@ void xip_flush_all(void)
  *   region 1: [window, window + 32), read-only: the thread pointer word
  *   region 2: [text window, + text block size), read-only and executable
  *             (v3 programs; disabled for v2 ones)
+ *   region 3: [RP2350_SRAM_UTEXT, + its size), read-only and executable:
+ *             the program's SRAM text, if it has one (disabled otherwise)
  * Everything else (kernel RAM, MMIO, SRAM, flash, the window past the
  * block) faults as MemManage -> SIGSEGV. Other processes run with the MPU
  * off, as stock nommu. The regions are non-shareable like the default
@@ -139,15 +162,17 @@ void xip_flush_all(void)
 
 static unsigned long mpu_size;		/* size of the window the MPU allows, 0: MPU off */
 static unsigned long mpu_tsize;		/* size of the text region allowed */
+static unsigned long mpu_hsize;		/* size of the SRAM text region allowed */
 
 /* MPU for mm (NULL or not ATRANS: off). Interrupts off. */
 void mpu_confine(struct mm_struct *mm)
 {
 	unsigned long size = mm && mm->context.atrans_kva ? mm->context.atrans_size : 0;
 	unsigned long tsize = size ? mm_tsize(mm) : 0;
+	unsigned long hsize = size ? mm_hsize(mm) : 0;
 
 	rp2350_atrans_dev_mpu(size ? mm : NULL);	/* device ranges, regions 5-7 */
-	if (size == mpu_size && tsize == mpu_tsize)
+	if (size == mpu_size && tsize == mpu_tsize && hsize == mpu_hsize)
 		return;
 	writel_relaxed(0, M33_MPU_CTRL);
 	if (size) {
@@ -157,12 +182,17 @@ void mpu_confine(struct mm_struct *mm)
 		writel_relaxed(2, M33_MPU_RNR);
 		writel_relaxed(ATRANS_TEXT | RBAR_AP_RO_ANY, M33_MPU_RBAR);
 		writel_relaxed(tsize ? ((ATRANS_TEXT + tsize - 1) & ~0x1fUL) | RLAR_EN : 0, M33_MPU_RLAR);
+		writel_relaxed(3, M33_MPU_RNR);
+		writel_relaxed(RP2350_SRAM_UTEXT | RBAR_AP_RO_ANY, M33_MPU_RBAR);
+		writel_relaxed(hsize ? ((RP2350_SRAM_UTEXT + hsize - 1) & ~0x1fUL) | RLAR_EN : 0,
+			       M33_MPU_RLAR);
 		writel_relaxed(M33_MPU_PRIVDEFENA | M33_MPU_ENABLE, M33_MPU_CTRL);
 	}
 	dsb(sy);
 	isb();
 	mpu_size = size;
 	mpu_tsize = tsize;
+	mpu_hsize = hsize;
 }
 
 /* Point ATRANS4 (and, for the current process, the MPU) at a block. The
@@ -1299,13 +1329,14 @@ static ssize_t text_read(struct file *file, unsigned long kva, unsigned long off
 /* a text block already loaded for this file, with one more user; NULL if
  * none. text_lock held. */
 static struct atrans_text *text_find(struct inode *inode, struct timespec64 *mtime,
-				     unsigned long size)
+				     unsigned long size, unsigned long hot_end)
 {
 	struct atrans_text *t;
 
 	list_for_each_entry(t, &texts, list) {
 		if (t->inode == inode && t->isize == i_size_read(inode) &&
-		    timespec64_equal(&t->mtime, mtime) && t->size == size) {
+		    timespec64_equal(&t->mtime, mtime) && t->size == size &&
+		    t->hot_end == hot_end) {
 			t->users++;
 			st.text_hits++;
 			return t;
@@ -1329,53 +1360,79 @@ static struct atrans_text *text_find(struct inode *inode, struct timespec64 *mti
  * and this copy is freed.
  */
 static struct atrans_text *text_get(struct linux_binprm *bprm, struct elf32_phdr *ph, int n,
-				    unsigned long tlo, unsigned long thi)
+				    unsigned long tlo, unsigned long thi, unsigned long hhi)
 {
 	struct inode *inode = file_inode(bprm->file);
 	struct timespec64 mtime = inode_get_mtime(inode);
 	unsigned long size = PAGE_ALIGN(thi - ATRANS_TEXT), flags;
 	struct atrans_text *t, *old;
 	loff_t pos;
-	ssize_t r;
+	ssize_t r = 0;
 	int i;
 
+	if (hhi)
+		mutex_lock(&utext_mutex);
 	mutex_lock(&text_lock);
-	t = text_find(inode, &mtime, size);
+	t = text_find(inode, &mtime, size, hhi);
+	if (!t && hhi && utext) {
+		mutex_unlock(&text_lock);
+		mutex_unlock(&utext_mutex);
+		pr_warn_ratelimited("%s: the SRAM text region is another program's\n", bprm->filename);
+		return ERR_PTR(-ETXTBSY);
+	}
 	mutex_unlock(&text_lock);
 	if (t)
-		return t;
+		goto out;
 	t = kzalloc(sizeof(*t), GFP_KERNEL);
-	if (!t)
-		return ERR_PTR(-ENOMEM);
+	if (!t) {
+		t = ERR_PTR(-ENOMEM);
+		goto out;
+	}
 	t->kva = block_alloc(size);
 	if (!t->kva) {
 		kfree(t);
-		return ERR_PTR(-ENOMEM);
+		t = ERR_PTR(-ENOMEM);
+		goto out;
 	}
 	memset(block_direct(t->kva) ? (void *)t->kva : notrans(t->kva), 0, size);
+	/* the SRAM text: no process runs from it (utext is NULL, and only
+	 * an exec holding utext_mutex sets it) */
+	if (hhi)
+		memset((void *)RP2350_SRAM_UTEXT, 0, hhi - RP2350_SRAM_UTEXT);
 	for (i = 0; i < n; i++) {
-		if (ph[i].p_type != PT_LOAD || ph[i].p_vaddr < ATRANS_TEXT || !ph[i].p_filesz)
+		if (ph[i].p_type != PT_LOAD || !ph[i].p_filesz)
 			continue;
 		pos = ph[i].p_offset;
-		r = text_read(bprm->file, t->kva, ph[i].p_vaddr - ATRANS_TEXT, ph[i].p_filesz, &pos);
+		if (ph[i].p_vaddr >= ATRANS_TEXT && ph[i].p_vaddr < ATRANS_TEND)
+			r = text_read(bprm->file, t->kva, ph[i].p_vaddr - ATRANS_TEXT,
+				      ph[i].p_filesz, &pos);
+		else if (hhi && ph[i].p_vaddr >= RP2350_SRAM_UTEXT && ph[i].p_vaddr < hhi)
+			r = kernel_read(bprm->file, (void *)ph[i].p_vaddr, ph[i].p_filesz, &pos);
+		else
+			continue;
 		if (r != ph[i].p_filesz) {
 			block_free(t->kva, size);
 			kfree(t);
-			return ERR_PTR(r < 0 ? r : -EIO);
+			t = ERR_PTR(r < 0 ? r : -EIO);
+			goto out;
 		}
 	}
 	local_irq_save(flags);
 	xip_flush_all();		/* to PSRAM; no lines left under the kva */
 	local_irq_restore(flags);
 	mutex_lock(&text_lock);
-	old = text_find(inode, &mtime, size);
+	old = text_find(inode, &mtime, size, hhi);
 	if (old) {
 		mutex_unlock(&text_lock);
 		block_free(t->kva, size);
 		kfree(t);
-		return old;
+		t = old;
+		goto out;
 	}
 	t->size = size;
+	t->hot_end = hhi;
+	if (hhi)
+		utext = t;
 	t->start = tlo;
 	t->end = thi;
 	t->inode = inode;
@@ -1390,6 +1447,9 @@ static struct atrans_text *text_get(struct linux_binprm *bprm, struct elf32_phdr
 	st.text_bytes += size;
 	st.text_loads++;
 	mutex_unlock(&text_lock);
+out:
+	if (hhi)
+		mutex_unlock(&utext_mutex);
 	return t;
 }
 
@@ -1410,6 +1470,8 @@ static void text_put(struct atrans_text *t)
 		return;
 	}
 	list_del(&t->list);
+	if (utext == t)
+		utext = NULL;		/* nobody runs its SRAM text any more */
 	mutex_unlock(&text_lock);
 	local_irq_save(flags);
 	if (loaded_text == t->kva) {
@@ -1809,6 +1871,8 @@ int rp2350_atrans_show_maps(struct seq_file *m, struct mm_struct *mm)
 		seq_pad(m, ' ');
 		seq_printf(m, "[text %#lx, %lu KiB, %d users]\n", a->text->kva - CONFIG_DRAM_BASE,
 			   a->text->size >> 10, a->text->users);
+		if (a->text->hot_end)
+			map_line(m, RP2350_SRAM_UTEXT, a->text->hot_end, "r-xs", exe, "[sram text]");
 	}
 	rp2350_atrans_dev_show(m, mm);
 	if (exe)
@@ -1948,7 +2012,8 @@ static int load_atrans_binary(struct linux_binprm *bprm)
 {
 	struct elf32_hdr *eh = (struct elf32_hdr *)bprm->buf;
 	struct elf32_phdr *ph = NULL;
-	unsigned long lo = ATRANS_WEND, hi = 0, tlo = ATRANS_TEND, thi = 0, phdr_va = 0, size, kva;
+	unsigned long lo = ATRANS_WEND, hi = 0, tlo = ATRANS_TEND, thi = 0, hhi = 0, phdr_va = 0;
+	unsigned long size, kva;
 	struct rp2350_atrans_mm *a;
 	struct atrans_text *t;
 	struct mm_struct *mm;
@@ -1992,6 +2057,22 @@ static int load_atrans_binary(struct linux_binprm *bprm)
 			}
 			tlo = min_t(unsigned long, tlo, ph[i].p_vaddr);
 			thi = max_t(unsigned long, thi, ph[i].p_vaddr + ph[i].p_memsz);
+		} else if (ph[i].p_vaddr >= RP2350_SRAM_UTEXT && ph[i].p_vaddr < RP2350_SRAM_UTEXT_END &&
+			   ph[i].p_memsz <= RP2350_SRAM_UTEXT_END - ph[i].p_vaddr) {
+			/* SRAM text: read-only, no bss, only with SRAM for it */
+			if ((ph[i].p_flags & PF_W) || ph[i].p_filesz != ph[i].p_memsz) {
+				pr_warn_ratelimited("%s: writable or bss segment at %#x in the SRAM text\n",
+						    bprm->filename, ph[i].p_vaddr);
+				ret = -EINVAL;
+				goto out;
+			}
+			if (!rp2350_sram_utext_ok()) {
+				pr_warn_ratelimited("%s: no SRAM for its SRAM text (the HDMI display has it?)\n",
+						    bprm->filename);
+				goto out;
+			}
+			hhi = max_t(unsigned long, hhi, ph[i].p_vaddr + ph[i].p_memsz);
+			continue;
 		} else {
 			goto out;		/* not ours (FDPIC binaries link at 0) */
 		}
@@ -1999,8 +2080,8 @@ static int load_atrans_binary(struct linux_binprm *bprm)
 		    eh->e_phoff + eh->e_phnum * sizeof(*ph) <= ph[i].p_offset + ph[i].p_filesz)
 			phdr_va = ph[i].p_vaddr + eh->e_phoff - ph[i].p_offset;
 	}
-	if (!hi && !thi)
-		goto out;
+	if ((!hi && !thi) || (hhi && !thi))
+		goto out;		/* SRAM text only with a text window */
 	if (!hi)			/* text only: default 64 KiB stack */
 		lo = hi = ATRANS_WINDOW + 0x10000;
 	if (lo < ATRANS_WINDOW + ATRANS_MINSTACK) {
@@ -2018,7 +2099,7 @@ static int load_atrans_binary(struct linux_binprm *bprm)
 	a->stack_top = lo;
 	bprm->mm->context.atrans = a;		/* freed with bprm->mm on failure */
 	if (thi) {
-		t = text_get(bprm, ph, eh->e_phnum, tlo, thi);
+		t = text_get(bprm, ph, eh->e_phnum, tlo, thi, hhi);
 		if (IS_ERR(t)) {
 			ret = PTR_ERR(t);
 			goto out;

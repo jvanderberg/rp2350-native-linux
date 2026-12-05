@@ -55,6 +55,20 @@ The kernel loads it once per binary and every process running that binary
 shares it, so a further process running the same binary costs only its
 data, and `fork` never copies text.
 
+### The SRAM text
+
+A v3 binary may also put read-only code at `RP2350_SRAM_UTEXT`
+(0x20058000, `asm/rp2350-sram.h`), up to the I/O area at 0x20068000 (64 KiB): a
+`PT_LOAD` of its own, which then runs from SRAM instead of through the XIP
+cache ([memory.md](memory.md#the-free-sram)). There is one such region, so
+one program at a time has it; it is loaded at the program's first exec,
+with its text window, and is free again when the last process running it
+has exited or exec'd. `busybox-atrans-sram` is the one that uses it: its
+hottest functions are there (`atrans/busybox-sram.lds.inc`, by
+`tools/hot-utext.py`), linked by `busybox-atrans.sh` with
+`atrans-v3.ld` plus a `.sram.text` section (`busybox-sram.ld`); calls between it and the text
+window go through the linker's long-branch veneers.
+
 ### Linking
 
 - `tests/atrans-v3.ld` places `.text`, `.rodata`, `.ARM.exidx` and
@@ -77,6 +91,10 @@ data, and `fork` never copies text.
 
 - `PT_LOAD`s in the text window must be read-only with
   `p_filesz == p_memsz` (no bss). Otherwise exec fails with `EINVAL`.
+- So must a `PT_LOAD` in the SRAM text, and it needs a text window too.
+  When the kernel has no SRAM for it (the HDMI display has that SRAM, or a
+  kernel without `CONFIG_RP2350_SRAM_UTEXT`), exec fails with `ENOEXEC`;
+  while another program's SRAM text is in use, with `ETXTBSY`.
 - Writable `PT_LOAD`s go in the data window. The stack region is
   [0x11000020, lowest data `p_vaddr`).
 - A program with no data segment gets a 64 KiB stack and its heap after it.
@@ -244,6 +262,8 @@ in use: about 5 ms for a small process, and about 60 ms with 1 MiB of heap.
   - Region 0 is [window + 32, block top), read-write.
   - Region 1 is the thread pointer granule, read-only.
   - Region 2 is the shared text, read-only and executable.
+  - Region 3 is the SRAM text, if the program has one, read-only and
+    executable.
   - The MPU runs with `PRIVDEFENA`, so the kernel keeps the default map.
     Other processes run with the MPU off.
   - PMSAv8 has no "kernel read-write, user read-only" encoding, so the

@@ -167,6 +167,14 @@ mark "sram text"
 mtd sram-text; s=$m
 [ -n "$s" ] && sramload bin/busybox "/dev/$s" >/dev/null &&
   mount -t romfs -o ro "$s" sram && mount --bind sram/busybox bin/busybox
+# The shell's hottest code in SRAM: busybox-atrans-sram (atrans/busybox-atrans.sh)
+# is busybox-atrans with an SRAM text, which the kernel runs from SRAM
+# when it has the SRAM for it (/proc/sram: "text ok"; not with the HDMI
+# display on); bound over busybox-atrans, every applet link runs it.
+if [ -x usr/bin/busybox-atrans-sram ] && grep -q '^text ok' /proc/sram 2>/dev/null; then
+  mark "sram busybox-atrans"
+  mount --bind usr/bin/busybox-atrans-sram usr/bin/busybox-atrans
+fi
 # root's password, if setup has one: its hash, which the kernel offers to
 # root alone (/proc/rp2350/root_hash, linux/mach-rp2350/board.c), goes in
 # root's /etc/shadow entry, in the overlay. Without one the image's empty
@@ -407,6 +415,16 @@ done
 exit 0
 S
 chmod 755 "$T/etc/init.d/S99oomadj"
+# Kernel stacks in SRAM (linux/drivers/rp2350/rp2350-sram.c) for what the
+# shells and ssh sessions run from now on: not for the daemons started
+# above, which would keep their slots for good.
+cat > "$T/etc/init.d/S95sram" <<'S'
+#!/bin/sh
+[ "$1" = start ] || exit 0
+[ -w /proc/sram ] && echo "stacks on" > /proc/sram
+exit 0
+S
+chmod 755 "$T/etc/init.d/S95sram"
 # no modules here
 rm -f "$T/etc/init.d/S11modules"
 # rcS: a marker per init script in the kernel log, timestamped there, so a

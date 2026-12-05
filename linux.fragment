@@ -73,3 +73,8 @@ CONFIG_RP2350_ATRANS_SWAP=y
 # The kernel's hot code in SRAM and first in flash (tools/hot-text.py,
 # docs/performance.md)
 CONFIG_RP2350_HOT_TEXT=y
+# User tasks' kernel stacks in the SRAM the kernel image leaves free
+# (rp2350-sram.c, docs/memory.md)
+CONFIG_RP2350_SRAM_STACKS=y
+# ...and the shell's hottest code (busybox-atrans-sram, docs/atrans.md)
+CONFIG_RP2350_SRAM_UTEXT=y
