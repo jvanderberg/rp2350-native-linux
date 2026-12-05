@@ -587,19 +587,39 @@ fn boot_linux(r: Rest) -> ! {
     // SAFETY: as above.
     let cfg: &'static config::Config = unsafe { &*addr_of!(CONFIG) };
 
+    // the Wi-Fi radio (PIO0); it comes up on core 1 while Linux boots. Set
+    // up before the SD card, which may be on PIO0 too: this resets PIO0.
+    let creds = wifi::Creds::from_config(cfg);
+    let radio = wifi::driver(
+        pio0,
+        resets,
+        sys_hz,
+        wifi::RadioPins(cfg.wifi, cfg.pio0_base()),
+        creds,
+    );
+
     // the SD card, looked for now so a card that is in is there when Linux probes
-    let sd = sd::SdService::new(sd::BoardSd::new(sd::SdPins(cfg.sd), resets, peri_hz));
+    let sd = sd::SdService::new(sd::BoardSd::new(
+        sd::SdPins(cfg.sd),
+        resets,
+        peri_hz,
+        sys_hz,
+        cfg.pio0_base(),
+    ));
+    let bus = match config::sd_spi(cfg.sd) {
+        Some(0) => "SPI0",
+        Some(_) => "SPI1",
+        None => "PIO0",
+    };
     say_now(
         &mut con,
         format_args!(
-            "nativeboot: SD card (SPI{}): {}\n",
-            pins::spi_block(cfg.sd[config::SD_SCK]),
+            "nativeboot: SD card ({}): {}\n",
+            bus,
             if sd.present() { "present" } else { "none" }
         ),
     );
 
-    // the Wi-Fi radio (PIO0); it comes up on core 1 while Linux boots
-    let creds = wifi::Creds::from_config(cfg);
     match creds {
         Some(c) => say(format_args!(
             "nativeboot: Wi-Fi: joining {:?} in the background\n",
@@ -609,7 +629,6 @@ fn boot_linux(r: Rest) -> ! {
             "nativeboot: Wi-Fi: no network configured (setup)\n"
         )),
     }
-    let radio = wifi::driver(pio0, resets, sys_hz, wifi::RadioPins(cfg.wifi), creds);
 
     // the device tree for Linux, before core 1 runs (the copy is in its RAM)
     let dtb_magic = u32::from_be(rd(DTB as usize));

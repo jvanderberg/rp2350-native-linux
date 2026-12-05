@@ -112,9 +112,21 @@ pub const PSRAM_HIGH_OFF: u8 = 0;
 pub const PSRAM_HIGH_POOL: u8 = 1;
 
 pub const SD_MISO: usize = 0;
-pub const SD_SCK: usize = 2;
 pub const WL_DIO: usize = 1;
 pub const WL_CLK: usize = 3;
+
+/// The SPI block (0 or 1) the SD card runs on, when its MISO, SCK and MOSI
+/// are an SPI block's RX, SCK and TX pins (the CS is a GPIO, any pin);
+/// `None`: on PIO0, which takes any pins (sd.rs).
+pub fn sd_spi(sd: [u8; 4]) -> Option<u8> {
+    let [miso, _, sck, mosi] = sd;
+    (pins::spi_role(miso) == SpiRole::Rx
+        && pins::spi_role(sck) == SpiRole::Sck
+        && pins::spi_role(mosi) == SpiRole::Tx
+        && pins::spi_block(miso) == pins::spi_block(sck)
+        && pins::spi_block(mosi) == pins::spi_block(sck))
+    .then(|| pins::spi_block(sck))
+}
 
 /// Why there is no config in flash.
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -356,10 +368,7 @@ impl Config {
             }
         }
         self.check_sd()?;
-        let (dio, clk) = (self.wifi[WL_DIO], self.wifi[WL_CLK]);
-        if !(dio < 32 && clk < 32 || dio >= 16 && clk >= 16) {
-            return Err("Wi-Fi DIO and CLK must both be in GP0-31 or in GP16-47");
-        }
+        self.check_pio0()?;
         if usize::from(self.name_len) > NAME_MAX || !name_ok(self.name()) {
             return Err("a system name is 1 to 32 letters, digits and hyphens");
         }
@@ -397,8 +406,9 @@ impl Config {
         Ok(())
     }
 
-    /// The SD card's pins on their own: pins the chip has, MISO, SCK and MOSI
-    /// on SPI pins of their kind, all on one SPI block.
+    /// The SD card's pins on their own: four different pins the chip has.
+    /// Any four do: off an SPI block's order (`sd_spi`) the card runs on
+    /// PIO0, whose window `check_pio0` checks.
     pub fn check_sd(&self) -> Result<(), &'static str> {
         if !self.sd.iter().all(|&p| pins::exists(p)) {
             return Err("an SD pin this chip doesn't have");
@@ -411,17 +421,38 @@ impl Config {
         {
             return Err("an SD pin is used twice");
         }
+        Ok(())
+    }
+
+    /// The pins PIO0 drives: the radio's DIO and CLK, and the SD card's
+    /// MISO, SCK and MOSI when the card runs on PIO0 (its CS is a GPIO).
+    fn pio0_pins(&self) -> impl Iterator<Item = u8> {
         let [miso, _, sck, mosi] = self.sd;
-        if pins::spi_role(miso) != SpiRole::Rx
-            || pins::spi_role(sck) != SpiRole::Sck
-            || pins::spi_role(mosi) != SpiRole::Tx
-        {
-            return Err("SD MISO, SCK, MOSI must be SPI RX, SCK, TX pins");
+        let sd = sd_spi(self.sd).is_none();
+        [self.wifi[WL_DIO], self.wifi[WL_CLK]]
+            .into_iter()
+            .chain([miso, sck, mosi].into_iter().filter(move |_| sd))
+    }
+
+    /// The 32 GPIOs PIO0 sees (its GPIOBASE): GP0-31 (0), or GP16-47 (16)
+    /// when one of its pins is past GP31.
+    pub fn pio0_base(&self) -> u8 {
+        if self.pio0_pins().any(|p| p >= 32) {
+            16
+        } else {
+            0
         }
-        if pins::spi_block(miso) != pins::spi_block(sck)
-            || pins::spi_block(mosi) != pins::spi_block(sck)
-        {
-            return Err("SD MISO, SCK and MOSI must be on the same SPI");
+    }
+
+    /// PIO0's pins all in one window of 32 GPIOs (`pio0_base`).
+    pub fn check_pio0(&self) -> Result<(), &'static str> {
+        let base = self.pio0_base();
+        if self.pio0_pins().any(|p| p < base) {
+            return Err(if sd_spi(self.sd).is_none() {
+                "Wi-Fi DIO and CLK and the SD card's MISO, SCK and MOSI (on PIO0) must all be in GP0-31 or all in GP16-47"
+            } else {
+                "Wi-Fi DIO and CLK must both be in GP0-31 or in GP16-47"
+            });
         }
         Ok(())
     }

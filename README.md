@@ -60,7 +60,7 @@ at once. [Boards](docs/boot-and-io.md#boards)
 | HDMI (optional; keyboards untested) | A DVI/HDMI connector on GP12–19, as on the DVI Sock: a text console with USB keyboards. [HDMI display and USB keyboards](docs/display.md) |
 
 Core 1 owns the configured peripheral pins, PIO0 and the SD card’s SPI
-controller. The remaining pins are available to Linux. [Board setup and I/O](docs/boot-and-io.md)
+controller (or, for SD pins off the SPI order, a PIO0 state machine). The remaining pins are available to Linux. [Board setup and I/O](docs/boot-and-io.md)
 
 ## Installing
 

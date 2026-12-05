@@ -1,6 +1,6 @@
 //! The SD card for Linux (linux/drivers/rp2350/rp2350-sd.c):
-//! the card on SPI0 or SPI1, on the pins the board config gives (MISO,
-//! pulled up; the chip select, a GPIO; SCK; MOSI), run by `sdcard`
+//! the card on SPI0 or SPI1, or on PIO0, on the pins the board config gives
+//! (MISO, pulled up; the chip select, a GPIO; SCK; MOSI), run by `sdcard`
 //! (sdcard/) (commands with CRCs, retries, insertion and removal) on core 1.
 //!
 //! Linux posts one request at a time in the I/O area (`BLK_*`): a sector,
@@ -15,6 +15,11 @@
 //! transfers drive the PL022's registers, keeping its FIFOs full. It is set
 //! up by register too (`BoardSd::new`, as rp235x-hal's spi.rs does it), so
 //! that the block and the pins can be chosen at run time.
+//!
+//! Pins that aren't an SPI block's RX, SCK and TX (`config::sd_spi`) run on
+//! PIO0's SM2 instead, which takes any pins in any order (an SD adapter
+//! plugged straight into a header, say): the same bytes through its FIFOs,
+//! the same DMA and CRC sniffing, mode 0 at the same speeds (`Pio`).
 
 use rp235x_hal as hal;
 use sdcard::{SdCard, SdError, crc16};
@@ -34,14 +39,52 @@ const CR1_SSE: u32 = 1 << 1;
 /// 8-bit frames, Motorola format, mode 0 (CPOL 0, CPHA 0)
 const CR0_DSS_8: u32 = 7;
 const CR0_SCR_LSB: u32 = 8;
-/// The block's data and status registers, set by `BoardSd::new` (before
-/// core 1 runs; read only after).
-static mut SSPDR: *mut u32 = (SPI1_BASE + SSPDR_OFF) as *mut u32;
-static mut SSPSR: *const u32 = (SPI1_BASE + SSPSR_OFF) as *const u32;
 const SR_TNF: u32 = 1 << 1;
 const SR_RNE: u32 = 1 << 2;
 const SR_BSY: u32 = 1 << 4;
-const FIFO: usize = 8;
+const SPI_FIFO: usize = 8;
+
+// PIO0's SM2, when the pins aren't an SPI block's (`Pio`). SM0 is the
+// radio's (instructions 24-31, wifi.rs), SM1 the display's (0-19,
+// video.rs); the SD card's program is at 20-21. Shared registers are
+// written through their atomic SET and CLR aliases.
+const PIO0: usize = 0x5020_0000;
+const PIO_CTRL: usize = PIO0;
+const PIO_FSTAT: usize = PIO0 + 0x004;
+const PIO_FDEBUG: usize = PIO0 + 0x008;
+const PIO_TXF2: usize = PIO0 + 0x018;
+const PIO_RXF2: usize = PIO0 + 0x028;
+const PIO_INPUT_SYNC_BYPASS: usize = PIO0 + 0x038;
+const PIO_INSTR_MEM: usize = PIO0 + 0x048;
+const PIO_SM2_CLKDIV: usize = PIO0 + 0x0f8;
+const PIO_SM2_EXECCTRL: usize = PIO0 + 0x0fc;
+const PIO_SM2_SHIFTCTRL: usize = PIO0 + 0x100;
+const PIO_SM2_INSTR: usize = PIO0 + 0x108;
+const PIO_SM2_PINCTRL: usize = PIO0 + 0x10c;
+const PIO_GPIOBASE: usize = PIO0 + 0x168;
+const SET: usize = 0x2000;
+const CLR: usize = 0x3000;
+const SM: u32 = 2;
+const CTRL_EN: u32 = 1 << SM;
+const CTRL_RESTART: u32 = 1 << (4 + SM);
+const CTRL_CLKDIV_RESTART: u32 = 1 << (8 + SM);
+const FSTAT_RXEMPTY: u32 = 1 << (8 + SM);
+const FSTAT_TXFULL: u32 = 1 << (16 + SM);
+const FSTAT_TXEMPTY: u32 = 1 << (24 + SM);
+const FDEBUG_TXSTALL: u32 = 1 << (24 + SM);
+const PIO_FIFO: usize = 4;
+/// Where the program sits, and its last instruction.
+const PROG_AT: u32 = 20;
+const PROG_TOP: u32 = PROG_AT + 1;
+/// SHIFTCTRL: bytes, MSB first, both ways, autopull and autopush.
+const SHIFT_BYTES: u32 = 1 << 16 | 1 << 17 | 8 << 20 | 8 << 25;
+const FJOIN_RX: u32 = 1 << 31;
+/// A bit's half takes up to this many PIO cycles (the delay field holds
+/// 15 with one side-set bit; see `Pio::program`).
+const HALF_MAX: u32 = 16;
+/// DREQs: PIO0 SM2's TX, RX.
+const DREQ_PIO_TX: u32 = SM;
+const DREQ_PIO_RX: u32 = 4 + SM;
 
 // Data blocks go by DMA, so the card's clock keeps running while core 1 is
 // away (the display's NMI takes up to most of its time): channel TX_CH
@@ -82,6 +125,9 @@ const DREQ_SPI_RX: [u32; 2] = [25, 27];
 /// A data block that takes longer than this is abandoned (the card
 /// stopped answering mid-block: the CRC then fails).
 const BLOCK_TIMEOUT_US: u64 = 100_000;
+// COLD: setting the bus up and changing its clock run once a card, and
+// stay in flash (their own `link_section`s, which core1.x's patterns for
+// this module don't match): SRAM for core 1's hot path is short (memory.x).
 /// What the TX channel sends when only reading, and the RX channel's sink
 /// when only writing. Both in SRAM, as is every address a DMA channel
 /// here touches: a DMA read of flash or PSRAM goes through the XIP port,
@@ -109,80 +155,118 @@ const RAM_END: u32 = 0x11c0_0000;
 #[derive(Clone, Copy)]
 pub struct SdPins(pub [u8; 4]);
 
+/// What runs the bus: the pins' SPI block (its registers' base, 0 or 1),
+/// or PIO0's SM2.
+#[derive(Clone, Copy)]
+enum Engine {
+    Spi { base: usize, block: usize },
+    Pio,
+}
+
 pub struct BoardSd {
-    base: usize,
+    engine: Engine,
     cs: u8,
     peri_hz: u32,
+    sys_hz: u32,
     /// The rate the PL022 really runs at (clk_peri over its dividers)
     actual_hz: u32,
     /// Read blocks handed to Linux (`BLK_RD_FILLED`), and the CRC of the
     /// one in the slot being filled
     rd_filled: u32,
     rd_crc: u16,
-    /// The SPI block (0 or 1), for the DMA's DREQs
-    block: usize,
 }
 
 impl BoardSd {
-    /// The SPI block of the pins (config.rs checked they share one), reset
-    /// and set up at 400 kHz, and the pins on it.
-    pub fn new(p: SdPins, resets: &mut hal::pac::RESETS, peri_hz: u32) -> Self {
+    /// The bus on the card's pins at 400 kHz: their SPI block, reset and
+    /// set up, or (pins off an SPI block's order) PIO0's SM2, whose window
+    /// of GPIOs starts at `pio_base` (`Config::pio0_base`, shared with the
+    /// radio, which must be set up first: it resets PIO0).
+    /// In flash, as the other set-up code here (`COLD`).
+    #[unsafe(link_section = ".text.sd_cold.new")]
+    pub fn new(
+        p: SdPins,
+        resets: &mut hal::pac::RESETS,
+        peri_hz: u32,
+        sys_hz: u32,
+        pio_base: u8,
+    ) -> Self {
         let [miso, cs, sck, mosi] = p.0;
-        let block = pins::spi_block(sck);
-        let base = if block == 0 { SPI0_BASE } else { SPI1_BASE };
-        resets.reset().modify(|_, w| {
-            if block == 0 {
-                w.spi0().set_bit()
-            } else {
-                w.spi1().set_bit()
-            }
-        });
-        resets.reset().modify(|_, w| {
-            if block == 0 {
-                w.spi0().clear_bit()
-            } else {
-                w.spi1().clear_bit()
-            }
-        });
-        while !(if block == 0 {
-            resets.reset_done().read().spi0().bit()
-        } else {
-            resets.reset_done().read().spi1().bit()
-        }) {}
-        // SAFETY: core 0, before core 1 runs; read only from then on.
-        unsafe {
-            SSPDR = (base + SSPDR_OFF) as *mut u32;
-            SSPSR = (base + SSPSR_OFF) as *const u32;
-        }
-        let mut b = BoardSd {
-            base,
-            cs,
-            peri_hz,
-            actual_hz: 0,
-            rd_filled: rd(BLK_RD_FILLED),
-            rd_crc: 0,
-            block: usize::from(block),
+        let engine = match crate::config::sd_spi(p.0) {
+            Some(block) => Engine::Spi {
+                base: if block == 0 { SPI0_BASE } else { SPI1_BASE },
+                block: usize::from(block),
+            },
+            None => Engine::Pio,
         };
         // the DMA block, for data blocks (out of reset only: the display
         // may already be using it)
         resets.reset().modify(|_, w| w.dma().clear_bit());
         while !resets.reset_done().read().dma().bit() {}
-        b.actual_hz = b.set_baudrate(400_000);
-        wr(base + SSPCR0, (rd(base + SSPCR0) & !0xff) | CR0_DSS_8);
-        wr(base + SSPDMACR, 3);
-        wr(base + SSPCR1, rd(base + SSPCR1) | CR1_SSE);
+        let mut b = BoardSd {
+            engine,
+            cs,
+            peri_hz,
+            sys_hz,
+            actual_hz: 0,
+            rd_filled: rd(BLK_RD_FILLED),
+            rd_crc: 0,
+        };
         pins::output(cs, true);
-        pins::set_function(miso, pins::FUNC_SPI);
+        match engine {
+            Engine::Spi { base, block } => {
+                resets.reset().modify(|_, w| {
+                    if block == 0 {
+                        w.spi0().set_bit()
+                    } else {
+                        w.spi1().set_bit()
+                    }
+                });
+                resets.reset().modify(|_, w| {
+                    if block == 0 {
+                        w.spi0().clear_bit()
+                    } else {
+                        w.spi1().clear_bit()
+                    }
+                });
+                while !(if block == 0 {
+                    resets.reset_done().read().spi0().bit()
+                } else {
+                    resets.reset_done().read().spi1().bit()
+                }) {}
+                b.actual_hz = b.set_baudrate(400_000);
+                wr(base + SSPCR0, (rd(base + SSPCR0) & !0xff) | CR0_DSS_8);
+                wr(base + SSPDMACR, 3);
+                wr(base + SSPCR1, rd(base + SSPCR1) | CR1_SSE);
+                pins::set_function(miso, pins::FUNC_SPI);
+                for p in [sck, mosi] {
+                    pins::set_function(p, pins::FUNC_SPI);
+                }
+            }
+            Engine::Pio => {
+                // out of reset only: the radio has it, and resets it when
+                // it is set up
+                resets.reset().modify(|_, w| w.pio0().clear_bit());
+                while !resets.reset_done().read().pio0().bit() {}
+                Pio::setup(miso - pio_base, sck - pio_base, mosi - pio_base, pio_base);
+                b.actual_hz = Pio::set_hz(sys_hz, 400_000);
+                for p in [miso, sck, mosi] {
+                    pins::set_function(p, pins::FUNC_PIO0);
+                }
+            }
+        }
         pins::set_pull(miso, true, false);
         for p in [sck, mosi] {
-            pins::set_function(p, pins::FUNC_SPI);
             pins::set_pull(p, false, false);
         }
         b
     }
 
     /// The card's pins back to how reset left them (after a test in setup).
+    #[unsafe(link_section = ".text.sd_cold.release")]
     pub fn release(p: SdPins) {
+        if crate::config::sd_spi(p.0).is_none() {
+            wr(PIO_CTRL + CLR, CTRL_EN);
+        }
         for pin in p.0 {
             pins::release(pin);
         }
@@ -192,7 +276,11 @@ impl BoardSd {
     // SPDX-SnippetCopyrightText: Copyright (c) 2021-2024 The rp-rs Developers
     // SPDX-License-Identifier: MIT OR Apache-2.0
     /// rp235x-hal's `Spi::set_baudrate` (spi.rs), on this block's registers.
+    #[unsafe(link_section = ".text.sd_cold.set_baudrate")]
     fn set_baudrate(&mut self, baudrate: u32) -> u32 {
+        let Engine::Spi { base, .. } = self.engine else {
+            return 0;
+        };
         let freq_in = self.peri_hz;
         let mut prescale: u8 = u8::MAX;
         let mut postdiv: u8 = 0;
@@ -218,10 +306,10 @@ impl BoardSd {
             }
         }
 
-        wr(self.base + SSPCPSR, u32::from(prescale));
+        wr(base + SSPCPSR, u32::from(prescale));
         wr(
-            self.base + SSPCR0,
-            (rd(self.base + SSPCR0) & !(0xff << CR0_SCR_LSB)) | u32::from(postdiv) << CR0_SCR_LSB,
+            base + SSPCR0,
+            (rd(base + SSPCR0) & !(0xff << CR0_SCR_LSB)) | u32::from(postdiv) << CR0_SCR_LSB,
         );
 
         // Return the frequency we were able to achieve
@@ -229,29 +317,102 @@ impl BoardSd {
     }
     // SPDX-SnippetEnd
 
+    /// Room in the TX FIFO.
     #[inline(always)]
-    fn run(n: usize, mut tx: impl FnMut(usize) -> u8, mut rx: impl FnMut(usize, u8)) {
-        // SAFETY: the block's data and status registers; the block is ours,
-        // and the pointers were set before core 1 started.
-        unsafe {
-            let (dr, sr_reg) = (SSPDR, SSPSR);
-            while sr_reg.read_volatile() & SR_RNE != 0 {
-                let _ = dr.read_volatile();
-            }
-            let (mut sent, mut got) = (0, 0);
-            while got < n {
-                let sr = sr_reg.read_volatile();
-                if sent < n && sent - got < FIFO && sr & SR_TNF != 0 {
-                    dr.write_volatile(u32::from(tx(sent)));
-                    sent += 1;
-                }
-                if sr & SR_RNE != 0 {
-                    rx(got, dr.read_volatile() as u8);
-                    got += 1;
-                }
-            }
-            while sr_reg.read_volatile() & SR_BSY != 0 {}
+    fn tx_room(&self) -> bool {
+        match self.engine {
+            Engine::Spi { base, .. } => rd(base + SSPSR_OFF) & SR_TNF != 0,
+            Engine::Pio => rd(PIO_FSTAT) & FSTAT_TXFULL == 0,
         }
+    }
+
+    /// A byte in the RX FIFO.
+    #[inline(always)]
+    fn rx_has(&self) -> bool {
+        match self.engine {
+            Engine::Spi { base, .. } => rd(base + SSPSR_OFF) & SR_RNE != 0,
+            Engine::Pio => rd(PIO_FSTAT) & FSTAT_RXEMPTY == 0,
+        }
+    }
+
+    /// The TX FIFO's register: a byte written there goes out (PIO0 shifts
+    /// out the top byte of the word, and a byte written to it fills all
+    /// four: narrow writes are replicated, as the DMA's are).
+    #[inline(always)]
+    fn tx_reg(&self) -> usize {
+        match self.engine {
+            Engine::Spi { base, .. } => base + SSPDR_OFF,
+            Engine::Pio => PIO_TXF2,
+        }
+    }
+
+    /// The RX FIFO's register: its low byte is the byte received.
+    #[inline(always)]
+    fn rx_reg(&self) -> usize {
+        match self.engine {
+            Engine::Spi { base, .. } => base + SSPDR_OFF,
+            Engine::Pio => PIO_RXF2,
+        }
+    }
+
+    #[inline(always)]
+    fn put(&self, b: u8) {
+        let b = u32::from(b);
+        wr(self.tx_reg(), b << 24 | b);
+    }
+
+    #[inline(always)]
+    fn get(&self) -> u8 {
+        rd(self.rx_reg()) as u8
+    }
+
+    fn fifo(&self) -> usize {
+        match self.engine {
+            Engine::Spi { .. } => SPI_FIFO,
+            Engine::Pio => PIO_FIFO,
+        }
+    }
+
+    /// The bus idle, SCK low, nothing left in either FIFO (what an
+    /// abandoned DMA transfer left is dropped).
+    fn wait_idle(&self) {
+        match self.engine {
+            Engine::Spi { base, .. } => while rd(base + SSPSR_OFF) & SR_BSY != 0 {},
+            Engine::Pio => {
+                // SM2 waits at `out` (SCK low) with nothing to send: the
+                // stall flag, cleared first, sets again only then; a full
+                // RX FIFO would hold it at `in`
+                wr(PIO_FDEBUG, FDEBUG_TXSTALL);
+                loop {
+                    if self.rx_has() {
+                        let _ = self.get();
+                    }
+                    if rd(PIO_FSTAT) & FSTAT_TXEMPTY != 0 && rd(PIO_FDEBUG) & FDEBUG_TXSTALL != 0 {
+                        break;
+                    }
+                }
+            }
+        }
+    }
+
+    #[inline(always)]
+    fn run(&self, n: usize, mut tx: impl FnMut(usize) -> u8, mut rx: impl FnMut(usize, u8)) {
+        while self.rx_has() {
+            let _ = self.get();
+        }
+        let fifo = self.fifo();
+        let (mut sent, mut got) = (0, 0);
+        while got < n {
+            if sent < n && sent - got < fifo && self.tx_room() {
+                self.put(tx(sent));
+                sent += 1;
+            }
+            if self.rx_has() {
+                rx(got, self.get());
+                got += 1;
+            }
+        }
+        self.wait_idle();
     }
 
     /// `n` bytes by DMA: from `tx` (or 0xFF bytes), into `rx` (or nowhere);
@@ -268,13 +429,17 @@ impl BoardSd {
         sniff_tx: bool,
         seed: bool,
     ) -> u16 {
-        // SAFETY: the SPI's data and status registers, the DMA's TX_CH and
-        // RX_CH and the sniffer (ours); the buffers are the caller's.
-        unsafe {
-            let (dr, sr_reg) = (SSPDR, SSPSR);
-            while sr_reg.read_volatile() & SR_RNE != 0 {
-                let _ = dr.read_volatile();
-            }
+        while self.rx_has() {
+            let _ = self.get();
+        }
+        let (txr, rxr) = (self.tx_reg(), self.rx_reg());
+        let (dreq_tx, dreq_rx) = match self.engine {
+            Engine::Spi { block, .. } => (DREQ_SPI_TX[block], DREQ_SPI_RX[block]),
+            Engine::Pio => (DREQ_PIO_TX, DREQ_PIO_RX),
+        };
+        // the bus's FIFO registers, the DMA's TX_CH and RX_CH and the
+        // sniffer (ours); the buffers are the caller's
+        let crc = {
             if seed {
                 wr(DMA_SNIFF_DATA, 0);
             }
@@ -283,33 +448,21 @@ impl BoardSd {
                 sniff_ctrl(if sniff_tx { TX_CH } else { RX_CH }),
             );
             let sink = core::ptr::addr_of_mut!(SINK);
-            wr(dma_ch(RX_CH, CH_READ_ADDR), dr as u32);
+            wr(dma_ch(RX_CH, CH_READ_ADDR), rxr as u32);
             wr(dma_ch(RX_CH, CH_WRITE_ADDR), rx.unwrap_or(sink) as u32);
             wr(dma_ch(RX_CH, CH_TRANS_COUNT), n as u32);
             wr(dma_ch(TX_CH, CH_READ_ADDR), tx.unwrap_or(&FF) as u32);
-            wr(dma_ch(TX_CH, CH_WRITE_ADDR), dr as u32);
+            wr(dma_ch(TX_CH, CH_WRITE_ADDR), txr as u32);
             wr(dma_ch(TX_CH, CH_TRANS_COUNT), n as u32);
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-            // RX first, so nothing the SPI receives is missed
+            // RX first, so nothing the bus receives is missed
             wr(
                 dma_ch(RX_CH, CH_CTRL_TRIG),
-                dma_ctrl(
-                    RX_CH,
-                    DREQ_SPI_RX[self.block],
-                    false,
-                    rx.is_some(),
-                    !sniff_tx,
-                ),
+                dma_ctrl(RX_CH, dreq_rx, false, rx.is_some(), !sniff_tx),
             );
             wr(
                 dma_ch(TX_CH, CH_CTRL_TRIG),
-                dma_ctrl(
-                    TX_CH,
-                    DREQ_SPI_TX[self.block],
-                    tx.is_some(),
-                    false,
-                    sniff_tx,
-                ),
+                dma_ctrl(TX_CH, dreq_tx, tx.is_some(), false, sniff_tx),
             );
             let t0 = io::now_us();
             while rd(dma_ch(RX_CH, CH_CTRL_TRIG)) & DMA_BUSY != 0
@@ -321,12 +474,94 @@ impl BoardSd {
                     break;
                 }
             }
-            while sr_reg.read_volatile() & SR_BSY != 0 {}
             core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-            let crc = rd(DMA_SNIFF_DATA) as u16;
-            wr(DMA_SNIFF_CTRL, 0);
-            crc
+            rd(DMA_SNIFF_DATA) as u16
+        };
+        wr(DMA_SNIFF_CTRL, 0);
+        self.wait_idle();
+        crc
+    }
+}
+
+/// The bus on PIO0's SM2: SPI mode 0, MSB first, a byte per FIFO word.
+/// The program, its delays set for the speed (`program`), is
+///
+/// ```text
+///     out pins, 1   side 0 [L-1]   ; MOSI, SCK low: L cycles
+///     in  pins, 1   side 1 [H-1]   ; SCK high: H cycles, MISO read in the first
+/// ```
+///
+/// with autopull and autopush at 8 bits: it waits at `out`, SCK low, while
+/// the TX FIFO is empty, so nothing is lost when core 1 or the DMA is late.
+/// MISO is read as SCK rises, as the PL022 reads it, with the input
+/// synchroniser bypassed (it would read two cycles earlier). That suits both
+/// of the card's timings: in default speed it changes MISO up to 14 ns
+/// after a falling edge, half a bit before; in high speed (CMD6), up to
+/// 14 ns after a rising edge, holding the bit before for only 2.5 ns, so a
+/// read later in the high half could get the next bit.
+struct Pio;
+
+impl Pio {
+    /// SM2 stopped and set up on the pins (relative to GPIOBASE, `base`):
+    /// SCK low and MOSI high, both outputs, MISO an input.
+    #[unsafe(link_section = ".text.sd_cold.pio_setup")]
+    fn setup(miso: u8, sck: u8, mosi: u8, base: u8) {
+        let exec = |i: u32| wr(PIO_SM2_INSTR, i);
+        // SET opcode: pins (dest 0) or pindirs (dest 4), value
+        let set = |pindirs: bool, v: u32| 0xe000 | u32::from(pindirs) << 7 | v;
+        wr(PIO_CTRL + CLR, CTRL_EN);
+        wr(PIO_GPIOBASE, u32::from(base));
+        // the FIFOs emptied (FJOIN changed and back)
+        wr(PIO_SM2_SHIFTCTRL, SHIFT_BYTES | FJOIN_RX);
+        wr(PIO_SM2_SHIFTCTRL, SHIFT_BYTES);
+        wr(PIO_SM2_EXECCTRL, PROG_TOP << 12 | PROG_AT << 7);
+        for (p, level, out) in [(sck, 0, true), (mosi, 1, true), (miso, 0, false)] {
+            // SET_BASE p, SET_COUNT 1, no side-set
+            wr(PIO_SM2_PINCTRL, u32::from(p) << 5 | 1 << 26);
+            exec(set(false, level));
+            exec(set(true, u32::from(out)));
         }
+        // OUT_BASE MOSI, SIDESET_BASE SCK, IN_BASE MISO, one pin each,
+        // a side-set bit (not optional)
+        wr(
+            PIO_SM2_PINCTRL,
+            u32::from(mosi) | u32::from(sck) << 10 | u32::from(miso) << 15 | 1 << 20 | 1 << 29,
+        );
+        wr(PIO_INPUT_SYNC_BYPASS + SET, 1 << miso);
+        wr(PIO_CTRL + SET, CTRL_RESTART);
+    }
+
+    /// The program for `l` cycles with SCK low and `h` high (1..=16 each).
+    fn program(l: u32, h: u32) -> [u32; 2] {
+        const SIDE1: u32 = 1 << 12;
+        [
+            0x6001 | (l - 1) << 8,         // out pins, 1  side 0 [l-1]
+            0x4001 | SIDE1 | (h - 1) << 8, // in pins, 1   side 1 [h-1]
+        ]
+    }
+
+    /// SM2 stopped, its program and clock set for at most `hz`, started
+    /// again at the program's start; the rate it runs at. Like the PL022's
+    /// (clk over an even number), the bit is an even number of cycles,
+    /// at least 4, of the PIO's clock: clk_sys, or clk_sys over a whole
+    /// divider below `HALF_MAX` cycles a half.
+    #[unsafe(link_section = ".text.sd_cold.pio_set_hz")]
+    fn set_hz(sys_hz: u32, hz: u32) -> u32 {
+        let hz = hz.max(1);
+        let div = sys_hz
+            .div_ceil((2 * HALF_MAX).saturating_mul(hz))
+            .clamp(1, 0xffff);
+        let pio_hz = sys_hz / div;
+        let half = pio_hz.div_ceil(2 * hz).clamp(2, HALF_MAX);
+        wr(PIO_CTRL + CLR, CTRL_EN);
+        for (i, w) in Self::program(half, half).into_iter().enumerate() {
+            wr(PIO_INSTR_MEM + 4 * (PROG_AT as usize + i), w);
+        }
+        wr(PIO_SM2_CLKDIV, div << 16);
+        wr(PIO_SM2_INSTR, PROG_AT); // jmp PROG_AT
+        wr(PIO_CTRL + SET, CTRL_CLKDIV_RESTART);
+        wr(PIO_CTRL + SET, CTRL_EN);
+        pio_hz / (2 * half)
     }
 }
 
@@ -342,7 +577,10 @@ impl BoardSd {
 
 impl sdcard::SdBus for BoardSd {
     fn set_hz(&mut self, hz: u32) {
-        self.actual_hz = self.set_baudrate(hz);
+        self.actual_hz = match self.engine {
+            Engine::Spi { .. } => self.set_baudrate(hz),
+            Engine::Pio => Pio::set_hz(self.sys_hz, hz),
+        };
     }
     fn select(&mut self, on: bool) {
         pins::set(self.cs, !on);
@@ -350,7 +588,7 @@ impl sdcard::SdBus for BoardSd {
     fn transfer(&mut self, buf: &mut [u8]) {
         let p = buf.as_mut_ptr();
         // SAFETY: `i` < buf.len(); a byte is read before it is overwritten.
-        Self::run(
+        self.run(
             buf.len(),
             |i| unsafe { p.add(i).read() },
             |i, b| unsafe { p.add(i).write(b) },
@@ -358,7 +596,7 @@ impl sdcard::SdBus for BoardSd {
     }
     fn send(&mut self, tx: &[u8]) {
         let t0 = xfer_start(tx.len());
-        Self::run(tx.len(), |i| tx[i], |_, _| {});
+        self.run(tx.len(), |i| tx[i], |_, _| {});
         xfer_end(t0);
     }
     fn send_block(&mut self, blk: &[u8]) -> u16 {
@@ -428,7 +666,7 @@ impl sdcard::SdBus for BoardSd {
     }
     fn recv(&mut self, rx: &mut [u8]) {
         let t0 = xfer_start(rx.len());
-        Self::run(rx.len(), |_| 0xFF, |i, b| rx[i] = b);
+        self.run(rx.len(), |_| 0xFF, |i, b| rx[i] = b);
         xfer_end(t0);
     }
     fn now_us(&mut self) -> u64 {

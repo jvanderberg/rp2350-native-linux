@@ -147,6 +147,7 @@ impl PioSpi {
         dio: u8,
         clk: u8,
         cs: u8,
+        base: u8,
     ) -> Self {
         let div = sys_hz.div_ceil(PIO_HZ_MAX);
         // the DMA block, for reads (out of reset only: the display may
@@ -188,10 +189,10 @@ impl PioSpi {
         let installed = pio.install(&program.program).unwrap();
         let wrap_target = installed.wrap_target();
 
-        // PIO0 sees 32 GPIOs from GPIOBASE; config.rs checked both pins fit
-        let base = if dio >= 32 || clk >= 32 { 16 } else { 0 };
-        wr(PIO_GPIOBASE, base);
-        let (rdio, rclk) = (dio - base as u8, clk - base as u8);
+        // PIO0 sees 32 GPIOs from GPIOBASE (`Config::pio0_base`, shared with
+        // an SD card on PIO0); config.rs checked the pins fit
+        wr(PIO_GPIOBASE, u32::from(base));
+        let (rdio, rclk) = (dio - base, clk - base);
         pins::set_function(dio, pins::FUNC_PIO0);
         pins::set_pull(dio, false, false);
         pins::set_pad(dio, 3, true, true);
@@ -714,10 +715,10 @@ async fn run(pwr: Pwr, spi: PioSpi, creds: Option<Creds>) {
     embassy_futures::join::join(runner.run(), control_task).await;
 }
 
-/// The RM2's pins, as `hal::gpio::Pins::new` hands them out.
-/// The radio's pins: WL_ON, DIO, CS, CLK (config.rs `wifi`).
+/// The radio's pins: WL_ON, DIO, CS, CLK (config.rs `wifi`), and the GPIOs
+/// PIO0 sees (`Config::pio0_base`).
 #[derive(Clone, Copy)]
-pub struct RadioPins(pub [u8; 4]);
+pub struct RadioPins(pub [u8; 4], pub u8);
 
 /// The driver future for `RadioService` (set up on core0, run on core1).
 pub fn driver(
@@ -728,7 +729,7 @@ pub fn driver(
     creds: Option<Creds>,
 ) -> Radio {
     let [pwr, dio, cs, clk] = radio_pins.0;
-    let spi = PioSpi::new(pio0, resets, sys_hz, dio, clk, cs);
+    let spi = PioSpi::new(pio0, resets, sys_hz, dio, clk, cs, radio_pins.1);
     pins::output(pwr, false);
     Radio {
         pwr: pins::Out(pwr),
@@ -768,7 +769,7 @@ pub fn probe(resets: &mut hal::pac::RESETS, sys_hz: u32, radio_pins: RadioPins) 
     let [pwr, dio, cs, clk] = radio_pins.0;
     // SAFETY: nothing else uses PIO0 while setup runs; it is reset below.
     let pio0 = unsafe { hal::pac::PIO0::steal() };
-    let mut spi = PioSpi::new(pio0, resets, sys_hz, dio, clk, cs);
+    let mut spi = PioSpi::new(pio0, resets, sys_hz, dio, clk, cs, radio_pins.1);
     pins::output(pwr, false);
     wait_ms(20);
     pins::set(pwr, true);
