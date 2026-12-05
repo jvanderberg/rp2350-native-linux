@@ -43,7 +43,8 @@ void arch_report_meminfo(struct seq_file *m);
 #ifdef CONFIG_RP2350_ATRANS_SWAP
 struct sysinfo;
 
-void rp2350_atrans_swap_resume(void);	/* end of schedule(): swap current back in */
+void rp2350_atrans_swap_resume(void);	/* end of schedule(): window, cancel a swap-out */
+void rp2350_atrans_swap_user(void);	/* resume_user_mode_work(): swap current back in */
 void rp2350_atrans_si_swapinfo(struct sysinfo *val);	/* si_swapinfo (linux/swap.h) */
 #endif
 

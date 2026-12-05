@@ -71,10 +71,15 @@ config RP2350_MEMSTAT
 config RP2350_ATRANS_SWAP
 	bool "Whole-process swapping for ATRANS processes"
 	depends on RP2350_ATRANS && BLOCK
+	select XXHASH
+	select LZ4_DECOMPRESS
 	help
 	  When no PSRAM block can be found for an ATRANS process (exec, fork,
 	  growth), write a sleeping one out to a swap device or file and
-	  bring it back when it wakes. Enabled at run time with
+	  bring it back when it wakes. A process keeps its swap copy after
+	  coming back, so its next swap-out writes only the pages that
+	  changed. Processes can also be kept LZ4-compressed in memory
+	  ("z KIB"), with or without a swap device. Enabled at run time with
 	  "echo /dev/xxx > /proc/atrans-swap" (mkswap'ed device or file).
 
 config RP2350_SRAM_DATA

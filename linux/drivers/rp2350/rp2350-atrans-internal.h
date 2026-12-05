@@ -11,6 +11,17 @@
 #include <linux/mm_types.h>
 #include <linux/time64.h>
 
+/*
+ * Uniprocessor and not preemptible: the pool moves blocks without stopping
+ * anyone (no task can run in a block while it moves), and the swap-in hook
+ * relies on a task leaving the CPU only through schedule() or cond_resched()
+ * (kernel/sched/core.c, patched): full preemption would add
+ * preempt_schedule_irq(), unhooked, inside syscalls that touch user memory.
+ */
+#if defined(CONFIG_PREEMPTION) || defined(CONFIG_SMP)
+#error "rp2350-atrans needs a uniprocessor kernel without forced preemption"
+#endif
+
 #define ATRANS_WINDOW	0x11000000UL
 #define ATRANS_MAX	(4 * 1024 * 1024UL)
 #define ATRANS_WEND	(ATRANS_WINDOW + ATRANS_MAX)
@@ -36,6 +47,17 @@
 #define PSRAM_SIZE_MAX	(16 * 1024 * 1024UL)	/* what the QMI addresses on CS1 */
 
 #define DWT_CYCCNT	((void __iomem *)0xe0001004)
+
+/*
+ * A task inside swap code (rp2350-atrans-swap.c: the swap-in hook, swapoff,
+ * reclaim): its own sleeps don't recurse into the hook, its process is never
+ * a victim, and block_alloc() leaves the superblocks alone (the task may hold
+ * any lock it slept with). ARM uses TIF bits 0-4 and 17-23.
+ */
+#define TIF_ATRANS_SWAP	12
+/* A task allocating in its own mmap hooks (rp2350-atrans.c, alloc_begin):
+ * its block may move, its process is never a swap victim. */
+#define TIF_ATRANS_ALLOC	13
 
 /*
  * Shared text (ATRANS v3): the read-only PT_LOADs a program links in the
@@ -67,6 +89,9 @@ struct rp2350_atrans_mm {
 	unsigned long stack_top;			/* lowest data-window p_vaddr */
 	struct atrans_text *text;			/* NULL: v2 single window */
 	struct rp2350_atrans_swap *swap;		/* rp2350-atrans-swap.c */
+	struct rp2350_atrans_keep *keep;		/* its copy in swap, kept */
+	u64 zkey;		/* compressed tier: when it last didn't fit (mm_idle's key) */
+	unsigned long zneed;	/* ...the image it would need then, ULONG_MAX: won't shrink */
 	unsigned long map[BITS_TO_LONGS(ATRANS_PAGES)];	/* mmapped pages */
 	struct rp2350_atrans_dev dev[ATRANS_NDEV];	/* device mappings */
 };
@@ -82,6 +107,7 @@ void rp2350_atrans_dev_exit(struct rp2350_atrans_mm *a);
 void rp2350_atrans_dev_show(struct seq_file *m, struct mm_struct *mm);
 
 struct rp2350_atrans_swap;
+struct rp2350_atrans_keep;
 
 extern unsigned long loaded;		/* kva of the block ATRANS4 maps, 0: none */
 
@@ -111,6 +137,7 @@ void ensure_loaded(struct mm_struct *mm);
 /* blocks */
 unsigned long block_alloc(unsigned long size);	/* may sleep; 0: ENOMEM */
 void block_free(unsigned long kva, unsigned long size);
+void block_trim(unsigned long kva, unsigned long size, unsigned long nsize);	/* keep the front */
 void set_block(struct mm_struct *mm, unsigned long kva, unsigned long size);
 void atrans_rss_set(struct mm_struct *mm, int member, unsigned long pages);	/* MM_* counter */
 unsigned long used_top(struct mm_struct *mm);	/* brk or the highest mapped page */
@@ -148,5 +175,10 @@ void rp2350_atrans_swap_exit(struct mm_struct *mm);	/* free a->swap */
 bool rp2350_atrans_swap_out_idle(void);		/* true: one process swapped out */
 int rp2350_atrans_swap_access(struct mm_struct *mm, unsigned long addr, void *buf,
 			      int len, int write);	/* /proc access, swapped out */
+bool rp2350_atrans_swap_zmove(struct mm_struct *mm, unsigned long src, unsigned long dst,
+			      unsigned long size);	/* the pool moves a compressed image */
+/* bring current's process back from swap (rp2350-atrans-swap.c); 0: resident */
+enum { ATRANS_SWIN_USER, ATRANS_SWIN_UACCESS, ATRANS_SWIN_LOCKED };
+int rp2350_atrans_swap_self(int how);
 
 #endif
