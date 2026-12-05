@@ -90,31 +90,40 @@ characters. A new CPU speed takes a reboot, which skips the countdown.
 The Board line sets a board's pins and defaults in one go (the network is
 kept); left and right don't change it, only its list. A known board's
 pins are its wiring: setup dims their lines and won't change them, and a
-saved config takes them from the board when it loads. The generic board's
-pins can all be changed. The board stays in the config (`boot/src/boards.rs`) and
+saved config takes them from the board when it loads. What the board
+doesn't have stays settable: on a board with no SD slot or HSTX connector,
+the SD card's and the HDMI pins are wherever the card or adapter is
+wired. The generic board's pins can all be changed. The board stays in the config (`boot/src/boards.rs`) and
 also decides what the config's pins don't: power switches core 1 turns on
 at the start of the boot and keeps from Linux, where Linux's I2C1 and SPI0
 are, the device tree's `model`, and names for the board's other pins in
 `gpio-line-names`. One kernel and device tree serve every board: the stub
 rewrites the tree for it ([fdt.rs](../boot/src/fdt.rs)).
 
-| | Pico 2 W wiring (generic) | SparkFun IoT RedBoard RP2350 |
-|---|---|---|
-| PSRAM CS | found at boot | GP47 |
-| SD card (SPI1) | GP8–11 | GP8–11, card detect on GP2 (low: a card) |
-| Wi-Fi WL_ON, DIO, CS, CLK | GP23, 24, 25, 29 | GP24, 38, 36, 37 |
-| HDMI CK+, D0+, D1+, D2+ | DVI Sock: 14, 12, 18, 16 | Adafruit HSTX FPC: 14, 12, 16, 18 |
-| Power switch (core 1, high) | none | GP7: the 3.3V_P regulator (SD card, Qwiic port and its pull-ups, RGB LED) |
-| Linux I2C0 SDA, SCL | GP4, 5 | GP4, 5 (Qwiic, the MAX17048 fuel gauge at 0x36) |
-| Linux I2C1 SDA, SCL | GP6, 7 | GP30, 31 (header D4, D5) |
-| Linux SPI0 RX, CS, SCK, TX | GP16–19 | GP20–23 (header D12, D10, D13, D11) |
-| Linux ADC | GP40–47 | GP40–46 (A0–A5, and GP46: the input voltage × 10/51.2); GP47 is the PSRAM's |
-| Other pins, named for Linux | | GP3 RGB_LED (WS2812), GP6 BATT_ALERT, GP25 STAT_LED, GP26 5V_SRC, GP27 BATT_PWR, GP39 USER_BTN (low: pressed) |
+| | Pico 2 W wiring (generic) | SparkFun IoT RedBoard RP2350 | Pimoroni Pico LiPo 2 XL W |
+|---|---|---|---|
+| PSRAM CS | found at boot | GP47 | GP47 |
+| SD card | GP8–11 (SPI1) | GP8–11 (SPI1), card detect on GP2 (low: a card) | no slot: settable (GP8–11 at first) |
+| Wi-Fi WL_ON, DIO, CS, CLK | GP23, 24, 25, 29 | GP24, 38, 36, 37 | GP23, 24, 25, 29 |
+| HDMI CK+, D0+, D1+, D2+ | DVI Sock: 14, 12, 18, 16 | Adafruit HSTX FPC: 14, 12, 16, 18 | no connector: settable (DVI Sock at first) |
+| Power switch (core 1, high) | none | GP7: the 3.3V_P regulator (SD card, Qwiic port and its pull-ups, RGB LED) | none |
+| Linux I2C0 SDA, SCL | GP4, 5 | GP4, 5 (Qwiic, the MAX17048 fuel gauge at 0x36) | GP4, 5 (Qw/ST) |
+| Linux I2C1 SDA, SCL | GP6, 7 | GP30, 31 (header D4, D5) | GP2, 3 |
+| Linux SPI0 RX, CS, SCK, TX | GP16–19 | GP20–23 (header D12, D10, D13, D11) | GP32–35 (the SP/CE connector) |
+| Linux ADC | GP40–47 | GP40–46 (A0–A5, and GP46: the input voltage × 10/51.2); GP47 is the PSRAM's | GP40–46 (GP40–42 joined to GP26–28 through 1 kΩ, the header's A0–A2; GP43: the battery ÷ 3); GP47 is the PSRAM's |
+| Other pins, named for Linux | | GP3 RGB_LED (WS2812), GP6 BATT_ALERT, GP25 STAT_LED, GP26 5V_SRC, GP27 BATT_PWR, GP39 USER_BTN (low: pressed) | GP30 USER_SW (the BOOT button, low: pressed), GP36 SPCE_BL (SP/CE PWRKEY/BL), GP43 VBAT_SENSE |
 
 The RedBoard's pins are from SparkFun's schematic
 ([SparkFun_IoT_RedBoard-RP2350](https://github.com/sparkfun/SparkFun_IoT_RedBoard-RP2350),
 `Hardware/`). Its USB-C port is a device port only: for USB keyboards it
 needs a hub that powers it.
+
+The Pico LiPo 2 XL W's are from Pimoroni's
+[schematic](https://cdn.shopify.com/s/files/1/0174/1800/files/Pimoroni_Pico_LiPo_2_XL_W_Schematic.pdf)
+and [pinout](https://cdn.shopify.com/s/files/1/0174/1800/files/ppico_lipo_2_xl_w_pinout_diagram.pdf).
+Its user LED is the radio's WL_GPIO0, not a pin of the RP2350. An SD card
+on GP4–7 (SPI0) takes the Qw/ST port's pins and SPI0, so Linux's I2C0 and
+SPI0 go off; on GP8–11 (SPI1) both stay.
 
 **ADC channels.** When core 1 has some of GP40–47 (a PSRAM chip select on
 GP47), the stub clears their bits in the ADC node's `raspberrypi,channels`;

@@ -1,5 +1,7 @@
 //! The boards setup knows by name (its "Board" line). Each sets the board
-//! config's pins in one go (`Config::for_board`), and says what the board
+//! config's pins in one go (`Config::for_board`): its own wiring, which
+//! setup then won't change, and defaults for what isn't on the board (an
+//! SD card or HDMI adapter wired by the user). It also says what the board
 //! needs beyond them: power switches core 1 holds on, where Linux's I2C1
 //! and SPI0 go, the device tree's `model`, and names for Linux of the
 //! board's other pins. One kernel and one device tree serve every board:
@@ -14,12 +16,15 @@ pub struct Board {
     pub model: Option<&'static str>,
     /// PSRAM chip select (`config::CS_AUTO`: find it at boot).
     pub psram_cs: u8,
-    /// MISO, CS, SCK, MOSI
-    pub sd: [u8; 4],
+    /// The board's own SD card slot: MISO, CS, SCK, MOSI. None: the card
+    /// is wired by the user, on any pins (`Config::DEFAULT`'s at first).
+    pub sd: Option<[u8; 4]>,
     /// WL_ON, DIO, CS, CLK
     pub wifi: [u8; 4],
-    /// The + pins of the HDMI CK, D0, D1 and D2 pairs.
-    pub hdmi: [u8; 4],
+    /// The board's own HSTX connector: the + pins of the HDMI CK, D0, D1
+    /// and D2 pairs. None: an adapter wired by the user (the DVI Sock's
+    /// pins at first).
+    pub hdmi: Option<[u8; 4]>,
     /// Pins core 1 drives high from the start of the boot and keeps from
     /// Linux: power switches (`power_up`).
     pub power: &'static [(u8, &'static str)],
@@ -33,16 +38,15 @@ pub struct Board {
 
 pub const GENERIC: u8 = 0;
 
-pub const BOARDS: [Board; 2] = [
+pub const BOARDS: [Board; 3] = [
     // the Pico 2 W's radio, the SD card on SPI1 at GP8-11, an HDMI DVI Sock
     Board {
         name: "Pico 2 W wiring (generic)",
         model: None,
         psram_cs: crate::config::CS_AUTO,
-        sd: [8, 9, 10, 11],
+        sd: None,
         wifi: [23, 24, 25, 29],
-        // all 0: the DVI Sock's (`Config::hdmi_pins`)
-        hdmi: [0; 4],
+        hdmi: None,
         power: &[],
         i2c1: [6, 7],
         spi0: [16, 17, 18, 19],
@@ -58,9 +62,9 @@ pub const BOARDS: [Board; 2] = [
         name: "SparkFun IoT RedBoard RP2350",
         model: Some("SparkFun IoT RedBoard RP2350 (RP2350B, Cortex-M33), native nommu Linux"),
         psram_cs: 47,
-        sd: [8, 9, 10, 11],
+        sd: Some([8, 9, 10, 11]),
         wifi: [24, 38, 36, 37],
-        hdmi: ADAFRUIT_HSTX,
+        hdmi: Some(ADAFRUIT_HSTX),
         power: &[(7, "PERI_POWER")],
         i2c1: [30, 31],
         spi0: [20, 21, 22, 23],
@@ -74,6 +78,26 @@ pub const BOARDS: [Board; 2] = [
             (39, "USER_BTN"),
             (46, "VIN_MEAS"),
         ],
+    },
+    // Pimoroni Pico LiPo 2 XL W (PIM776), from its schematic
+    // (shop.pimoroni.com, Pimoroni_Pico_LiPo_2_XL_W_Schematic.pdf): the RM2
+    // radio wired as on the Pico 2 W, PSRAM CS on GP47. No SD slot and no
+    // HSTX connector: those are the user's. Qw/ST is GP4/5 (Linux's I2C0),
+    // the SP/CE connector SPI0 on GP32-35 (MISO, CS, SCK, MOSI) and GP36
+    // (PWRKEY/BL). I2C1 goes to GP2/3. GP43 reads the battery through a
+    // 1.5M/750k divider (VBAT / 3, ADC3). GP40-42 (ADC0-2) are joined to
+    // GP26-28 through 1k resistors, so the header's 26-28 are both.
+    Board {
+        name: "Pimoroni Pico LiPo 2 XL W",
+        model: Some("Pimoroni Pico LiPo 2 XL W (RP2350B, Cortex-M33), native nommu Linux"),
+        psram_cs: 47,
+        sd: None,
+        wifi: [23, 24, 25, 29],
+        hdmi: None,
+        power: &[],
+        i2c1: [2, 3],
+        spi0: [32, 33, 34, 35],
+        names: &[(30, "USER_SW"), (36, "SPCE_BL"), (43, "VBAT_SENSE")],
     },
 ];
 

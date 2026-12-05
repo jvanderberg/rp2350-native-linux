@@ -619,9 +619,16 @@ const NOTE: &[u8] = b"\x1b[0;1m";
 /// A line the board sets (`locked`).
 const DIM: &[u8] = b"\x1b[0;2m";
 
-/// Whether the board sets this line: a known board's pins.
+/// Whether the board sets this line: a known board's pins (the SD card's
+/// and the HDMI pins only if it has them).
 fn locked(c: &Config, row: Row) -> bool {
-    c.board_fixed() && matches!(row, Row::Psram | Row::Sd | Row::Wifi(_) | Row::HdmiPins)
+    c.board_fixed()
+        && match row {
+            Row::Psram | Row::Wifi(_) => true,
+            Row::Sd => c.board().sd.is_some(),
+            Row::HdmiPins => c.board().hdmi.is_some(),
+            _ => false,
+        }
 }
 
 fn goto(line: usize) {

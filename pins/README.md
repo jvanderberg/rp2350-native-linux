@@ -8,7 +8,7 @@ micropython-machine READMEs in `../br-external/package/`).
 
 The pins below are the generic board's (the board config's default). A
 known board picked in setup moves I2C1 and SPI0 to its own pins and names
-its other pins; the SparkFun IoT RedBoard's are in
+its other pins; the known boards' are in
 [Boards](../docs/boot-and-io.md#boards).
 
 | Linux | Board | Driver (`linux/drivers/rp2350/`) |

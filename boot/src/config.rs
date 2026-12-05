@@ -165,9 +165,9 @@ impl Config {
         Config {
             board: b,
             psram_cs: d.psram_cs,
-            sd: d.sd,
+            sd: d.sd.unwrap_or(Config::DEFAULT.sd),
             wifi: d.wifi,
-            hdmi: d.hdmi,
+            hdmi: d.hdmi.unwrap_or(Config::DEFAULT.hdmi),
             ..Config::DEFAULT
         }
     }
@@ -181,14 +181,19 @@ impl Config {
         self.board != boards::GENERIC
     }
 
-    /// A board that sets the pins: its own, whatever the sector held.
+    /// A board that sets the pins: its own, whatever the sector held (the
+    /// SD card's and the HDMI pins only if the board has them).
     fn board_pins(&mut self) {
         if self.board_fixed() {
             let d = self.board();
             self.psram_cs = d.psram_cs;
-            self.sd = d.sd;
             self.wifi = d.wifi;
-            self.hdmi = d.hdmi;
+            if let Some(sd) = d.sd {
+                self.sd = sd;
+            }
+            if let Some(hdmi) = d.hdmi {
+                self.hdmi = hdmi;
+            }
         }
     }
 
