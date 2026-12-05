@@ -207,7 +207,7 @@ fn plan(c: &Config, psram_cs: u8, channels: bool) -> (u8, u8, PinPlan) {
         core1.push(psram_cs, "PSRAM_CS");
     }
     let lp = linux_peripherals(c.board());
-    let sd_spi0 = pins::spi_block(c.sd[crate::config::SD_SCK]) == 0;
+    let sd_spi0 = crate::config::sd_spi(c.sd) == Some(0);
     let taken = |q: u8| core1.name(q).is_some() || q >= n;
     let mut disabled = 0u8;
     let mut adc_mask = 0u8;

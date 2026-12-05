@@ -308,9 +308,13 @@ fn value(st: &State, row: Row, l: &mut Line) {
                 None => {
                     let _ = write!(
                         l,
-                        "MISO GP{}, CS GP{}, SCK GP{}, MOSI GP{} (custom)",
+                        "MISO GP{}, CS GP{}, SCK GP{}, MOSI GP{}",
                         miso, cs, sck, mosi
                     );
+                    let _ = match config::sd_spi(c.sd) {
+                        Some(b) => write!(l, " (SPI{})", b),
+                        None => write!(l, " (PIO0)"),
+                    };
                 }
             }
         }
@@ -424,9 +428,6 @@ fn choices(row: Row) -> usize {
         Row::PsramHigh => 2,
         Row::Qmi => 2,
         Row::Psram => 1 + pins::CS1_PINS.iter().filter(|&&p| pins::exists(p)).count(),
-        // a block of four pins in the SPI order (RX, CSn, SCK, TX), which
-        // also picks the SPI: GP0-3 SPI0, GP4-7 SPI0, GP8-11 SPI1, ...
-        Row::Sd => usize::from(pins::count() / 4),
         _ => 0,
     }
 }
@@ -443,11 +444,19 @@ fn psram_choice(i: usize) -> u8 {
         .unwrap_or(CS_AUTO)
 }
 
+/// The SD card's blocks of four pins in the SPI order (RX, CSn, SCK, TX),
+/// which also pick the SPI: GP0-3 SPI0, GP4-7 SPI0, GP8-11 SPI1, ...
+/// (Left and Right step through them; any other four pins are typed, and
+/// run on PIO0.)
+fn sd_groups() -> usize {
+    usize::from(pins::count() / 4)
+}
+
 /// The SD card's block of four pins, if its pins are one.
 fn sd_group(c: &Config) -> Option<usize> {
     let base = c.sd[SD_MISO];
     let g = usize::from(base / 4);
-    (base.is_multiple_of(4) && c.sd == [base, base + 1, base + 2, base + 3] && g < choices(Row::Sd))
+    (base.is_multiple_of(4) && c.sd == [base, base + 1, base + 2, base + 3] && g < sd_groups())
         .then_some(g)
 }
 
@@ -472,7 +481,6 @@ fn chosen(c: &Config, row: Row) -> Option<usize> {
         Row::PsramHigh => Some(usize::from(c.psram_high)),
         Row::Qmi => Some(usize::from(c.qmi)),
         Row::Psram => (0..choices(row)).find(|&i| psram_choice(i) == c.psram_cs),
-        Row::Sd => sd_group(c),
         _ => None,
     }
 }
@@ -494,10 +502,6 @@ fn choose(c: &mut Config, row: Row, i: usize) {
         Row::PsramHigh => c.psram_high = i as u8,
         Row::Qmi => c.qmi = i as u8,
         Row::Psram => c.psram_cs = psram_choice(i),
-        Row::Sd => {
-            let base = (i * 4) as u8;
-            c.sd = [base, base + 1, base + 2, base + 3];
-        }
         _ => {}
     }
 }
@@ -558,14 +562,6 @@ fn choice_text(c: &Config, row: Row, i: usize, l: &mut Line) {
                 }
             }
         },
-        Row::Sd => {
-            sd_group_name(l, i);
-            let base = (i * 4) as u8;
-            if let Some((p, u)) = (base..base + 4).find_map(|p| pin_user(c, p, row).map(|u| (p, u)))
-            {
-                let _ = write!(l, " (GP{} in use: {})", p, u);
-            }
-        }
         _ => {}
     }
 }
@@ -619,9 +615,16 @@ const NOTE: &[u8] = b"\x1b[0;1m";
 /// A line the board sets (`locked`).
 const DIM: &[u8] = b"\x1b[0;2m";
 
-/// Whether the board sets this line: a known board's pins.
+/// Whether the board sets this line: a known board's pins (the SD card's
+/// and the HDMI pins only if it has them).
 fn locked(c: &Config, row: Row) -> bool {
-    c.board_fixed() && matches!(row, Row::Psram | Row::Sd | Row::Wifi(_) | Row::HdmiPins)
+    c.board_fixed()
+        && match row {
+            Row::Psram | Row::Wifi(_) => true,
+            Row::Sd => c.board().sd.is_some(),
+            Row::HdmiPins => c.board().hdmi.is_some(),
+            _ => false,
+        }
 }
 
 fn goto(line: usize) {
@@ -849,6 +852,21 @@ fn step(st: &mut State, row: Row, dir: i8) {
     }
     match row {
         Row::Wifi(i) => c.wifi[i] = pins::next_pin(c.wifi[i], dir),
+        Row::Sd => {
+            let n = sd_groups() as isize;
+            // from typed pins: the block MISO is in, then on from there
+            let g = sd_group(c).map_or(isize::from(c.sd[SD_MISO] / 4), |g| {
+                g as isize + dir as isize
+            });
+            let g = g.rem_euclid(n) as u8;
+            c.sd = [4 * g, 4 * g + 1, 4 * g + 2, 4 * g + 3];
+            let used =
+                c.sd.iter()
+                    .find_map(|&p| pin_user(c, p, row).map(|u| (p, u)));
+            if let Some((p, u)) = used {
+                status(st, format_args!("GP{} is in use: {}.", p, u));
+            }
+        }
         Row::Countdown => {
             let v = i16::from(c.countdown) + i16::from(dir);
             c.countdown = v.clamp(0, i16::from(config::COUNTDOWN_MAX)) as u8;
@@ -886,10 +904,22 @@ fn start_edit(st: &mut State, row: Row) {
             let _ = write!(l, "{} {} {} {}", a, b, c, d);
             put(l.as_bytes())
         }
+        Row::Sd => {
+            let [a, b, c, d] = st.cfg.sd;
+            let _ = write!(l, "{} {} {} {}", a, b, c, d);
+            put(l.as_bytes())
+        }
         _ => return,
     }
     st.edit = Some(e);
-    if row == Row::HdmiPins {
+    if row == Row::Sd {
+        status(
+            st,
+            format_args!(
+                "MISO CS SCK MOSI, any four pins (off the SPI order: on PIO0), then Enter."
+            ),
+        );
+    } else if row == Row::HdmiPins {
         status(
             st,
             format_args!("The + pins of CK, D0, D1, D2 (GP12-19, one per pair), then Enter."),
@@ -904,6 +934,25 @@ fn start_edit(st: &mut State, row: Row) {
     } else {
         status(st, format_args!("Type, then Enter; Esc cancels."));
     }
+}
+
+/// Four pin numbers, as "4 5 6 7", "GP4, GP5, GP6, GP7" or the like.
+fn four_pins(text: &[u8]) -> Option<[u8; 4]> {
+    let mut pins = [0u8; 4];
+    let mut n = 0;
+    let words = core::str::from_utf8(text)
+        .ok()?
+        .split([' ', ','])
+        .filter(|w| !w.is_empty());
+    for w in words {
+        let w = w
+            .strip_prefix("GP")
+            .or_else(|| w.strip_prefix("gp"))
+            .unwrap_or(w);
+        *pins.get_mut(n)? = w.parse::<u8>().ok()?;
+        n += 1;
+    }
+    (n == 4).then_some(pins)
 }
 
 fn finish_edit(st: &mut State) {
@@ -965,31 +1014,30 @@ fn finish_edit(st: &mut State) {
             };
             c.wifi[i] = p;
         }
-        Row::HdmiPins => {
-            let mut pins = [0u8; 4];
-            let mut n = 0;
-            let words = core::str::from_utf8(text)
-                .unwrap_or("")
-                .split([' ', ','])
-                .filter(|w| !w.is_empty());
-            for w in words {
-                let w = w
-                    .strip_prefix("GP")
-                    .or_else(|| w.strip_prefix("gp"))
-                    .unwrap_or(w);
-                match (w.parse::<u8>(), n < 4) {
-                    (Ok(p), true) => pins[n] = p,
-                    _ => n = 5,
-                }
-                n += 1;
+        Row::Sd => {
+            let Some(sd) = four_pins(text) else {
+                status(
+                    st,
+                    format_args!("Four pins: MISO CS SCK MOSI, e.g. 6 9 7 8."),
+                );
+                return;
+            };
+            let was = c.sd;
+            c.sd = sd;
+            if let Err(e) = c.check_sd().and_then(|_| c.check_pio0()) {
+                c.sd = was;
+                status(st, format_args!("{}.", e));
+                return;
             }
-            if n != 4 {
+        }
+        Row::HdmiPins => {
+            let Some(pins) = four_pins(text) else {
                 status(
                     st,
                     format_args!("Four pins: CK+ D0+ D1+ D2+, e.g. 14 12 18 16."),
                 );
                 return;
-            }
+            };
             if let Err(e) = glass::hstx::check_pins(pins) {
                 status(st, format_args!("{}.", e));
                 return;
@@ -1011,7 +1059,7 @@ fn finish_edit(st: &mut State) {
 /// Whether the SD card's pins can be tried: valid on their own, and none
 /// the radio or the PSRAM has.
 fn sd_pins_ok(st: &mut State) -> bool {
-    if let Err(e) = st.cfg.check_sd() {
+    if let Err(e) = st.cfg.check_sd().and_then(|_| st.cfg.check_pio0()) {
         status(st, format_args!("{}.", e));
         return false;
     }
@@ -1116,7 +1164,7 @@ fn action(hw: &mut Hw, st: &mut State, row: Row) -> Option<Config> {
             draw_status(st);
             flush(hw);
             let p = sd::SdPins(st.cfg.sd);
-            let bus = sd::BoardSd::new(p, hw.resets, hw.peri_hz);
+            let bus = sd::BoardSd::new(p, hw.resets, hw.peri_hz, hw.sys_hz, st.cfg.pio0_base());
             let mut card = sdcard::SdCard::new(bus, sdcard::HIGH_HZ);
             card.start();
             let n = card.sectors();
@@ -1130,18 +1178,18 @@ fn action(hw: &mut Hw, st: &mut State, row: Row) -> Option<Config> {
             }
         }
         Row::TestRadio => {
-            let [_, dio, _, clk] = st.cfg.wifi;
-            if !(dio < 32 && clk < 32 || dio >= 16 && clk >= 16) {
-                status(
-                    st,
-                    format_args!("Wi-Fi DIO and CLK must both be in GP0-31 or in GP16-47."),
-                );
+            if let Err(e) = st.cfg.check_pio0() {
+                status(st, format_args!("{}.", e));
                 return None;
             }
             status(st, format_args!("Powering the radio up..."));
             draw_status(st);
             flush(hw);
-            let v = wifi::probe(hw.resets, hw.sys_hz, wifi::RadioPins(st.cfg.wifi));
+            let v = wifi::probe(
+                hw.resets,
+                hw.sys_hz,
+                wifi::RadioPins(st.cfg.wifi, st.cfg.pio0_base()),
+            );
             if v == 0xfeed_bead {
                 status(st, format_args!("The Wi-Fi radio answers."));
             } else {

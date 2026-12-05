@@ -47,7 +47,8 @@ allocator, the link and the target, `thumbv7em-atrans-linux-musleabi`.
 Check the memory and peripheral wiring before flashing. Setup lets you
 select the CPU clock (150–348 MHz; the HDMI display runs at 336 MHz) and
 assign pins to match your board, or pick a known board (the SparkFun IoT
-RedBoard RP2350) to set all of its pins at once. [Boards](docs/boot-and-io.md#boards)
+RedBoard RP2350 or the Pimoroni Pico LiPo 2 XL W) to set all of its pins
+at once. [Boards](docs/boot-and-io.md#boards)
 
 | Component | Requirement or default wiring |
 |---|---|
@@ -59,7 +60,7 @@ RedBoard RP2350) to set all of its pins at once. [Boards](docs/boot-and-io.md#bo
 | HDMI (optional; keyboards untested) | A DVI/HDMI connector on GP12–19, as on the DVI Sock: a text console with USB keyboards. [HDMI display and USB keyboards](docs/display.md) |
 
 Core 1 owns the configured peripheral pins, PIO0 and the SD card’s SPI
-controller. The remaining pins are available to Linux. [Board setup and I/O](docs/boot-and-io.md)
+controller (or, for SD pins off the SPI order, a PIO0 state machine). The remaining pins are available to Linux. [Board setup and I/O](docs/boot-and-io.md)
 
 ## Installing
 
