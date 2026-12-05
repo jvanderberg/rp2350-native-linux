@@ -80,7 +80,7 @@ screen again. The actions find the PSRAM and test it (its chip
 select, its size, and every word written and read back twice, with an
 address-dependent pattern and its complement: a few seconds for 16 MiB), test the SD
 card (its size, then a soak at the SD card clock: 16 MiB read in 64 runs
-spread over the card, and a 1 KiB request at each run's start rewritten
+spread over the card, and a 1 KiB request at each run's end rewritten
 with what it held and read back; it reports failed tries, and a card that
 fell back from an overclock; pins the radio or the PSRAM has are
 refused) and the radio (it powers the chip and reads its bus test word,
@@ -350,7 +350,8 @@ a second.
   | 336 MHz | 48 / 42 | 56 / 56 | 84 / 84 |
   | 348 MHz | 49.7 / 43.5 | 58 / 58 | 87 / 87 |
 
-  Above 50 MHz it is an overclock. On PIO0, above 70 MHz the bus reads
+  Above 50 MHz it is an overclock. Normal at 150 MHz on PIO0 is a 3-cycle
+  bit, SCK low for 6.7 ns where the card asks for 7. On PIO0, above 70 MHz the bus reads
   MISO a clk_sys cycle after SCK rises (below). Commands and written blocks
   carry CRCs the card checks (CMD59), and read blocks CRCs the driver
   checks, so a clock too fast shows up as failed tries, not bad data; the

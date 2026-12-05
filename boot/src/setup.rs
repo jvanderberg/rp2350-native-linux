@@ -188,7 +188,9 @@ fn status(st: &mut State, args: core::fmt::Arguments) {
 
 /// Setup's SD card soak, at the clock the card runs at: 16 MiB read in
 /// 1 KiB requests (multi-block), in 64 runs spread over the card, and a
-/// request at each run's start rewritten with what it held and read back.
+/// request at each run's end rewritten with what it held and read back
+/// (the first run's at sector 510, past the partition table, before the
+/// first partition).
 /// A card that fails overclocked drops to 50 MHz on the way (the caller
 /// tells from its clock). What went wrong, if anything did.
 /// Never inlined: its buffer is on core 0's stack only while it runs, not
@@ -210,7 +212,7 @@ fn sd_soak(hw: &mut Hw, card: &mut sdcard::SdCard<sd::BoardSd>) -> Result<(), &'
         }
     }
     for run in 0..RUNS {
-        let at = span * run / RUNS;
+        let at = span * run / RUNS + (PER_RUN - 1) * SECTORS;
         poll(hw.con);
         if !card.read_segs(at, &mut [&mut buf[..]]) {
             return Err("a read failed every try");

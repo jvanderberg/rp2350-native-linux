@@ -300,19 +300,23 @@ impl BoardSd {
 }
 
 /// The PL022's prescale and post-divide for at most `baudrate` from
-/// `freq_in` (clk_peri): from rp235x-hal's `Spi::set_baudrate`.
+/// `freq_in` (clk_peri): from rp235x-hal's `Spi::set_baudrate`, but for
+/// the prescale test, whose `(prescale + 2)` took a prescale the
+/// post-divide (at most 256) couldn't bring down to `baudrate`: the 400 kHz
+/// of the card's initialisation ran at 680 kHz at 348 MHz.
 #[unsafe(link_section = ".text.sd_cold.pl022_divs")]
 fn pl022_divs(freq_in: u32, baudrate: u32) -> (u8, u8) {
     let mut prescale: u8 = u8::MAX;
     let mut postdiv: u8 = 0;
 
     // Find smallest prescale value which puts output frequency in range of
-    // post-divide. Prescale is an even number from 2 to 254 inclusive.
+    // post-divide (freq_in / prescale / 256 at most `baudrate`). Prescale is
+    // an even number from 2 to 254 inclusive.
     for prescale_option in (2u32..=254).step_by(2) {
         // We need to use an saturating_mul here because with a high baudrate certain invalid prescale
         // values might not fit in u32. However we can be sure those values exceed the max sys_clk frequency
         // So clamping a u32::MAX is fine here...
-        if freq_in < ((prescale_option + 2) * 256).saturating_mul(baudrate) {
+        if freq_in <= (prescale_option * 256).saturating_mul(baudrate) {
             prescale = prescale_option as u8;
             break;
         }
@@ -357,7 +361,8 @@ fn pl022_max(freq_in: u32) -> u32 {
 /// at clk_sys `sys_hz`: clk_sys over the cycles a bit takes (rounded up,
 /// so the bus picks that count). Safe and Slow are at most 12.5 and
 /// 25 MHz, in the card's default-speed mode; Normal at most 50 MHz, in
-/// high-speed mode (CMD6); Fast a bit's cycle (PIO0) or two (the PL022's
+/// high-speed mode (CMD6), which at 150 MHz on PIO0 is a 3-cycle bit, SCK
+/// low 6.7 ns (the card asks for 7); Fast a bit's cycle (PIO0) or two (the PL022's
 /// even count) shorter than Normal; Super the shortest bit
 /// (`PHASE_MIN_PS`). Fast and Super above 50 MHz are an overclock.
 pub fn level_hz(level: i8, spi: bool, sys_hz: u32) -> u32 {
@@ -824,7 +829,7 @@ fn err_code(e: Option<SdError>) -> u32 {
 
 impl SdService {
     /// Looks for a card at once (core 0, at boot), so one that is in is there
-    /// when Linux probes; it runs at up to `hz` (`Config::sd_max_hz`).
+    /// when Linux probes; it runs at up to `hz` (`Config::sd_hz`).
     pub fn new(bus: BoardSd, hz: u32) -> Self {
         let mut card = SdCard::new(bus, hz);
         card.start();
