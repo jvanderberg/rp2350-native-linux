@@ -27,8 +27,8 @@ use core::fmt::Write as _;
 
 use crate::board::{self, CPU_PRESETS, Mhz};
 use crate::config::{
-    self, CS_AUTO, Config, PSRAM_HIGH_POOL, QMI_REDUCED, SD_MISO, USB_CONSOLE, USB_KEYBOARD,
-    WL_CLK, WL_DIO,
+    self, CS_AUTO, Config, PSRAM_HIGH_POOL, QMI_REDUCED, SD_CLOCK_NAMES, SD_MISO, SD_SAFE,
+    USB_CONSOLE, USB_KEYBOARD, WL_CLK, WL_DIO,
 };
 use crate::console::{self, Console};
 use crate::{boards, boot, flash, io, pins, sd, wifi};
@@ -67,6 +67,7 @@ enum Row {
     PsramHigh,
     Qmi,
     Sd,
+    SdClock,
     Wifi(usize),
     Ssid,
     Pass,
@@ -82,7 +83,7 @@ enum Row {
     Defaults,
 }
 
-const ROWS: [Row; 23] = [
+const ROWS: [Row; 24] = [
     Row::Board,
     Row::Name,
     Row::Cpu,
@@ -90,6 +91,7 @@ const ROWS: [Row; 23] = [
     Row::PsramHigh,
     Row::Qmi,
     Row::Sd,
+    Row::SdClock,
     Row::Wifi(0),
     Row::Wifi(1),
     Row::Wifi(2),
@@ -182,6 +184,50 @@ struct State {
 fn status(st: &mut State, args: core::fmt::Arguments) {
     st.status = Line::new();
     let _ = st.status.write_fmt(args);
+}
+
+/// Setup's SD card soak, at the clock the card runs at: 16 MiB read in
+/// 1 KiB requests (multi-block), in 64 runs spread over the card, and a
+/// request at each run's start rewritten with what it held and read back.
+/// A card that fails overclocked drops to 50 MHz on the way (the caller
+/// tells from its clock). What went wrong, if anything did.
+/// Never inlined: its buffer is on core 0's stack only while it runs, not
+/// in `run`'s frame under every screen drawn (8 KiB in all, memory.x).
+#[inline(never)]
+fn sd_soak(hw: &mut Hw, card: &mut sdcard::SdCard<sd::BoardSd>) -> Result<(), &'static str> {
+    const RUNS: u64 = 64;
+    const SECTORS: u64 = 2;
+    const PER_RUN: u64 = 256; // requests: 256 KiB
+    let mut buf = [0u8; 512 * SECTORS as usize];
+    let span = card.sectors().saturating_sub(SECTORS * PER_RUN);
+    for run in 0..RUNS {
+        let at = span * run / RUNS;
+        for i in 0..PER_RUN {
+            poll(hw.con);
+            if !card.read_segs(at + i * SECTORS, &mut [&mut buf[..]]) {
+                return Err("a read failed every try");
+            }
+        }
+    }
+    for run in 0..RUNS {
+        let at = span * run / RUNS;
+        poll(hw.con);
+        if !card.read_segs(at, &mut [&mut buf[..]]) {
+            return Err("a read failed every try");
+        }
+        let sum = sdcard::crc16(&buf);
+        if !card.write_segs(at, &[&buf[..]]) {
+            return Err("a rewrite failed every try");
+        }
+        buf.fill(0);
+        if !card.read_segs(at, &mut [&mut buf[..]]) {
+            return Err("a read failed every try");
+        }
+        if sdcard::crc16(&buf) != sum {
+            return Err("a rewritten block read back different");
+        }
+    }
+    Ok(())
 }
 
 fn wait_us(hw: &mut Hw, us: u64) {
@@ -360,6 +406,7 @@ fn value(st: &State, row: Row, l: &mut Line) {
         }
         Row::PsramHigh => psram_high_text(l, c.psram_high),
         Row::Qmi => qmi_text(l, c.qmi),
+        Row::SdClock => sd_clock_text(l, c, c.sd_clock),
         Row::Countdown => {
             let _ = write!(l, "{} s", c.countdown);
             if c.countdown == 0 {
@@ -409,6 +456,22 @@ fn qmi_text(l: &mut Line, v: u8) {
     });
 }
 
+/// SD card clock setting `v` (`config::SD_*`) and the clock it gives at the
+/// CPU speed chosen, on the card's SPI block or PIO0 (a card without
+/// high-speed mode runs at 25 MHz at most).
+fn sd_clock_text(l: &mut Line, c: &Config, v: i8) {
+    let hz = Config { sd_clock: v, ..*c }.sd_hz(CPU_PRESETS[usize::from(c.cpu)].khz * 1000);
+    let _ = write!(l, "{} ({} MHz", sd_clock_name(v), Mhz(hz / 1000));
+    if hz > sdcard::HIGH_HZ {
+        let _ = l.write_str(", overclocked");
+    }
+    let _ = l.write_str(")");
+}
+
+fn sd_clock_name(v: i8) -> &'static str {
+    SD_CLOCK_NAMES[(v - SD_SAFE) as usize]
+}
+
 fn usb_text(l: &mut Line, usb: u8) {
     let _ = l.write_str(match usb {
         USB_KEYBOARD => "keyboards under Linux (the console is the display)",
@@ -427,6 +490,7 @@ fn choices(row: Row) -> usize {
         Row::Board => boards::BOARDS.len(),
         Row::PsramHigh => 2,
         Row::Qmi => 2,
+        Row::SdClock => SD_CLOCK_NAMES.len(),
         Row::Psram => 1 + pins::CS1_PINS.iter().filter(|&&p| pins::exists(p)).count(),
         _ => 0,
     }
@@ -480,6 +544,7 @@ fn chosen(c: &Config, row: Row) -> Option<usize> {
         Row::Board => Some(usize::from(c.board)),
         Row::PsramHigh => Some(usize::from(c.psram_high)),
         Row::Qmi => Some(usize::from(c.qmi)),
+        Row::SdClock => Some((c.sd_clock - SD_SAFE) as usize),
         Row::Psram => (0..choices(row)).find(|&i| psram_choice(i) == c.psram_cs),
         _ => None,
     }
@@ -501,6 +566,7 @@ fn choose(c: &mut Config, row: Row, i: usize) {
         Row::Board => *c = with_own(Config::for_board(i as u8), c),
         Row::PsramHigh => c.psram_high = i as u8,
         Row::Qmi => c.qmi = i as u8,
+        Row::SdClock => c.sd_clock = SD_SAFE + i as i8,
         Row::Psram => c.psram_cs = psram_choice(i),
         _ => {}
     }
@@ -551,6 +617,7 @@ fn choice_text(c: &Config, row: Row, i: usize, l: &mut Line) {
         }
         Row::PsramHigh => psram_high_text(l, i as u8),
         Row::Qmi => qmi_text(l, i as u8),
+        Row::SdClock => sd_clock_text(l, c, SD_SAFE + i as i8),
         Row::Psram => match psram_choice(i) {
             CS_AUTO => {
                 let _ = write!(l, "find at boot");
@@ -575,6 +642,7 @@ fn label(row: Row) -> &'static str {
         Row::PsramHigh => "PSRAM past 8 MiB",
         Row::Qmi => "Flash/PSRAM clock",
         Row::Sd => "SD card pins",
+        Row::SdClock => "SD card clock",
         Row::Wifi(i) => WIFI_LABELS[i],
         Row::Ssid => "Wi-Fi network",
         Row::Pass => "Wi-Fi passphrase",
@@ -1165,16 +1233,63 @@ fn action(hw: &mut Hw, st: &mut State, row: Row) -> Option<Config> {
             flush(hw);
             let p = sd::SdPins(st.cfg.sd);
             let bus = sd::BoardSd::new(p, hw.resets, hw.peri_hz, hw.sys_hz, st.cfg.pio0_base());
-            let mut card = sdcard::SdCard::new(bus, sdcard::HIGH_HZ);
+            let mut card = sdcard::SdCard::new(bus, st.cfg.sd_hz(hw.sys_hz));
             card.start();
             let n = card.sectors();
-            sd::BoardSd::release(p);
             if n == 0 {
+                sd::BoardSd::release(p);
                 status(st, format_args!("No SD card answered on these pins."));
-            } else {
-                // decimal GB, as cards are sold
-                let gb10 = n * 512 / 100_000_000;
-                status(st, format_args!("SD card: {}.{} GB.", gb10 / 10, gb10 % 10));
+                return None;
+            }
+            // decimal GB, as cards are sold
+            let gb10 = n * 512 / 100_000_000;
+            let hz = card.bus.clock();
+            status(
+                st,
+                format_args!(
+                    "SD card: {}.{} GB. Reading 16 MiB at {} MHz...",
+                    gb10 / 10,
+                    gb10 % 10,
+                    Mhz(hz / 1000)
+                ),
+            );
+            draw_status(st);
+            flush(hw);
+            let r = sd_soak(hw, &mut card);
+            let now = card.bus.clock();
+            sd::BoardSd::release(p);
+            match r {
+                Err(what) => status(
+                    st,
+                    format_args!(
+                        "{}.{} GB, {} MHz: {}.",
+                        gb10 / 10,
+                        gb10 % 10,
+                        Mhz(hz / 1000),
+                        what
+                    ),
+                ),
+                Ok(()) if now != hz => status(
+                    st,
+                    format_args!(
+                        "{}.{} GB: errors at {} MHz ({} tries failed); fell back to {} MHz.",
+                        gb10 / 10,
+                        gb10 % 10,
+                        Mhz(hz / 1000),
+                        card.stats.errors,
+                        Mhz(now / 1000)
+                    ),
+                ),
+                Ok(()) => status(
+                    st,
+                    format_args!(
+                        "{}.{} GB at {} MHz: 16 MiB read, 64 KiB rewritten; {} tries failed.",
+                        gb10 / 10,
+                        gb10 % 10,
+                        Mhz(hz / 1000),
+                        card.stats.errors
+                    ),
+                ),
             }
         }
         Row::TestRadio => {

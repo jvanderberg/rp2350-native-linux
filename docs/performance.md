@@ -145,6 +145,25 @@ and, for reads, Linux copying the slots out; with one request in flight
 those barely overlap. About one read block per request waits for a free
 slot (`slot_waits`).
 
+The SD card clock setting ([boot-and-io.md](boot-and-io.md#sd-card))
+overclocks the bus. On the Pico LiPo 2 XL W at 336 MHz (PIO0, a 6-pin
+adapter on the header, a 32 GB card), 32 MiB raw read and 8 MiB file
+written, rates from the stats counters: the bus's while it moves data
+blocks (`bytes` / `xfer_us`), and the requests' (`bytes` / `busy_us`):
+
+| Clock | Read, bus | Read, requests | Write, requests |
+|---|---|---|---|
+| 42 MHz (PIO0 with even bits, as the PL022) | 5.2 MB/s | 4.8 MB/s | |
+| 48 MHz (Normal, the default) | 6.0 MB/s | 5.4 MB/s | 3.3 MB/s |
+| 56 MHz (Fast) | 6.9 MB/s | 6.2 MB/s | 3.3 MB/s |
+| 67.2 MHz | 8.3 MB/s | 7.2 MB/s | 3.7 MB/s |
+| 84 MHz (Super) | 10.4 MB/s | 8.3 MB/s | 3.9–4.4 MB/s |
+
+Writes are mostly the card's busy time. The same card in the RedBoard's
+slot (SPI1, CPU at 348 MHz) reads at 4.2 MB/s at Normal, 43.5 MHz (bus
+4.5), and 7.8 MB/s at Super, 87 MHz (bus 9.0): the PL022 leaves more
+time between bytes than the PIO.
+
 ## Flash
 
 The kernel's text runs from flash, so most XIP cache misses in the kernel
