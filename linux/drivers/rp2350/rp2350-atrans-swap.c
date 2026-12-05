@@ -11,22 +11,35 @@
  * whose tasks is current, inside swap code or inside a bio submission
  * (mm_idle: its swap-in couldn't issue I/O) (stopped ones first, then
  * blocked ones, then runnable ones not swapped in during the last second;
- * each by the time they last ran), take its mmap lock (trylock: a process
+ * each by the time they last ran; a blocked one whose timer fires before
+ * its swap-out and swap-in could be done only if nothing else will do:
+ * wakes_get), take its mmap lock (trylock: a process
  * blocked while holding it is skipped; growth holds it throughout), write
  * what it uses (the same notion as fork: the stack from sp, image..brk,
  * the mapped runs) to swap slots, free the block, and set atrans_kva =
  * atrans_size = 0. A swapped-out process has no block, and
  * mm->context.atrans->swap says where its data is. Shared text stays.
  *
- * Swap in: with PREEMPT_NONE a task that is off the CPU resumes by
- * returning from schedule() (it blocked, or was preempted on its way back
- * to user mode) or from preempt_schedule_common() (cond_resched), except a
- * new task, which starts in ret_from_fork (those are never picked). Nothing
- * between the context switch and that return touches user memory. So both
- * call rp2350_atrans_swap_resume() (kernel/sched/core.c, patched by
- * apply.sh), which allocates a block (swapping others out if needed), reads
- * the data back and loads the window, in the task's own context, where it
- * may sleep. Window addresses never change, so the process doesn't notice.
+ * Swap cache: a process keeps its slots after it comes back (a->keep: per
+ * page, the slot, an xxh64 of what it holds, and whether that is valid), so
+ * the next swap-out writes only the pages whose hash changed. A page of
+ * zeros is neither written nor read, only cleared at swap-in. Kept copies
+ * of resident processes are dropped when slots run short.
+ *
+ * Compressed tier ("z KIB"): without a swap device, or with it full, a
+ * process is LZ4-compressed into the front of its own block instead, which
+ * is then cut down (z_out, below).
+ *
+ * Swap in, on first access: a user access in a syscall (access_ok and the
+ * other user-access checks in rp2350-atrans.c), the process's own mmap
+ * hooks, or its way back to user mode (TIF_NOTIFY_RESUME, set on each of
+ * its tasks at swap-out: rp2350_atrans_swap_user), whichever comes first;
+ * rp2350_atrans_swap_self allocates a block (swapping others out if
+ * needed), reads the data back and loads the window, in the task's own
+ * context, where it may sleep. Window addresses never change, so the
+ * process doesn't notice. Not at the end of schedule(): a task wakes there
+ * holding whatever it slept with (s_umount, a bio submission), and a
+ * swap-in allocates, reclaims and does I/O.
  *
  * Races. Swap-out sets state OUT before its I/O and frees the block only
  * after it. If a task of the victim wakes meanwhile, the hook just marks the
@@ -34,8 +47,9 @@
  * wait: it may hold a lock the I/O needs); swap-out then throws its copy
  * away. A task in swap code carries TIF_ATRANS_SWAP: the hook leaves it
  * alone (no recursion from the sleeps inside swap code) and its process is
- * never picked as a victim (that covers processes mid-fork, mid-exec,
- * mid-growth waiting for swap, and swapping themselves in).
+ * never picked as a victim. Nor is the process of a task allocating in its
+ * own fork or growth (TIF_ATRANS_ALLOC): it copies from its window once the
+ * allocation returns. Nor one in exec (in_execve).
  *
  * Locks: swap_lock (mutex) serialises all swapping and the slot map; it
  * may be taken with an mmap lock held (growth, /proc readers), so with it
@@ -72,8 +86,10 @@
 #include <linux/delay.h>
 #include <linux/fs.h>
 #include <linux/file.h>
+#include <linux/hrtimer.h>
 #include <linux/init.h>
 #include <linux/ktime.h>
+#include <linux/lz4.h>
 #include <linux/mm.h>
 #include <linux/mutex.h>
 #include <linux/proc_fs.h>
@@ -86,14 +102,13 @@
 #include <linux/swap.h>
 #include <linux/sysinfo.h>
 #include <linux/uaccess.h>
+#include <linux/unaligned.h>
 #include <linux/vmalloc.h>
 #include <linux/vmstat.h>
 #include <linux/workqueue.h>
+#include <linux/xxhash.h>
 #include <asm/rp2350-atrans.h>
 #include "rp2350-atrans-internal.h"
-
-/* "inside swap code" (see above). ARM uses TIF bits 0-4 and 17-23. */
-#define TIF_ATRANS_SWAP	12
 
 /*
  * a->swap states. OUT: being written out (the block still holds it).
@@ -110,12 +125,47 @@ enum { SW_OUT = 1, SW_CANCEL, SW_SWAPPED, SW_LOAD, SW_DEAD };
 struct swext {
 	u32 off;			/* first page, window offset in pages */
 	u32 pages;
+};
+
+/*
+ * A process's copy in swap, kept after it comes back: window page p is in
+ * slot pg[p].slot, which holds data whose xxh64 is pg[p].hash if bit p of
+ * ok is set. The next swap-out hashes every page it would write and writes
+ * only those whose hash differs (in place, into the same slot), so a
+ * process that changed little since it last came back costs little to send
+ * out again; swap-in costs nothing extra (after a swap-out every page it
+ * reads is ok). Dropped when the process exits, when swap runs short of
+ * slots (resident processes' copies first: keep_drop), and at swapoff.
+ * Under swap_lock. A bit cleared in ok (a write that failed or was
+ * cancelled may have left the slot torn) means: write it next time.
+ *
+ * A page of zeros (bit set in zero; found by its hash, zero_hash, then
+ * checked) is neither written nor read, only cleared at swap-in. It keeps
+ * a slot all the same, so that slots stay in the order of the pages:
+ * freeing them scattered the slots of pages that later stopped being zero,
+ * and on the board that made the card's I/O a quarter slower per page,
+ * more than not moving the zeros saved.
+ */
+#define SW_NOSLOT	U32_MAX
+
+static u64 zero_hash;			/* xxh64 of a page of zeros */
+
+struct swpg {
+	u64 hash;
 	u32 slot;
+} __packed;
+
+struct rp2350_atrans_keep {
+	unsigned int npg;				/* pages [0, npg) */
+	unsigned long ok[BITS_TO_LONGS(ATRANS_PAGES)];
+	unsigned long zero[BITS_TO_LONGS(ATRANS_PAGES)];	/* page of zeros */
+	struct swpg pg[];
 };
 
 struct rp2350_atrans_swap {
 	int state;
-	unsigned long size;		/* block size to give it back */
+	unsigned long size;		/* block size it had */
+	unsigned long need;		/* window bytes in use: the end of the last range */
 	unsigned long pages;		/* pages in swap */
 	unsigned int n;
 	unsigned long clip;		/* while collecting: the lowest offset kept */
@@ -123,6 +173,11 @@ struct rp2350_atrans_swap {
 	pid_t pid;
 	char comm[TASK_COMM_LEN];
 	unsigned long when;		/* jiffies at swap-out */
+	/* compressed in memory instead (zkva: its block, else 0): page j of
+	 * the ranges at zat[j] in it, zlen[j] bytes (0: zeros, a page: as is) */
+	unsigned long zkva, zsize;
+	u32 *zat;
+	u16 *zlen;
 };
 
 /* a swap file's blocks on the device: file pages [page, page + pages) */
@@ -152,12 +207,38 @@ static struct {
 #define SW_BOUNCE	16		/* pages: the bounce buffer's size, at most */
 
 static bool draining;			/* swapoff: no new swap-outs */
+static bool sw_verify;			/* DEBUG: check every page read back against its hash */
+
+/*
+ * The compressed tier: a process LZ4-compressed, a page at a time, into the
+ * front of its own block, which is then cut down to what that took; it
+ * comes back decompressed into a new block. No I/O, and no memory needed at
+ * the moment memory is short: the image is made in place. Zero pages cost
+ * nothing; pages LZ4 can't shrink are stored as they are. On with "z KIB"
+ * in /proc/atrans-swap (the most its images may hold in all), and used when
+ * there is no swap device or it is full (swap_out), for a process whose
+ * image comes to 3/4 of it or less. Images are pool blocks owned by their
+ * process: the pool moves them like any other (rp2350_atrans_swap_zmove).
+ * Under swap_lock.
+ */
+static struct {
+	unsigned long max, used;	/* bytes: budget, in images */
+	void *wrk, *src, *dst;		/* z_compress's table; a page to compress from, one for its output */
+	unsigned long outs, ins, out_pages, in_pages, zero, raw, toobig, full, guessed, skip, nomem, moves;
+	u64 out_ns, in_ns, fail_ns;
+} zs;
+
+/* swapping is on: a swap device, or the compressed tier */
+static bool swap_on(void)
+{
+	return READ_ONCE(sw.bdev) || READ_ONCE(zs.max);
+}
 
 /* the last rp2350_atrans_swap_reclaim(), for block_alloc's failure line:
  * what reclaim_for and reclaim_one did, and the processes passed over */
 static struct {
 	int rf, none, ro;		/* -1: not run */
-	unsigned int cand, sk_cancel, sk_swapped, sk_busy, sk_exec, sk_new, sk_recent;
+	unsigned int cand, sk_cancel, sk_swapped, sk_busy, sk_exec, sk_new, sk_recent, sk_soon;
 } dg;
 static unsigned long low_kb;		/* background swap-out below this much free memory */
 static unsigned int low_age = 5;	/* ...of processes asleep at least this long (s) */
@@ -167,6 +248,10 @@ static struct {
 	u64 out_ns, in_ns, out_max, in_max;
 	unsigned long cancels, ioerr, nospace, nomem, remote, retries, background, targeted, lend;
 	unsigned long killed, drained, reloads, lend_waits, lend_timeouts, odd, recancel;
+	unsigned long out_kept, keep_drops;	/* pages not written (unchanged); copies dropped */
+	unsigned long out_zero, in_zero;	/* pages of zeros: not written, not read */
+	unsigned long soon;			/* victims passed over: their timer was due */
+	u64 hash_ns;
 } st;
 
 /* ---- cache ---------------------------------------------------------------------- */
@@ -233,41 +318,90 @@ static long slots_get(unsigned long n)
 	return s;
 }
 
-static void slots_put(struct rp2350_atrans_swap *s)
+static void slot_free(u32 slot)
 {
-	unsigned int i;
-
-	for (i = 0; i < s->n; i++)
-		if (s->ext[i].slot != U32_MAX) {
-			bitmap_clear(sw.map, s->ext[i].slot, s->ext[i].pages);
-			sw.used -= s->ext[i].pages;
-		}
+	if (WARN_ON_ONCE(!sw.map))
+		return;		/* (swapoff frees every kept copy first) */
+	bitmap_clear(sw.map, slot, 1);
+	sw.used--;
 }
 
-/* one run for all of it if possible (sequential I/O), else one per range */
-static int slots_alloc(struct rp2350_atrans_swap *s)
+/* forget mm's kept copy: its slots go back */
+static void keep_free(struct rp2350_atrans_mm *a)
 {
-	long base = slots_get(s->pages), sl;
-	unsigned int i;
+	struct rp2350_atrans_keep *k = a->keep;
+	unsigned int p;
 
-	for (i = 0; i < s->n; i++)
-		s->ext[i].slot = U32_MAX;
-	if (base >= 0) {
-		for (i = 0; i < s->n; i++) {
-			s->ext[i].slot = base;
-			base += s->ext[i].pages;
-		}
-		return 0;
+	if (!k)
+		return;
+	for (p = 0; p < k->npg; p++)
+		if (k->pg[p].slot != SW_NOSLOT)
+			slot_free(k->pg[p].slot);
+	a->keep = NULL;
+	kvfree(k);
+}
+
+/* mm's kept copy, covering at least window pages [0, npg); may sleep */
+static struct rp2350_atrans_keep *keep_get(struct rp2350_atrans_mm *a, unsigned int npg)
+{
+	struct rp2350_atrans_keep *k = a->keep, *n;
+	unsigned int p, old = k ? k->npg : 0;
+
+	if (k && npg <= old)
+		return k;
+	n = kvmalloc(struct_size(n, pg, npg), GFP_NOIO);
+	if (!n)
+		return NULL;
+	bitmap_zero(n->ok, ATRANS_PAGES);
+	bitmap_zero(n->zero, ATRANS_PAGES);
+	if (k) {
+		memcpy(n->pg, k->pg, old * sizeof(*k->pg));
+		bitmap_copy(n->ok, k->ok, ATRANS_PAGES);
+		bitmap_copy(n->zero, k->zero, ATRANS_PAGES);
 	}
-	for (i = 0; i < s->n; i++) {
-		sl = slots_get(s->ext[i].pages);
-		if (sl < 0) {
-			slots_put(s);
-			return -ENOSPC;
-		}
-		s->ext[i].slot = sl;
+	for (p = old; p < npg; p++)
+		n->pg[p].slot = SW_NOSLOT;
+	n->npg = npg;
+	kvfree(k);
+	a->keep = n;
+	return n;
+}
+
+/*
+ * Slots are short: forget the kept copies of resident processes (not
+ * `except`, the one being swapped out). They cost only rewrites later.
+ * Under task_lock(p) with p->mm == mm, mm can't reach exit_mmap (p holds
+ * it), so its atrans state stays put. Returns the slots freed.
+ */
+static unsigned long keep_drop(struct mm_struct *except)
+{
+	struct task_struct *p;
+	unsigned long before = sw.used;
+
+	rcu_read_lock();
+	for_each_process(p) {
+		struct mm_struct *mm;
+
+		struct rp2350_atrans_swap *s;
+		struct rp2350_atrans_mm *a;
+
+		task_lock(p);
+		mm = p->mm;
+		a = mm && mm != except ? mm->context.atrans : NULL;
+		s = a ? a->swap : NULL;
+		/* resident (LOAD too: swapoff brought it back, its own hook
+		 * hasn't run yet), or compressed in memory: not reading or
+		 * writing its slots */
+		if (a && a->keep &&
+		    ((mm->context.atrans_kva && (!s || s->state == SW_LOAD)) ||
+		     (s && s->zkva && s->state == SW_SWAPPED)))
+			keep_free(a);
+		task_unlock(p);
 	}
-	return 0;
+	rcu_read_unlock();
+	if (before != sw.used)
+		st.keep_drops++;
+	return before - sw.used;
 }
 
 /* ---- I/O -------------------------------------------------------------------------- */
@@ -310,37 +444,62 @@ static void swio_end(struct bio *bio)
 		complete(&io->done);
 }
 
-/* Read or write `pages` pages at kernel address kva from or to slot `slot`
- * on: bios of up to 1 MiB, all in flight at once. */
-static int swap_rw_direct(blk_opf_t op, unsigned long kva, unsigned long slot, unsigned long pages)
+static void swio_init(struct swio *io)
 {
-	struct swio io = { .err = BLK_STS_OK };
-	struct blk_plug plug;
+	io->err = BLK_STS_OK;
+	atomic_set(&io->pending, 1);
+	init_completion(&io->done);
+}
 
-	atomic_set(&io.pending, 1);
-	init_completion(&io.done);
-	blk_start_plug(&plug);
-	while (pages) {
-		unsigned long run, n, i;
-		sector_t sec = slot_sector(slot, &run);
+static int swio_wait(struct swio *io)
+{
+	if (!atomic_dec_and_test(&io->pending))
+		wait_for_completion_io(&io->done);
+	return io->err ? -EIO : 0;
+}
+
+/*
+ * Submit the I/O for `pages` pages to or from slots slot.. on, as bios of
+ * up to 1 MiB: page i at kv[i], or (kv NULL) at kva + i pages, kernel
+ * addresses. The pages needn't be next to each other: one command for the
+ * card covers a run of slots, whatever pages hold them.
+ */
+static void swio_submit(struct swio *io, blk_opf_t op, const unsigned long *kv, unsigned long kva,
+			unsigned long slot, unsigned long pages)
+{
+	unsigned long i = 0;
+
+	while (i < pages) {
+		unsigned long run, n, j;
+		sector_t sec = slot_sector(slot + i, &run);
 		struct bio *bio;
 
-		n = min3(pages, run, (unsigned long)BIO_MAX_VECS);
+		n = min3(pages - i, run, (unsigned long)BIO_MAX_VECS);
 		bio = bio_alloc(sw.bdev, n, op, GFP_NOIO);
 		bio->bi_iter.bi_sector = sec;
 		bio->bi_end_io = swio_end;
-		bio->bi_private = &io;
-		for (i = 0; i < n; i++, kva += PAGE_SIZE)
-			__bio_add_page(bio, virt_to_page((void *)kva), PAGE_SIZE, 0);
-		atomic_inc(&io.pending);
+		bio->bi_private = io;
+		for (j = i; j < i + n; j++)
+			__bio_add_page(bio, virt_to_page((void *)(kv ? kv[j] : kva + (j << PAGE_SHIFT))),
+				       PAGE_SIZE, 0);
+		atomic_inc(&io->pending);
 		submit_bio(bio);
-		slot += n;
-		pages -= n;
+		i += n;
 	}
+}
+
+/* Read or write `pages` pages at kernel address kva from or to slot `slot`
+ * on: all of it in flight at once. */
+static int swap_rw_direct(blk_opf_t op, unsigned long kva, unsigned long slot, unsigned long pages)
+{
+	struct swio io;
+	struct blk_plug plug;
+
+	swio_init(&io);
+	blk_start_plug(&plug);
+	swio_submit(&io, op, NULL, kva, slot, pages);
 	blk_finish_plug(&plug);
-	if (!atomic_dec_and_test(&io.pending))
-		wait_for_completion_io(&io.done);
-	return io.err ? -EIO : 0;
+	return swio_wait(&io);
 }
 
 /* swap_rw_direct() for a block with no kernel address (the high pool):
@@ -368,15 +527,451 @@ static int swap_rw(blk_opf_t op, unsigned long kva, unsigned long slot, unsigned
 	return err;
 }
 
-static int swap_rw_all(struct rp2350_atrans_swap *s, blk_opf_t op, unsigned long kva)
+/* the pages of one run of slots (keep_rw), under swap_lock */
+static unsigned long sw_vec[BIO_MAX_VECS];
+
+/* a run for a block in the high pool: through the bounce buffer */
+static int swap_rw_bounce(blk_opf_t op, const unsigned long *kv, unsigned long slot,
+			  unsigned long pages)
 {
-	unsigned int i;
+	unsigned long n, i;
 	int err = 0;
 
-	for (i = 0; i < s->n && !err; i++)
-		err = swap_rw(op, kva + ((unsigned long)s->ext[i].off << PAGE_SHIFT), s->ext[i].slot,
-			      s->ext[i].pages);
+	if (!sw.bounce)
+		return -ENOMEM;
+	while (pages && !err) {
+		n = min(pages, sw.bounce_pages);
+		if (op_is_write(op))
+			for (i = 0; i < n; i++)
+				memcpy(sw.bounce + (i << PAGE_SHIFT), notrans(kv[i]), PAGE_SIZE);
+		err = swap_rw_direct(op, (unsigned long)sw.bounce, slot, n);
+		if (!err && !op_is_write(op))
+			for (i = 0; i < n; i++)
+				memcpy(notrans(kv[i]), sw.bounce + (i << PAGE_SHIFT), PAGE_SIZE);
+		kv += n;
+		slot += n;
+		pages -= n;
+	}
 	return err;
+}
+
+/* one run of keep_rw: slots slot.. on, pages at sw_vec[] */
+static int keep_run(blk_opf_t op, bool direct, unsigned long slot, unsigned long n)
+{
+	struct swio io;
+
+	if (!direct)
+		return swap_rw_bounce(op, sw_vec, slot, n);
+	swio_init(&io);
+	swio_submit(&io, op, sw_vec, 0, slot, n);
+	return swio_wait(&io);
+}
+
+/*
+ * Read or write the pages of s's ranges through their kept slots; only the
+ * pages in `dirty` (NULL: all of them). Pages of zeros are skipped: on a
+ * read they are cleared. A run of consecutive slots is one command for the
+ * card even when its pages aren't next to each other. Runs go one at a
+ * time: measured on the board, queueing them all at once was no faster
+ * (single pages: 1.4 ms each against 1.3).
+ */
+static int keep_rw(struct rp2350_atrans_swap *s, struct rp2350_atrans_keep *k, blk_opf_t op,
+		   unsigned long kva, const unsigned long *dirty)
+{
+	bool direct = block_direct(kva);
+	unsigned long n = 0, slot0 = 0;
+	unsigned int i;
+	int err = 0;
+	u32 p, end;
+
+	for (i = 0; i < s->n && !err; i++)
+		for (p = s->ext[i].off, end = p + s->ext[i].pages; p < end && !err; p++) {
+			unsigned long pa = kva + ((unsigned long)p << PAGE_SHIFT);
+
+			if (dirty && !test_bit(p, dirty))
+				continue;
+			if (test_bit(p, k->zero)) {	/* (never dirty) */
+				if (!op_is_write(op)) {
+					memset(direct ? (void *)pa : notrans(pa), 0, PAGE_SIZE);
+					st.in_zero++;
+				}
+				continue;
+			}
+			if (n && (k->pg[p].slot != slot0 + n || n == ARRAY_SIZE(sw_vec))) {
+				err = keep_run(op, direct, slot0, n);
+				n = 0;
+				if (err)
+					break;
+			}
+			if (!n)
+				slot0 = k->pg[p].slot;
+			sw_vec[n++] = pa;
+		}
+	if (n && !err)
+		err = keep_run(op, direct, slot0, n);
+	return err;
+}
+
+/* a page of a block: through its kernel address, or the uncached alias */
+static u64 page_hash(unsigned long kva)
+{
+	return xxh64(block_direct(kva) ? (void *)kva : notrans(kva), PAGE_SIZE, 0);
+}
+
+static bool page_zero(unsigned long kva)
+{
+	return !memchr_inv(block_direct(kva) ? (void *)kva : notrans(kva), 0, PAGE_SIZE);
+}
+
+/* ---- compressed in memory ----------------------------------------------------------- */
+
+/* a block's bytes, through its kernel address or the uncached alias */
+static void blk_read(void *buf, unsigned long a, size_t n)
+{
+	memcpy(buf, block_direct(a) ? (void *)a : notrans(a), n);
+}
+
+static void blk_write(unsigned long a, const void *buf, size_t n)
+{
+	memcpy(block_direct(a) ? (void *)a : notrans(a), buf, n);
+}
+
+/* the window page of s's j-th page (ranges in order) */
+static unsigned int z_page(struct rp2350_atrans_swap *s, unsigned int j)
+{
+	unsigned int i;
+
+	for (i = 0; i < s->n; i++) {
+		if (j < s->ext[i].pages)
+			return s->ext[i].off + j;
+		j -= s->ext[i].pages;
+	}
+	return 0;
+}
+
+/*
+ * LZ4 (block format: LZ4_decompress_safe reads it) for one page, with a
+ * 2 KiB table of 16-bit offsets. The kernel's LZ4_compress_default clears
+ * its 16 KiB state on every call, and that alone fills the 16 KiB XIP
+ * cache once per page: 2.5 MB/s on the board. Greedy, no frills; the step
+ * grows over incompressible stretches, as LZ4's does. Returns the size, or
+ * 0 if it doesn't fit in cap.
+ */
+#define ZH_BITS		10
+#define Z_MINMATCH	4
+#define Z_MFLIMIT	12		/* a match starts at least this far from the end */
+#define Z_LASTLIT	5		/* and ends at least this far from it */
+
+static u8 *z_lit(u8 *op, unsigned int len)	/* the extra length bytes */
+{
+	for (len -= 15; len >= 255; len -= 255)
+		*op++ = 255;
+	*op++ = len;
+	return op;
+}
+
+static int z_compress(const u8 *src, u8 *dst, int cap, u16 *tab)
+{
+	const u8 *ip = src + 1, *anchor = src, *end = src + PAGE_SIZE;
+	const u8 *mflimit = end - Z_MFLIMIT, *mlimit = end - Z_LASTLIT;
+	u8 *op = dst, *oend = dst + cap, *token;
+	unsigned int lit, ml, miss = 0;
+
+	memset(tab, 0, sizeof(*tab) << ZH_BITS);
+	while (ip < mflimit) {
+		u32 seq = get_unaligned_le32(ip), h = (seq * 2654435761U) >> (32 - ZH_BITS);
+		const u8 *ref = src + tab[h], *m, *r;
+
+		tab[h] = ip - src;
+		if (ref >= ip || get_unaligned_le32(ref) != seq) {
+			ip += 1 + (miss++ >> 5);
+			continue;
+		}
+		miss = 0;
+		while (ip > anchor && ref > src && ip[-1] == ref[-1]) {
+			ip--;
+			ref--;
+		}
+		for (m = ip + Z_MINMATCH, r = ref + Z_MINMATCH; m < mlimit && *m == *r; m++, r++)
+			;
+		lit = ip - anchor;
+		ml = m - ip - Z_MINMATCH;
+		if (op + 1 + lit + lit / 255 + 1 + 2 + ml / 255 + 1 > oend)
+			return 0;
+		token = op++;
+		*token = min(lit, 15U) << 4 | min(ml, 15U);
+		if (lit >= 15)
+			op = z_lit(op, lit);
+		memcpy(op, anchor, lit);
+		op += lit;
+		put_unaligned_le16(ip - ref, op);
+		op += 2;
+		if (ml >= 15)
+			op = z_lit(op, ml);
+		ip = anchor = m;
+	}
+	lit = end - anchor;
+	if (op + 1 + lit + lit / 255 + 1 > oend)
+		return 0;
+	token = op++;
+	*token = min(lit, 15U) << 4;
+	if (lit >= 15)
+		op = z_lit(op, lit);
+	memcpy(op, anchor, lit);
+	return op + lit - dst;
+}
+
+/* page j of s's image (at img) into dst, a page with a kernel address */
+static int z_get_to(struct rp2350_atrans_swap *s, unsigned long img, unsigned int j, void *dst)
+{
+	unsigned int n = s->zlen[j];
+	const void *src;
+
+	if (!n) {
+		memset(dst, 0, PAGE_SIZE);
+		return 0;
+	}
+	if (block_direct(img)) {
+		src = (void *)(img + s->zat[j]);
+	} else {
+		blk_read(zs.dst, img + s->zat[j], n);
+		src = zs.dst;
+	}
+	if (n == PAGE_SIZE) {
+		memcpy(dst, src, PAGE_SIZE);
+		return 0;
+	}
+	return LZ4_decompress_safe(src, dst, n, PAGE_SIZE) == PAGE_SIZE ? 0 : -EIO;
+}
+
+/* page j of s's image into zs.src */
+static int z_get(struct rp2350_atrans_swap *s, unsigned long img, unsigned int j)
+{
+	return z_get_to(s, img, j, zs.src);
+}
+
+static void z_arrays_free(struct rp2350_atrans_swap *s)
+{
+	kfree(s->zat);
+	kfree(s->zlen);
+	s->zat = NULL;
+	s->zlen = NULL;
+}
+
+/*
+ * Undo z_out's first j pages: back where they were, from the last one down.
+ * Page j's place starts at or above everything compressed before it, so
+ * going downwards nothing still needed is overwritten (and z_get copies the
+ * page's own bytes out first).
+ */
+static int z_restore(struct rp2350_atrans_swap *s, unsigned long kva, unsigned int j)
+{
+	int err = 0;
+
+	while (j--) {
+		if (z_get(s, kva, j))
+			err = -EIO;
+		blk_write(kva + ((unsigned long)z_page(s, j) << PAGE_SHIFT), zs.src, PAGE_SIZE);
+	}
+	return err;
+}
+
+/* page p of the block at kva compressed into zs.dst: its size, 0 for a
+ * zero page, PAGE_SIZE if it doesn't shrink. *srcp: where it was read. */
+static int z_one(unsigned long kva, unsigned int p, const u8 **srcp)
+{
+	unsigned long pa = kva + ((unsigned long)p << PAGE_SHIFT);
+	const u8 *src = (void *)pa;
+	int n;
+
+	if (!block_direct(pa)) {	/* (uncached: copy it once) */
+		memcpy(zs.src, notrans(pa), PAGE_SIZE);
+		src = zs.src;
+	}
+	*srcp = src;
+	if (!memchr_inv(src, 0, PAGE_SIZE))
+		return 0;
+	n = z_compress(src, zs.dst, PAGE_SIZE - 64, zs.wrk);
+	return n > 0 ? n : PAGE_SIZE;
+}
+
+#define Z_SAMPLES	8
+
+/*
+ * The image s would need, from Z_SAMPLES pages spread over it. A failure
+ * found only part way (over the budget) costs as much as a success, and
+ * then the same again to put the pages back: on the board, with the budget
+ * full, that was more CPU time than the successes took.
+ */
+static unsigned long z_estimate(struct rp2350_atrans_swap *s, unsigned long kva)
+{
+	unsigned int i, ns = min_t(unsigned long, s->pages, Z_SAMPLES);
+	unsigned long sum = 0;
+	const u8 *src;
+
+	for (i = 0; i < ns; i++)
+		sum += ALIGN(z_one(kva, z_page(s, i * s->pages / ns), &src), 4);
+	return ns ? sum * s->pages / ns : 0;	/* (at most 32 KiB x 1024 pages) */
+}
+
+/*
+ * Compress mm's pages (s's ranges) into the front of its own block at kva,
+ * a page at a time: page j's result lands no higher than page j itself was
+ * (every result is at most a page, and page j is copied out first), so
+ * nothing not yet read is overwritten. Doesn't sleep. 0 (s->zsize: the
+ * bytes used), or an error with the block as it was: -E2BIG, s->zsize the
+ * image it would have needed (ULONG_MAX: it doesn't shrink enough).
+ */
+static int z_out(struct rp2350_atrans_swap *s, unsigned long kva)
+{
+	unsigned long c = 0, room = zs.max > zs.used ? zs.max - zs.used : 0, est;
+	unsigned int i, j = 0, p, end;
+	int n, err;
+
+	if (!zs.wrk || room < PAGE_SIZE)
+		return -ENOSPC;
+	est = z_estimate(s, kva);
+	if (est > room) {
+		zs.full++;
+		zs.guessed++;
+		s->zsize = est;
+		return -E2BIG;
+	}
+	s->zat = kmalloc_array(s->pages, sizeof(*s->zat), GFP_NOWAIT | __GFP_NOWARN);
+	s->zlen = kmalloc_array(s->pages, sizeof(*s->zlen), GFP_NOWAIT | __GFP_NOWARN);
+	if (!s->zat || !s->zlen) {
+		zs.nomem++;
+		z_arrays_free(s);
+		return -ENOMEM;
+	}
+	for (i = 0; i < s->n; i++)
+		for (p = s->ext[i].off, end = p + s->ext[i].pages; p < end; p++, j++) {
+			unsigned long pa = kva + ((unsigned long)p << PAGE_SHIFT);
+			const u8 *src;
+
+			n = z_one(kva, p, &src);
+			/* within the budget, and (past the first few pages) at
+			 * most 3/4 of what it has read so far */
+			if (c + n > room ||
+			    (j >= 16 && c + n > (unsigned long)(j + 1) * (PAGE_SIZE / 4 * 3))) {
+				if (c + n > room) {	/* at this rate, all of it */
+					zs.full++;
+					s->zsize = div_u64((u64)(c + n) * s->pages, j + 1);
+				} else {
+					zs.toobig++;
+					s->zsize = ULONG_MAX;
+				}
+				err = z_restore(s, kva, j);
+				z_arrays_free(s);
+				return err ?: -E2BIG;
+			}
+			/* (a page stored as is may land on itself: memmove) */
+			if (n == PAGE_SIZE && block_direct(pa))
+				memmove((void *)(kva + c), src, PAGE_SIZE);
+			else
+				blk_write(kva + c, n == PAGE_SIZE ? src : zs.dst, n);
+			s->zat[j] = c;
+			s->zlen[j] = n;
+			c += ALIGN(n, 4);
+		}
+	if (c > (unsigned long)s->pages * (PAGE_SIZE / 4 * 3)) {	/* (16 pages or fewer) */
+		zs.toobig++;
+		s->zsize = ULONG_MAX;
+		err = z_restore(s, kva, j);
+		z_arrays_free(s);
+		return err ?: -E2BIG;
+	}
+	for (j = 0; j < s->pages; j++) {
+		if (!s->zlen[j])
+			zs.zero++;
+		else if (s->zlen[j] == PAGE_SIZE)
+			zs.raw++;
+	}
+	s->zsize = max(PAGE_ALIGN(c), PAGE_SIZE);
+	return 0;
+}
+
+/* s's image, decompressed into the block at kva; doesn't sleep */
+static int z_in(struct rp2350_atrans_swap *s, unsigned long kva)
+{
+	unsigned int j;
+
+	for (j = 0; j < s->pages; j++) {
+		unsigned long pa = kva + ((unsigned long)z_page(s, j) << PAGE_SHIFT);
+
+		if (block_direct(pa)) {
+			if (z_get_to(s, s->zkva, j, (void *)pa))
+				return -EIO;
+			continue;
+		}
+		if (z_get(s, s->zkva, j))
+			return -EIO;
+		blk_write(pa, zs.src, PAGE_SIZE);
+	}
+	return 0;
+}
+
+/* free s's image (swap_lock held) */
+static void z_free(struct rp2350_atrans_swap *s)
+{
+	if (!s->zkva)
+		return;
+	block_free(s->zkva, s->zsize);
+	zs.used -= s->zsize;
+	s->zkva = 0;
+	z_arrays_free(s);
+}
+
+/*
+ * The pool moves the compressed image of mm (swapped out) from src to dst
+ * (rp2350-atrans.c: atrans_block_move, pool_mutex held, so swap_lock only
+ * trylocked; inside swap code, current holds it, and reads zkva again
+ * after any allocation). Nothing reads an image while sleeping.
+ */
+bool rp2350_atrans_swap_zmove(struct mm_struct *mm, unsigned long src, unsigned long dst,
+			      unsigned long size)
+{
+	struct rp2350_atrans_swap *s;
+	bool took = false, ok = false;
+
+	if (swap_owner != current) {
+		if (!mutex_trylock(&swap_lock))
+			return false;
+		swap_owner = current;
+		took = true;
+	}
+	s = mm->context.atrans ? mm->context.atrans->swap : NULL;
+	if (s && s->state == SW_SWAPPED && s->zkva == src && s->zsize == size) {
+		sw_flush();		/* lines under src's kernel address */
+		memmove(notrans(dst), notrans(src), size);
+		mb();
+		s->zkva = dst;
+		zs.moves++;
+		ok = true;
+	}
+	if (took) {
+		swap_owner = NULL;
+		mutex_unlock(&swap_lock);
+	}
+	return ok;
+}
+
+static int z_set(unsigned long kib)
+{
+	if (kib && !zs.wrk) {
+		zs.wrk = kmalloc(sizeof(u16) << ZH_BITS, GFP_KERNEL);
+		zs.src = kmalloc(PAGE_SIZE, GFP_KERNEL);
+		zs.dst = kmalloc(PAGE_SIZE, GFP_KERNEL);
+		if (!zs.wrk || !zs.src || !zs.dst) {
+			kfree(zs.wrk);
+			kfree(zs.src);
+			kfree(zs.dst);
+			zs.wrk = zs.src = zs.dst = NULL;
+			return -ENOMEM;
+		}
+	}
+	WRITE_ONCE(zs.max, kib << 10);	/* (images already made stay) */
+	return 0;
 }
 
 /* ---- swap out --------------------------------------------------------------------- */
@@ -454,7 +1049,78 @@ static bool just_cancelled(struct mm_struct *mm)
 }
 
 /* sort key classes: the lowest goes first */
-enum { K_STOPPED, K_BLOCKED, K_RUNNABLE };
+enum { K_STOPPED, K_BLOCKED, K_SOON, K_RUNNABLE };
+
+/*
+ * Tasks asleep on a timer (nanosleep, poll/select/epoll with a timeout,
+ * timed futex waits: an hrtimer_sleeper), and when it fires. A process
+ * whose timer fires before its swap-out and swap-in could be done is a bad
+ * victim: in the soak a third of the swap-outs were cancelled because the
+ * victim woke during the write, which wasted the card's time. The timers
+ * are found in the hrtimer queues by their function, hrtimer_wakeup, whose
+ * address a sleeper initialised here gives (it is static in hrtimer.c).
+ * Filled at the start of each reclaim pass; under swap_lock.
+ */
+#define SW_WAKES	48
+static struct {
+	unsigned int n;
+	struct { struct task_struct *t; s64 ns; } w[SW_WAKES];
+} wakes;
+
+static void wakes_get(void)
+{
+	struct hrtimer_sleeper probe;
+	struct hrtimer_cpu_base *cb;
+	enum hrtimer_restart (*fn)(struct hrtimer *);
+	unsigned long flags;
+	unsigned int b;
+
+	wakes.n = 0;
+	hrtimer_init_sleeper_on_stack(&probe, CLOCK_MONOTONIC, HRTIMER_MODE_REL);
+	fn = probe.timer.function;
+	cb = probe.timer.base->cpu_base;
+	destroy_hrtimer_on_stack(&probe.timer);
+	raw_spin_lock_irqsave(&cb->lock, flags);
+	for (b = 0; b < HRTIMER_MAX_CLOCK_BASES; b++) {
+		struct hrtimer_clock_base *base = &cb->clock_base[b];
+		struct timerqueue_node *node;
+		ktime_t now;
+
+		if (!(cb->active_bases & BIT(b)))
+			continue;
+		now = base->get_time();
+		for (node = timerqueue_getnext(&base->active); node && wakes.n < SW_WAKES;
+		     node = timerqueue_iterate_next(node)) {
+			struct hrtimer *t = container_of(node, struct hrtimer, node);
+			struct hrtimer_sleeper *sl;
+
+			if (t->function != fn)
+				continue;
+			sl = container_of(t, struct hrtimer_sleeper, timer);
+			if (!sl->task)
+				continue;
+			wakes.w[wakes.n].t = sl->task;
+			wakes.w[wakes.n].ns = ktime_to_ns(ktime_sub(hrtimer_get_expires(t), now));
+			wakes.n++;
+		}
+	}
+	raw_spin_unlock_irqrestore(&cb->lock, flags);
+}
+
+/* t's timer fires within the time mm's swap-out and swap-in would take:
+ * about 0.8 ms per KiB of its block on the card (2 MB/s out, 3 MB/s in),
+ * at least 50 ms */
+static bool wakes_soon(struct task_struct *t, struct mm_struct *mm)
+{
+	s64 within = max_t(s64, 50 * NSEC_PER_MSEC,
+			   (s64)(mm->context.atrans_size >> 10) * 800 * NSEC_PER_USEC);
+	unsigned int i;
+
+	for (i = 0; i < wakes.n; i++)
+		if (wakes.w[i].t == t)
+			return wakes.w[i].ns < within;
+	return false;
+}
 #define K_SHIFT	62
 
 /*
@@ -467,10 +1133,12 @@ enum { K_STOPPED, K_BLOCKED, K_RUNNABLE };
  * reports the tasks'
  * number, the user sp of one, and a sort key: stopped first, then blocked,
  * then runnable (not swapped in during the last second), each by the time
- * they last ran. rcu_read_lock held.
+ * they last ran. With `soon` (a reclaim pass, wakes filled), blocked tasks
+ * whose timer is about to fire come after the other blocked ones (K_SOON).
+ * rcu_read_lock held.
  */
 static bool mm_idle(struct mm_struct *mm, unsigned int *ntasks, unsigned long *sp, u64 *key,
-		    struct task_struct **who)
+		    struct task_struct **who, bool soon)
 {
 	struct task_struct *g, *t;
 	int class = K_STOPPED;
@@ -480,16 +1148,11 @@ static bool mm_idle(struct mm_struct *mm, unsigned int *ntasks, unsigned long *s
 	for_each_process_thread(g, t) {
 		if (t->mm != mm)
 			continue;
-		/* Inside a bio submission (bio_list: e.g. preempted at the
-		 * cond_resched() in mtd_queue_rq): its swap-in would submit
-		 * the swap reads from there, and they would only be queued on
-		 * its bio_list behind the submission it is in the middle of,
-		 * never issued, with swap_lock held for ever. A plug alone
-		 * can't do that (swap_rw's wait_for_completion_io() flushes
-		 * it); a task with one is skipped too, as one in the middle
-		 * of block I/O, which costs only a later victim. */
+		/* (A task preempted inside a bio submission is fine: it
+		 * swaps in only when it touches user memory or returns to
+		 * user mode, never from inside the submission.) */
 		if (t == current || test_ti_thread_flag(task_thread_info(t), TIF_ATRANS_SWAP) ||
-		    t->bio_list || t->plug) {
+		    test_ti_thread_flag(task_thread_info(t), TIF_ATRANS_ALLOC)) {
 			dg.sk_busy++;
 			return false;
 		}
@@ -507,7 +1170,7 @@ static bool mm_idle(struct mm_struct *mm, unsigned int *ntasks, unsigned long *s
 			}
 			class = K_RUNNABLE;
 		} else if (!task_is_stopped_or_traced(t)) {
-			class = max(class, K_BLOCKED);
+			class = max(class, soon && wakes_soon(t, mm) ? K_SOON : K_BLOCKED);
 		}
 		last = max(last, t->se.exec_start);
 		*sp = task_pt_regs(t)->ARM_sp;
@@ -518,6 +1181,8 @@ static bool mm_idle(struct mm_struct *mm, unsigned int *ntasks, unsigned long *s
 		dg.sk_recent++;
 		return false;
 	}
+	if (class == K_SOON)
+		dg.sk_soon++;
 	*key = (u64)class << K_SHIFT | (last >> 2);
 	return *ntasks != 0;
 }
@@ -530,9 +1195,10 @@ static struct mm_struct *pick_victim(struct mm_struct **skip, int nskip, unsigne
 	struct mm_struct *mm, *best = NULL;
 	u64 key, best_key = U64_MAX, now = sched_clock();
 	unsigned long sp;
-	unsigned int n;
+	unsigned int n, nsoon = 0;
 	int i;
 
+	wakes_get();
 	rcu_read_lock();
 	for_each_process(p) {
 		mm = READ_ONCE(p->mm);
@@ -546,11 +1212,14 @@ static struct mm_struct *pick_victim(struct mm_struct **skip, int nskip, unsigne
 			continue;	/* swapping it out frees none of the kernel's RAM */
 		for (i = 0; i < nskip && skip[i] != mm; i++)
 			;
-		if (i < nskip || just_cancelled(mm) || !mm_idle(mm, &n, &sp, &key, &who))
+		if (i < nskip || just_cancelled(mm) || !mm_idle(mm, &n, &sp, &key, &who, true))
 			continue;
 		dg.cand++;
-		/* background: only processes asleep (or stopped) long enough */
-		if (min_idle_ns && ((key >> K_SHIFT) == K_RUNNABLE ||
+		if ((key >> K_SHIFT) == K_SOON)
+			nsoon++;
+		/* background: only processes asleep (or stopped) long enough,
+		 * and not about to wake */
+		if (min_idle_ns && ((key >> K_SHIFT) == K_RUNNABLE || (key >> K_SHIFT) == K_SOON ||
 				    ((key >> K_SHIFT) == K_BLOCKED &&
 				     now - (key << 2) < min_idle_ns)))
 			continue;
@@ -567,19 +1236,125 @@ static struct mm_struct *pick_victim(struct mm_struct **skip, int nskip, unsigne
 		task_unlock(best_task);
 	}
 	rcu_read_unlock();
+	if (best && nsoon && (best_key >> K_SHIFT) < K_SOON)
+		st.soon++;		/* someone else instead */
 	return best;
+}
+
+/*
+ * Which pages of s's ranges to write: hash each one and compare it with the
+ * kept copy's (k); dirty gets those that differ, each with a slot (its old
+ * one, else a new one: one run for all of them if possible). Pages outside
+ * the ranges lose their slots. 0, or -ENOSPC (no slots: nothing changed
+ * but the hashes, whose ok bits are clear). Doesn't sleep.
+ */
+static int keep_plan(struct mm_struct *mm, struct rp2350_atrans_swap *s,
+		     struct rp2350_atrans_keep *k, unsigned long kva, unsigned long *dirty,
+		     unsigned long *ndirty)
+{
+	DECLARE_BITMAP(fresh, ATRANS_PAGES);
+	unsigned int i, p, end, nfresh = 0;
+	long base;
+	u64 h;
+
+	bitmap_zero(dirty, ATRANS_PAGES);
+	bitmap_zero(fresh, ATRANS_PAGES);
+	*ndirty = 0;
+	for (p = 0, i = 0; p < k->npg; p++) {	/* not in a range: not kept */
+		while (i < s->n && p >= s->ext[i].off + s->ext[i].pages)
+			i++;
+		if (i < s->n && p >= s->ext[i].off)
+			continue;
+		if (k->pg[p].slot != SW_NOSLOT)
+			slot_free(k->pg[p].slot);
+		k->pg[p].slot = SW_NOSLOT;
+		clear_bit(p, k->ok);
+		clear_bit(p, k->zero);
+	}
+	for (i = 0; i < s->n; i++)
+		for (p = s->ext[i].off, end = p + s->ext[i].pages; p < end; p++) {
+			unsigned long pa = kva + ((unsigned long)p << PAGE_SHIFT);
+
+			h = page_hash(pa);
+			if (test_bit(p, k->ok) && k->pg[p].hash == h) {
+				if (test_bit(p, k->zero))
+					st.out_zero++;
+				continue;
+			}
+			k->pg[p].hash = h;
+			if (k->pg[p].slot == SW_NOSLOT) {
+				set_bit(p, fresh);
+				nfresh++;
+			}
+			if (h == zero_hash && page_zero(pa)) {
+				/* zeros: nothing to write (but a slot) */
+				set_bit(p, k->zero);
+				set_bit(p, k->ok);
+				st.out_zero++;
+				continue;
+			}
+			clear_bit(p, k->zero);
+			clear_bit(p, k->ok);
+			set_bit(p, dirty);
+			(*ndirty)++;
+		}
+	if (!nfresh)
+		return 0;
+	base = slots_get(nfresh);		/* one run: sequential writes */
+	if (base < 0 && keep_drop(mm) >= nfresh)
+		base = slots_get(nfresh);
+	for_each_set_bit(p, fresh, ATRANS_PAGES) {
+		long sl = base >= 0 ? base++ : slots_get(1);
+
+		if (sl < 0) {
+			for_each_set_bit(p, fresh, ATRANS_PAGES)
+				if (k->pg[p].slot != SW_NOSLOT) {
+					slot_free(k->pg[p].slot);
+					k->pg[p].slot = SW_NOSLOT;
+				}
+			return -ENOSPC;
+		}
+		k->pg[p].slot = sl;
+	}
+	return 0;
+}
+
+static void swap_kill(struct mm_struct *mm, const char *why);
+
+/*
+ * mm is swapped out (swap_spin held): no block now, and each of its tasks
+ * swaps it back in on its way to user mode (rp2350_atrans_swap_user), if a
+ * user access hasn't first.
+ */
+static void swap_commit(struct mm_struct *mm, struct rp2350_atrans_swap *s, unsigned long size)
+{
+	struct task_struct *g, *t;
+
+	s->state = SW_SWAPPED;
+	s->when = jiffies;
+	mm->context.atrans->swap = s;
+	set_block(mm, 0, 0);
+	mm->total_vm = size >> PAGE_SHIFT;	/* its VSZ */
+	atrans_rss_set(mm, MM_SWAPENTS, s->pages);
+	rcu_read_lock();
+	for_each_process_thread(g, t)
+		if (t->mm == mm)
+			set_tsk_thread_flag(t, TIF_NOTIFY_RESUME);
+	rcu_read_unlock();
 }
 
 /* Swap mm out (swap_lock held, mm referenced). 0 or an error: it stays. */
 static int swap_out(struct mm_struct *mm)
 {
+	DECLARE_BITMAP(dirty, ATRANS_PAGES);
 	struct rp2350_atrans_mm *a = mm->context.atrans;
 	struct rp2350_atrans_swap *s;
+	struct rp2350_atrans_keep *k;
 	struct task_struct *who;
-	unsigned long kva, size, sp = 0, lo = ATRANS_WINDOW;
+	unsigned long kva, size, sp = 0, lo = ATRANS_WINDOW, ndirty, top;
 	unsigned int ntasks, i;
 	bool cancelled;
-	u64 key, t0, dt;
+	u64 key, t0, t1, dt;
 	int err;
 
 	if (!down_write_trylock(&mm->mmap_lock))	/* (no mmap_write_trylock in 6.12) */
@@ -590,12 +1365,19 @@ static int swap_out(struct mm_struct *mm)
 	if (!a || !kva || a->swap)
 		goto unlock;
 	s = kzalloc(sizeof(*s), GFP_NOIO);
-	if (!s) {
+	/* the kept copy, big enough for everything up to brk or the highest
+	 * mapping (the ranges below end there; the mmap lock keeps it so):
+	 * allocated now, as nothing may sleep from mm_idle() on */
+	top = PAGE_ALIGN(used_top(mm) - ATRANS_WINDOW) >> PAGE_SHIFT;
+	top = min_t(unsigned long, top, size >> PAGE_SHIFT);
+	k = s && sw.bdev && top <= ATRANS_PAGES ? keep_get(a, top) : NULL;
+	if (!s || (sw.bdev && !k)) {
+		kfree(s);
 		err = -ENOMEM;
 		goto unlock;
 	}
 	rcu_read_lock();
-	if (!mm_idle(mm, &ntasks, &sp, &key, &who)) {
+	if (!mm_idle(mm, &ntasks, &sp, &key, &who, false)) {
 		rcu_read_unlock();
 		kfree(s);
 		goto unlock;
@@ -611,53 +1393,119 @@ static int swap_out(struct mm_struct *mm)
 	for (i = 0; i < s->n; i++)
 		s->pages += s->ext[i].pages;
 	s->size = size;
-	if (!s->pages || s->pages > ATRANS_PAGES ||
-	    s->ext[s->n - 1].off + s->ext[s->n - 1].pages > ATRANS_PAGES) {
-		pr_warn_ratelimited("rp2350-atrans-swap: %s[%d]: odd layout (%lu pages in %u ranges, brk %#lx, %lu KiB block), not swapped\n",
-				    s->comm, s->pid, s->pages, s->n, mm->brk, size >> 10);
+	if (s->n)
+		s->need = (unsigned long)(s->ext[s->n - 1].off + s->ext[s->n - 1].pages) << PAGE_SHIFT;
+	if (!s->pages || s->pages > ATRANS_PAGES || (s->need >> PAGE_SHIFT) > top) {
+		pr_warn_ratelimited("rp2350-atrans-swap: %s[%d]: odd layout (%lu pages in %u ranges, ending at %lu KiB, brk %#lx, %lu KiB block), not swapped\n",
+				    s->comm, s->pid, s->pages, s->n, s->need >> 10, mm->brk, size >> 10);
 		st.odd++;
 		kfree(s);
 		err = -EINVAL;
 		goto unlock;
 	}
-	err = slots_alloc(s);
-	if (err) {
+
+	/* the window's lines to PSRAM */
+	sw_flush();
+
+	/*
+	 * The swap device first, the pages that changed. The compressed tier
+	 * only without one, or when it is full: compressing costs this CPU
+	 * (about 60 ms for 500 KiB, not preemptible), while the card's I/O runs
+	 * on core 1, and on the board compressed-first made wake-ups 6x later
+	 * (docs/atrans-swap.md).
+	 */
+	if (sw.bdev) {
+		t0 = ktime_get_ns();
+		err = keep_plan(mm, s, k, kva, dirty, &ndirty);
+		t1 = ktime_get_ns();
+		st.hash_ns += t1 - t0;
+		if (!err)
+			goto device;
 		st.nospace++;
+		if (err != -ENOSPC || !READ_ONCE(zs.max)) {
+			kfree(s);
+			goto unlock;
+		}
+	}
+
+	/*
+	 * Compressed, in place: nothing sleeps until it is committed. Not if
+	 * it didn't fit last time and hasn't run since (the same data, so
+	 * the same image): reclaim would compress and restore it on every
+	 * pass, all of it CPU time no one else gets.
+	 */
+	if (READ_ONCE(zs.max) && a->zkey == key &&
+	    a->zneed > (zs.max > zs.used ? zs.max - zs.used : 0)) {
+		zs.skip++;
 		kfree(s);
+		err = -E2BIG;
 		goto unlock;
 	}
-	/* nothing sleeps between mm_idle() and here: no task of mm has run */
+	if (READ_ONCE(zs.max)) {
+		t0 = ktime_get_ns();
+		err = z_out(s, kva);
+		sw_flush();		/* the image (or the pages put back) to PSRAM */
+		dt = ktime_get_ns() - t0;
+		if (!err) {
+			spin_lock_irq(&swap_spin);
+			s->zkva = kva;
+			swap_commit(mm, s, size);
+			spin_unlock_irq(&swap_spin);
+			zs.used += s->zsize;
+			sw_unload(kva);
+			block_trim(kva, size, s->zsize);	/* the rest of the block goes back */
+			count_vm_events(PSWPOUT, s->pages);
+			zs.outs++;
+			zs.out_pages += s->pages;
+			zs.out_ns += dt;
+			goto unlock;
+		}
+		if (err == -EIO) {
+			/* z_restore couldn't decompress what z_out had just
+			 * written: never seen, and its memory is garbage now */
+			WARN_ON_ONCE(1);
+			spin_lock_irq(&swap_spin);
+			a->swap = s;
+			spin_unlock_irq(&swap_spin);
+			swap_kill(mm, "compressed swap-out failed to restore it");
+			err = 0;
+			goto unlock;
+		}
+		if (err == -E2BIG) {
+			a->zkey = key;
+			a->zneed = s->zsize;
+			zs.fail_ns += dt;
+		}
+	}
+	kfree(s);
+	err = err ?: -ENOSPC;
+	goto unlock;
+
+device:
+	/* nothing slept between mm_idle() and here: no task of mm has run */
 	spin_lock_irq(&swap_spin);
 	s->state = SW_OUT;
 	a->swap = s;
 	spin_unlock_irq(&swap_spin);
 
 	/*
-	 * Window lines to PSRAM, but leave ATRANS4 as it is: if a task of
-	 * the victim wakes and cancels this, it goes on in this block, and it
-	 * may be switched in without a switch_mm (a kernel thread, the
-	 * background worker say, had borrowed its mm), so emptying the window
-	 * here would leave it running with none. Nothing writes through the
-	 * window meanwhile unless the victim runs, and then the copy is
-	 * thrown away.
+	 * Write, but leave ATRANS4 as it is: if a task of the victim wakes
+	 * and cancels this, it goes on in this block, and it may be switched
+	 * in without a switch_mm (a kernel thread, the background worker say,
+	 * had borrowed its mm), so emptying the window here would leave it
+	 * running with none. Nothing writes through the window meanwhile
+	 * unless the victim runs, and then the copy is thrown away.
 	 */
-	sw_flush();
-	t0 = ktime_get_ns();
-	err = swap_rw_all(s, REQ_OP_WRITE, kva);
+	err = keep_rw(s, k, REQ_OP_WRITE, kva, dirty);
 	sw_flush();			/* drop the lines the I/O left under kva */
-	dt = ktime_get_ns() - t0;
+	dt = ktime_get_ns() - t1;
 
 	spin_lock_irq(&swap_spin);
 	cancelled = err || s->state == SW_CANCEL;
-	if (cancelled) {
+	if (cancelled)
 		a->swap = NULL;
-	} else {
-		s->state = SW_SWAPPED;
-		s->when = jiffies;
-		set_block(mm, 0, 0);
-		mm->total_vm = size >> PAGE_SHIFT;	/* its VSZ */
-		atrans_rss_set(mm, MM_SWAPENTS, s->pages);
-	}
+	else
+		swap_commit(mm, s, size);
 	spin_unlock_irq(&swap_spin);
 	if (cancelled) {
 		if (err) {
@@ -668,16 +1516,19 @@ static int swap_out(struct mm_struct *mm)
 			recancel_mm[recancel_i].t = jiffies;
 			recancel_i = (recancel_i + 1) % ARRAY_SIZE(recancel_mm);
 		}
-		slots_put(s);
+		/* the dirty pages' slots stay, their ok bits clear: the
+		 * process ran on, and a slot may be half written */
 		kfree(s);
 		err = err ?: -EAGAIN;
 		goto unlock;
 	}
+	bitmap_or(k->ok, k->ok, dirty, ATRANS_PAGES);	/* every page of it is in swap now */
 	sw_unload(kva);		/* swapped out: the window must not show the freed block */
 	block_free(kva, size);
-	count_vm_events(PSWPOUT, s->pages);
+	count_vm_events(PSWPOUT, ndirty);
 	st.outs++;
-	st.out_pages += s->pages;
+	st.out_pages += ndirty;
+	st.out_kept += s->pages - ndirty;
 	st.out_ns += dt;
 	st.out_max = max(st.out_max, dt);
 	err = 0;
@@ -754,7 +1605,7 @@ static bool rp2350_pool_option(struct cand *c, unsigned int nc, unsigned long pa
  * *none clear when the window is free already (a watermark said no: free
  * memory elsewhere instead).
  */
-static int reclaim_for(unsigned long pages, bool *none)
+static int reclaim_for_pass(unsigned long pages, bool *none, bool avoid_soon, unsigned int *nsoon)
 {
 	struct zone *zone = NULL, *z;
 	unsigned long start, end, nr, pfn, flags, e, cost = 0, best = ULONG_MAX, bestcost = ULONG_MAX;
@@ -799,8 +1650,13 @@ static int reclaim_for(unsigned long pages, bool *none)
 			continue;
 		for (i = 0; i < nc && c[i].mm != mm; i++)
 			;
-		if (i < nc || !mm_idle(mm, &n, &sp, &key, &who))
+		if (i < nc || !mm_idle(mm, &n, &sp, &key, &who, true))
 			continue;
+		if ((key >> K_SHIFT) == K_SOON) {
+			(*nsoon)++;
+			if (avoid_soon)
+				continue;
+		}
 		dg.cand++;
 		get_task_struct(p);
 		c[nc].task = p;
@@ -894,6 +1750,25 @@ out:
 }
 
 /*
+ * Make a run of `pages` free by swapping out what is in the way: first
+ * without the processes about to wake (wakes_soon), then, if that can't,
+ * with them.
+ */
+static int reclaim_for(unsigned long pages, bool *none)
+{
+	unsigned int nsoon = 0;
+	int done;
+
+	wakes_get();
+	done = reclaim_for_pass(pages, none, true, &nsoon);
+	if (done && nsoon)
+		st.soon++;
+	if (!done && nsoon)
+		done = reclaim_for_pass(pages, none, false, &nsoon);
+	return done;
+}
+
+/*
  * block_alloc() found no room for a block of `size` bytes: swap out the
  * idle processes whose blocks stand in the way of the cheapest contiguous
  * run (reclaim_for), or, if that run is free already but a watermark
@@ -905,12 +1780,12 @@ bool rp2350_atrans_swap_reclaim(unsigned long size)
 {
 	bool took, ok = false, none;
 
-	if (!READ_ONCE(sw.bdev) || READ_ONCE(draining))
+	if (!swap_on() || READ_ONCE(draining))
 		return false;
 	took = swap_get();
 	memset(&dg, 0, sizeof(dg));
 	dg.rf = dg.ro = dg.none = -1;
-	if (sw.bdev && !draining) {
+	if (swap_on() && !draining) {
 		dg.rf = reclaim_for(size >> PAGE_SHIFT, &none);
 		dg.none = none;
 		ok = dg.rf > 0;
@@ -925,11 +1800,11 @@ bool rp2350_atrans_swap_reclaim(unsigned long size)
 
 int rp2350_atrans_swap_diag(char *buf, int len)
 {
-	if (!READ_ONCE(sw.bdev))
+	if (!swap_on())
 		return scnprintf(buf, len, "no swap");
-	return scnprintf(buf, len, "reclaim_for %d (none %d), reclaim_one %d; %u candidates, passed over: %u swapped out, %u just cancelled, %u busy, %u in exec, %u new, %u just swapped in",
+	return scnprintf(buf, len, "reclaim_for %d (none %d), reclaim_one %d; %u candidates, passed over: %u swapped out, %u just cancelled, %u busy, %u in exec, %u new, %u just swapped in, %u waking soon",
 			 dg.rf, dg.none, dg.ro, dg.cand, dg.sk_swapped, dg.sk_cancel, dg.sk_busy,
-			 dg.sk_exec, dg.sk_new, dg.sk_recent);
+			 dg.sk_exec, dg.sk_new, dg.sk_recent, dg.sk_soon);
 }
 
 /* ---- swap in ---------------------------------------------------------------------- */
@@ -954,7 +1829,8 @@ static void swap_kill(struct mm_struct *mm, const char *why)
 	pr_warn("rp2350-atrans-swap: %s[%d] (%lu KiB in swap) killed: %s (%lu KiB free, swap %lu of %lu KiB used)\n",
 		s->comm, s->pid, s->pages << (PAGE_SHIFT - 10), why, free_kb(),
 		sw.used << (PAGE_SHIFT - 10), sw.nslots << (PAGE_SHIFT - 10));
-	slots_put(s);
+	keep_free(mm->context.atrans);
+	z_free(s);
 	s->n = 0;
 	s->pages = 0;
 	spin_lock_irqsave(&swap_spin, flags);
@@ -978,33 +1854,74 @@ static void swap_kill(struct mm_struct *mm, const char *why)
  * left to switch_mm. 0: resident now; -ENOMEM: no room; -EIO: its data is
  * lost (the caller kills it).
  */
+static unsigned long swap_in_size(struct rp2350_atrans_swap *s)
+{
+	return min(s->size, PAGE_ALIGN(s->need + ATRANS_SLACK));
+}
+
 static int swap_in(struct mm_struct *mm)
 {
 	struct rp2350_atrans_mm *a = mm->context.atrans;
 	struct rp2350_atrans_swap *s = a ? a->swap : NULL;
 	bool self = mm == current->mm;
-	unsigned long kva, flags;
+	unsigned long kva, flags, size;
 	u64 t0, dt;
 	int err;
 
 	if (!s || s->state != SW_SWAPPED)
 		return 0;
-	kva = block_alloc(s->size);	/* may swap others out */
+	/* what it uses plus slack, as a fork child gets: a block grown
+	 * for a peak long past comes back at the size it needs now */
+	size = swap_in_size(s);
+	kva = block_alloc(size);	/* may swap others out */
 	if (!kva)
 		return -ENOMEM;
 	t0 = ktime_get_ns();
-	err = swap_rw_all(s, REQ_OP_READ, kva);
+	/* (block_alloc may have moved the image: zkva is read now) */
+	err = s->zkva ? z_in(s, kva) : keep_rw(s, a->keep, REQ_OP_READ, kva, NULL);
 	sw_flush();		/* the data to PSRAM, no lines left under kva */
 	dt = ktime_get_ns() - t0;
 	if (err) {
 		st.ioerr++;
-		block_free(kva, s->size);
+		block_free(kva, size);
 		return -EIO;
 	}
-	slots_put(s);
-	s->n = 0;
+	if (sw_verify && !s->zkva && a->keep) {
+		struct rp2350_atrans_keep *k = a->keep;
+		unsigned int i, p, end, bad = 0;
+
+		for (i = 0; i < s->n; i++)
+			for (p = s->ext[i].off, end = p + s->ext[i].pages; p < end; p++) {
+				unsigned long pa = kva + ((unsigned long)p << PAGE_SHIFT);
+				u64 h = page_hash(pa);
+
+				if (h == k->pg[p].hash && test_bit(p, k->ok))
+					continue;
+				if (bad++ < 8)
+					pr_err("rp2350-atrans-swap: VERIFY %s[%d]: page %u (range %u: %u+%u) slot %u ok %d hash %016llx kept %016llx%s\n",
+					       s->comm, s->pid, p, i, s->ext[i].off, s->ext[i].pages,
+					       k->pg[p].slot, test_bit(p, k->ok), h, k->pg[p].hash,
+					       memchr_inv(block_direct(pa) ? (void *)pa : notrans(pa), 0,
+							  PAGE_SIZE) ? "" : " (zeros)");
+			}
+		if (bad)
+			pr_err("rp2350-atrans-swap: VERIFY %s[%d]: %u of %lu pages wrong, %u ranges\n",
+			       s->comm, s->pid, bad, s->pages, s->n);
+	}
+	if (s->zkva) {
+		zs.ins++;
+		zs.in_pages += s->pages;
+		zs.in_ns += dt;
+		z_free(s);
+	} else {
+		st.ins++;
+		st.in_pages += s->pages;
+		st.in_ns += dt;
+		st.in_max = max(st.in_max, dt);
+	}
+	/* (the slots stay: the kept copy, matching what was just read) */
 	spin_lock_irqsave(&swap_spin, flags);
-	set_block(mm, kva, s->size);
+	set_block(mm, kva, size);
 	atrans_rss_set(mm, MM_SWAPENTS, 0);
 	if (self)
 		a->swap = NULL;
@@ -1015,10 +1932,6 @@ static int swap_in(struct mm_struct *mm)
 	recent[recent_i].t = jiffies;
 	recent_i = (recent_i + 1) % ARRAY_SIZE(recent);
 	count_vm_events(PSWPIN, s->pages);
-	st.ins++;
-	st.in_pages += s->pages;
-	st.in_ns += dt;
-	st.in_max = max(st.in_max, dt);
 	if (self) {
 		kfree(s);
 		ensure_loaded(mm);
@@ -1026,38 +1939,58 @@ static int swap_in(struct mm_struct *mm)
 	return 0;
 }
 
-/* how long a task waits for room to come back before it is killed */
-#define SW_WAIT_TRIES	30		/* x 100 ms */
+/*
+ * swapoff brought mm back (state LOAD) while one of its tasks was off the
+ * CPU: take the record and load the window. True if it did.
+ */
+static bool finish_load(struct mm_struct *mm)
+{
+	struct rp2350_atrans_mm *a = mm->context.atrans;
+	struct rp2350_atrans_swap *s;
+	unsigned long flags;
+
+	spin_lock_irqsave(&swap_spin, flags);
+	s = a->swap;
+	if (s && s->state == SW_LOAD)
+		a->swap = NULL;
+	else
+		s = NULL;
+	spin_unlock_irqrestore(&swap_spin, flags);
+	if (!s)
+		return false;
+	kfree(s);
+	ensure_loaded(mm);
+	return true;
+}
 
 /*
- * End of schedule() and preempt_schedule_common() (kernel/sched/core.c): if
- * current's process is swapped out, bring it back before anything touches
- * its memory; if it is being swapped out, cancel that and go on; if
- * swapoff brought it back, load its window.
- *
- * When there is no room: block_alloc has already swapped out every idle
- * process in the way. Wait a little (others may exit, or stop running),
- * releasing swap_lock meanwhile, and then kill it with a log line, rather
- * than waiting for ever: it may hold locks other processes need.
+ * End of schedule() and preempt_schedule_common() (kernel/sched/core.c):
+ * only what can't wait and costs nothing. The window must show current's
+ * block; a swap-out in progress is cancelled (current runs on in the
+ * block, which is still intact); a process swapoff brought back gets its
+ * window. A swapped-out process is NOT brought back here: the task may
+ * have gone to sleep holding any lock (a superblock's s_umount, a bio
+ * submission, ...), and the swap-in allocates, reclaims and does I/O. It
+ * comes back when it first needs its memory: a user access
+ * (rp2350_atrans_access_ok and friends), its mmap hooks, or the way back
+ * to user mode (rp2350_atrans_swap_user), whichever comes first.
  */
 void rp2350_atrans_swap_resume(void)
 {
 	struct mm_struct *mm = current->mm;
 	struct rp2350_atrans_mm *a;
 	struct rp2350_atrans_swap *s;
-	int state = 0, err, tries;
 	unsigned long flags;
+	int state = 0;
 
 	if (!mm)
 		return;
 	/*
-	 * The window must show current's block. switch_mm skips a switch to
-	 * the mm a kernel thread had borrowed (prev->active_mm == next->mm),
-	 * and if that kernel thread moved the block meanwhile (the ATRANS
-	 * pool's shrinker compacting, from kswapd say) or unloaded it, the
-	 * task would come back to an empty or stale window: a HardFault on
-	 * its way to user mode. Every resume but a new task's (whose mm no
-	 * one can have borrowed) passes through here, so this covers them.
+	 * switch_mm skips a switch to the mm a kernel thread had borrowed
+	 * (prev->active_mm == next->mm), and if that kernel thread moved the
+	 * block meanwhile (the ATRANS pool's shrinker compacting, from
+	 * kswapd say) or unloaded it, the task would come back to an empty
+	 * or stale window: a HardFault on its way to user mode.
 	 */
 	if (mm->context.atrans_kva && READ_ONCE(loaded) != mm->context.atrans_kva) {
 		st.reloads++;
@@ -1076,67 +2009,132 @@ void rp2350_atrans_swap_resume(void)
 		if (s->state == SW_OUT)
 			s->state = SW_CANCEL;
 		state = s->state;
-		if (state == SW_LOAD)
-			a->swap = NULL;
 	}
 	spin_unlock_irqrestore(&swap_spin, flags);
-	if (state == SW_LOAD) {
-		kfree(s);
-		ensure_loaded(mm);
-		return;
-	}
-	if (state == SW_DEAD) {
+	if (state == SW_LOAD)
+		finish_load(mm);
+	else if (state == SW_DEAD)
 		send_sig(SIGKILL, current, 1);	/* (it is already) */
-		return;
-	}
-	if (state != SW_SWAPPED)
-		return;
+}
 
+/* how long a task waits for room before giving up (x 100 ms) */
+#define SW_WAIT_LOCKED	30	/* mmap hooks: then ENOMEM, it stays in swap */
+#define SW_WAIT_UACCESS	100	/* a user access: then it is killed */
+
+/*
+ * Bring current's process back in, if it is swapped out: a block (which
+ * may swap others out), the data read into it, the window loaded. `how`
+ * says who asks and so what to do when there is no room:
+ *
+ * ATRANS_SWIN_USER: the way back to user mode. No locks held, so it waits
+ *   as long as it takes, killable. This is where most processes come back.
+ * ATRANS_SWIN_UACCESS: a user access inside a syscall (copy_to_user after
+ *   the read() it slept in, say), like a page fault with an MMU. It may
+ *   hold locks others need, so after SW_WAIT_UACCESS it is killed, with a
+ *   log line. Not from atomic context (pagefault_disable, interrupts).
+ * ATRANS_SWIN_LOCKED: its own mmap hooks (brk, mmap, munmap, fork) with
+ *   its mmap lock held: after SW_WAIT_LOCKED the call fails with ENOMEM,
+ *   and the process stays safely in swap.
+ *
+ * 0: resident (or not swapped out). Otherwise an error: -EFAULT (killed,
+ * dying, its data lost, or atomic context), -ENOMEM, -EINTR (killed while
+ * waiting).
+ */
+int rp2350_atrans_swap_self(int how)
+{
+	struct mm_struct *mm = current->mm;
+	struct rp2350_atrans_mm *a = mm ? mm->context.atrans : NULL;
+	int err = 0, tries;
+
+	if (!a || !READ_ONCE(a->swap))
+		return 0;
+	if (mm->context.atrans_kva) {
+		finish_load(mm);	/* (LOAD: swapoff brought it back) */
+		return 0;		/* resident: OUT and CANCEL leave the block */
+	}
+	if (test_thread_flag(TIF_ATRANS_SWAP))
+		return -EFAULT;		/* swap code itself: never its own process */
+	if (how != ATRANS_SWIN_USER &&
+	    (pagefault_disabled() || in_interrupt() || irqs_disabled()))
+		return -EFAULT;		/* the caller retries from a context that may sleep */
+	if (current->flags & PF_EXITING)
+		return -EFAULT;		/* clear_child_tid on the way out: not worth it */
 	swap_get();
 	for (tries = 0;; tries++) {
-		/* mm_idle() never picks a task inside a bio submission: its
-		 * swap reads would wait on its own bio_list for ever, holding
-		 * swap_lock (see there). Kill it rather than hang every
-		 * swapper behind it. */
+		struct rp2350_atrans_swap *s = a->swap;
+
+		if (!s || mm->context.atrans_kva)
+			break;		/* another task of it brought it back */
+		if (s->state == SW_DEAD) {
+			err = -EFAULT;
+			break;
+		}
+		if (s->state != SW_SWAPPED)
+			break;		/* LOAD: below */
+		/* never seen: swap I/O from inside a bio submission would
+		 * only be queued behind it, never issued */
 		if (WARN_ON_ONCE(current->bio_list)) {
-			if (a->swap && a->swap->state == SW_SWAPPED)
-				swap_kill(mm, "swapped out inside a bio submission");
+			swap_kill(mm, "swap-in inside a bio submission");
+			err = -EFAULT;
 			break;
 		}
 		err = swap_in(mm);
-		if (!err || !a->swap || a->swap->state != SW_SWAPPED)
-			break;		/* in, or swapoff dealt with it meanwhile */
+		if (!err)
+			break;
 		if (err == -EIO) {
 			swap_kill(mm, "swap read error");
+			err = -EFAULT;
 			break;
 		}
-		if (tries >= SW_WAIT_TRIES || (fatal_signal_pending(current) && tries >= 3)) {
+		if (fatal_signal_pending(current)) {
+			err = -EINTR;
+			break;
+		}
+		if (how == ATRANS_SWIN_LOCKED && tries >= SW_WAIT_LOCKED) {
+			err = -ENOMEM;
+			break;
+		}
+		if (how == ATRANS_SWIN_UACCESS && tries >= SW_WAIT_UACCESS) {
 			swap_kill(mm, "no room to swap it back in");
+			err = -EFAULT;
 			break;
 		}
 		st.retries++;
-		if (!tries)
-			pr_info("rp2350-atrans-swap: %s[%d] waits for a %lu KiB block (%lu KiB free)\n",
-				current->comm, task_pid_nr(current), a->swap->size >> 10, free_kb());
+		if (!tries || !(tries % 300))
+			pr_info("rp2350-atrans-swap: %s[%d] waits for a %lu KiB block (%lu KiB free)%s\n",
+				current->comm, task_pid_nr(current), swap_in_size(s) >> 10, free_kb(),
+				how == ATRANS_SWIN_USER ? "" : how == ATRANS_SWIN_LOCKED ?
+				" in brk/mmap/fork" : " in a syscall");
 		/* (TIF_ATRANS_SWAP stays set: the sleep doesn't recurse) */
 		swap_owner = NULL;
 		mutex_unlock(&swap_lock);
-		schedule_timeout_uninterruptible(HZ / 10);
+		schedule_timeout_killable(HZ / 10);
 		mutex_lock(&swap_lock);
 		swap_owner = current;
 	}
-	/* swapoff may have brought it back while it waited */
-	spin_lock_irqsave(&swap_spin, flags);
-	s = a->swap;
-	state = s ? s->state : 0;
-	if (state == SW_LOAD)
-		a->swap = NULL;
-	spin_unlock_irqrestore(&swap_spin, flags);
-	if (state == SW_LOAD) {
-		kfree(s);
-		ensure_loaded(mm);
-	}
+	finish_load(mm);		/* swapoff brought it back meanwhile */
 	swap_put(true);
+	if (!err && !mm->context.atrans_kva)
+		err = -EFAULT;
+	return err;
+}
+
+/*
+ * resume_user_mode_work() (include/linux/resume_user_mode.h, patched by
+ * apply.sh): TIF_NOTIFY_RESUME, which swap-out sets on each task of its
+ * victim. The exception return writes the frame below the user sp, so the
+ * block must be back before then. If it can't be (killed meanwhile, its
+ * data lost), the flag stays set: the loop in do_work_pending() delivers
+ * the fatal signal first and never gets back here.
+ */
+void rp2350_atrans_swap_user(void)
+{
+	struct mm_struct *mm = current->mm;
+
+	if (!mm || !mm->context.atrans || !READ_ONCE(mm->context.atrans->swap))
+		return;
+	if (rp2350_atrans_swap_self(ATRANS_SWIN_USER) && !mm->context.atrans_kva)
+		set_thread_flag(TIF_NOTIFY_RESUME);
 }
 
 /*
@@ -1165,8 +2163,8 @@ static int swap_drain(const char *force_why)
 			if (!m || !m->context.atrans)
 				continue;
 			s = m->context.atrans->swap;
-			if (!s || s->state != SW_SWAPPED)
-				continue;
+			if (!s || s->state != SW_SWAPPED || s->zkva)
+				continue;	/* (compressed ones don't need the device) */
 			for (i = 0; i < nskip && skip[i] != m; i++)
 				;
 			if (i < nskip)
@@ -1202,22 +2200,22 @@ static int swap_drain(const char *force_why)
 
 /* ---- exit, /proc/<pid>/cmdline etc. ----------------------------------------------- */
 
-/* exit_mmap (rp2350_atrans_exit): free the slots of a swapped-out process */
+/* exit_mmap (rp2350_atrans_exit): free a process's swap record and slots */
 void rp2350_atrans_swap_exit(struct mm_struct *mm)
 {
 	struct rp2350_atrans_mm *a = mm->context.atrans;
 	struct rp2350_atrans_swap *s;
 	bool took;
 
-	if (!a || !a->swap)
+	if (!a || (!a->swap && !a->keep))
 		return;
 	took = swap_get();
 	s = a->swap;
 	a->swap = NULL;
-	if (s) {
-		slots_put(s);
-		kfree(s);
-	}
+	keep_free(a);
+	if (s)
+		z_free(s);
+	kfree(s);
 	swap_put(took);
 }
 
@@ -1254,6 +2252,22 @@ int rp2350_atrans_swap_access(struct mm_struct *mm, unsigned long addr, void *bu
 		done = len;
 		goto out;
 	}
+	if (s && s->state == SW_SWAPPED && s->zkva) {
+		st.remote++;
+		while (done < len) {
+			off = addr + done - ATRANS_WINDOW;
+			pg = off >> PAGE_SHIFT;
+			for (i = 0, slot = 0; i < s->n; slot += s->ext[i].pages, i++)
+				if (pg >= s->ext[i].off && pg < s->ext[i].off + s->ext[i].pages)
+					break;
+			if (i == s->n || z_get(s, s->zkva, slot + pg - s->ext[i].off))
+				break;
+			n = min_t(unsigned long, len - done, PAGE_SIZE - (off & ~PAGE_MASK));
+			memcpy(buf + done, zs.src + (off & ~PAGE_MASK), n);
+			done += n;
+		}
+		goto out;
+	}
 	if (!s || s->state != SW_SWAPPED || !sw.bdev)
 		goto out;
 	page = alloc_page(GFP_KERNEL);
@@ -1266,10 +2280,13 @@ int rp2350_atrans_swap_access(struct mm_struct *mm, unsigned long addr, void *bu
 		for (i = 0; i < s->n; i++)
 			if (pg >= s->ext[i].off && pg < s->ext[i].off + s->ext[i].pages)
 				break;
-		if (i == s->n)
+		if (i == s->n || !a->keep || pg >= a->keep->npg)
 			break;
-		slot = s->ext[i].slot + (pg - s->ext[i].off);
-		if (swap_rw(REQ_OP_READ, (unsigned long)page_address(page), slot, 1))
+		slot = a->keep->pg[pg].slot;
+		if (test_bit(pg, a->keep->zero))
+			clear_page(page_address(page));
+		else if (slot == SW_NOSLOT ||
+			 swap_rw(REQ_OP_READ, (unsigned long)page_address(page), slot, 1))
 			break;
 		n = min_t(unsigned long, len - done, PAGE_SIZE - (off & ~PAGE_MASK));
 		memcpy(buf + done, page_address(page) + (off & ~PAGE_MASK), n);
@@ -1308,7 +2325,7 @@ bool rp2350_atrans_swap_out_idle(void)
 	unsigned long until;
 	bool ok = false;
 
-	if (!READ_ONCE(sw.bdev) || swap_owner == current)
+	if (!swap_on() || swap_owner == current)
 		return false;
 	if (!mutex_trylock(&swap_lock)) {
 		if (test_thread_flag(TIF_ATRANS_SWAP) || fatal_signal_pending(current) ||
@@ -1327,7 +2344,7 @@ bool rp2350_atrans_swap_out_idle(void)
 	}
 	set_thread_flag(TIF_ATRANS_SWAP);
 	swap_owner = current;
-	if (sw.bdev)
+	if (swap_on())
 		ok = reclaim_one(0, true);
 	swap_put(true);
 	if (ok)
@@ -1349,9 +2366,9 @@ static void low_work_fn(struct work_struct *w)
 
 	if (!low_kb)
 		return;
-	if (free_kb < low_kb && READ_ONCE(sw.bdev)) {
+	if (free_kb < low_kb && swap_on()) {
 		took = swap_get();
-		if (sw.bdev && !draining && reclaim_one((u64)low_age * NSEC_PER_SEC, false))
+		if (swap_on() && !draining && reclaim_one((u64)low_age * NSEC_PER_SEC, false))
 			st.background++;
 		swap_put(took);
 	}
@@ -1625,6 +2642,7 @@ static int swap_off(bool force)
 			left);
 		return -EBUSY;
 	}
+	keep_drop(NULL);		/* every process is resident now */
 	if (sw.used)
 		pr_warn("rp2350-atrans-swap: swapoff: %lu slots still marked used\n", sw.used);
 	pr_info("rp2350-atrans-swap: %s off\n", sw.name);
@@ -1648,6 +2666,19 @@ static ssize_t swap_write(struct file *f, const char __user *ubuf, size_t len, l
 	buf[len] = 0;
 	s = strim(buf);
 
+	if (!strncmp(s, "verify ", 7)) {
+		sw_verify = s[7] == '1';
+		return len;
+	}
+	if (!strncmp(s, "z ", 2)) {
+		err = kstrtoul(s + 2, 0, &v);
+		if (!err) {
+			took = swap_get();
+			err = z_set(v);
+			swap_put(took);
+		}
+		return err ?: len;
+	}
 	if (!strncmp(s, "low ", 4) || !strncmp(s, "age ", 4)) {
 		err = kstrtoul(s + 4, 0, &v);
 		if (err)
@@ -1663,7 +2694,7 @@ static ssize_t swap_write(struct file *f, const char __user *ubuf, size_t len, l
 	}
 	took = swap_get();
 	if (!strncmp(s, "out ", 4)) {
-		err = sw.bdev && !draining ? swap_out_pid(s + 4) : -EINVAL;
+		err = swap_on() && !draining ? swap_out_pid(s + 4) : -EINVAL;
 	} else if (!strcmp(s, "off") || !strcmp(s, "off force")) {
 		err = sw.bdev ? swap_off(s[3] == ' ') : 0;
 	} else if (s[0] == '/') {
@@ -1695,18 +2726,27 @@ static int swap_show(struct seq_file *m, void *v)
 			   sw.used << (PAGE_SHIFT - 10));
 	else
 		seq_puts(m, "swap off\n");
+	seq_printf(m, "compressed: %s, %lu of %lu KiB; %lu out, %lu KiB, %llu ms; %lu in, %lu KiB, %llu ms; %lu zero pages, %lu stored as they were; %lu didn't compress enough, %lu over the budget (%lu of them estimated; %llu ms), %lu not tried again; %lu no memory; images moved %lu\n",
+		   zs.max ? "on" : "off", zs.used >> 10, zs.max >> 10, zs.outs,
+		   zs.out_pages << (PAGE_SHIFT - 10), div_u64(zs.out_ns, NSEC_PER_MSEC), zs.ins,
+		   zs.in_pages << (PAGE_SHIFT - 10), div_u64(zs.in_ns, NSEC_PER_MSEC), zs.zero,
+		   zs.raw, zs.toobig, zs.full, zs.guessed, div_u64(zs.fail_ns, NSEC_PER_MSEC), zs.skip, zs.nomem,
+		   zs.moves);
 	seq_printf(m, "low %lu KiB (age %u s), free %lu KiB\n", low_kb, low_age,
 		   global_zone_page_state(NR_FREE_PAGES) << (PAGE_SHIFT - 10));
-	seq_printf(m, "swap-outs %lu, %lu KiB, %llu ms, max %llu ms, %lu KiB/s\n", st.outs,
-		   st.out_pages << (PAGE_SHIFT - 10), div_u64(st.out_ns, NSEC_PER_MSEC),
-		   div_u64(st.out_max, NSEC_PER_MSEC), kb_per_s(st.out_pages, st.out_ns));
-	seq_printf(m, "swap-ins %lu, %lu KiB, %llu ms, max %llu ms, %lu KiB/s\n", st.ins,
-		   st.in_pages << (PAGE_SHIFT - 10), div_u64(st.in_ns, NSEC_PER_MSEC),
-		   div_u64(st.in_max, NSEC_PER_MSEC), kb_per_s(st.in_pages, st.in_ns));
-	seq_printf(m, "targeted %lu, cancelled %lu, background %lu, for the kernel %lu, no victim %lu, no space %lu, io errors %lu, swap-in waits %lu, killed %lu, swapped in by swapoff %lu, swap reads for /proc %lu, window reloads %lu, lock waits for the kernel %lu (%lu timed out), odd layouts %lu, skipped as just cancelled %lu\n",
+	seq_printf(m, "swap-outs %lu, %lu KiB written, %llu ms, max %llu ms, %lu KiB/s; %lu KiB unchanged (not written), %lu KiB of zeros (no slot), hashing %llu ms; kept copies dropped %lu times\n",
+		   st.outs, st.out_pages << (PAGE_SHIFT - 10), div_u64(st.out_ns, NSEC_PER_MSEC),
+		   div_u64(st.out_max, NSEC_PER_MSEC), kb_per_s(st.out_pages, st.out_ns),
+		   st.out_kept << (PAGE_SHIFT - 10), st.out_zero << (PAGE_SHIFT - 10),
+		   div_u64(st.hash_ns, NSEC_PER_MSEC), st.keep_drops);
+	seq_printf(m, "swap-ins %lu, %lu KiB (%lu KiB of them zeros, not read), %llu ms, max %llu ms, %lu KiB/s read\n",
+		   st.ins, st.in_pages << (PAGE_SHIFT - 10), st.in_zero << (PAGE_SHIFT - 10),
+		   div_u64(st.in_ns, NSEC_PER_MSEC), div_u64(st.in_max, NSEC_PER_MSEC),
+		   kb_per_s(st.in_pages - st.in_zero, st.in_ns));
+	seq_printf(m, "targeted %lu, cancelled %lu, background %lu, for the kernel %lu, no victim %lu, no space %lu, io errors %lu, swap-in waits %lu, killed %lu, swapped in by swapoff %lu, swap reads for /proc %lu, window reloads %lu, lock waits for the kernel %lu (%lu timed out), odd layouts %lu, skipped as just cancelled %lu, others chosen over ones waking soon %lu\n",
 		   st.targeted, st.cancels, st.background, st.lend, st.nomem, st.nospace, st.ioerr,
 		   st.retries, st.killed, st.drained, st.remote, st.reloads, st.lend_waits,
-		   st.lend_timeouts, st.odd, st.recancel);
+		   st.lend_timeouts, st.odd, st.recancel, st.soon);
 	seq_puts(m, "  pid comm             KiB  block KiB  swapped for\n");
 	rcu_read_lock();
 	for_each_process(p) {
@@ -1716,9 +2756,9 @@ static int swap_show(struct seq_file *m, void *v)
 		mm = p->mm;
 		s = mm && mm->context.atrans ? mm->context.atrans->swap : NULL;
 		if (s && s->state == SW_SWAPPED)
-			seq_printf(m, "%5d %-16s %5lu  %5lu      %lu s\n", task_pid_nr(p), p->comm,
+			seq_printf(m, "%5d %-16s %5lu  %5lu      %lu s%s\n", task_pid_nr(p), p->comm,
 				   s->pages << (PAGE_SHIFT - 10), s->size >> 10,
-				   (jiffies - s->when) / HZ);
+				   (jiffies - s->when) / HZ, s->zkva ? " (compressed)" : "");
 		task_unlock(p);
 	}
 	rcu_read_unlock();
@@ -1783,6 +2823,12 @@ static int swaps_show(struct seq_file *m, void *v)
 
 static int __init rp2350_atrans_swap_init(void)
 {
+	void *z = (void *)get_zeroed_page(GFP_KERNEL);
+
+	if (!z)
+		return -ENOMEM;
+	zero_hash = xxh64(z, PAGE_SIZE, 0);
+	free_page((unsigned long)z);
 	proc_create("atrans-swap", 0644, NULL, &swap_proc_ops);
 	proc_create_single("swaps", 0444, NULL, swaps_show);
 	return 0;

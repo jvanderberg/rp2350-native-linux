@@ -334,7 +334,7 @@ in use: about 5 ms for a small process, and about 60 ms with 1 MiB of heap.
 | `asm/uaccess.h` | `access_ok`, `get_user`, `put_user`, `TASK_SIZE_MAX` check the block; text-window writes (`put_user`, `copy_to_user`, `clear_user`) get `EFAULT` |
 | `asm/futex.h` | futex writes refuse the text window |
 | `lib/strnlen_user.c`, `lib/strncpy_from_user.c` | the string limit is the end of the window that holds the string |
-| `asm/ptrace.h` | v7-M `valid_user_regs` checks the sp of an ATRANS process |
+| `asm/ptrace.h` | v7-M `valid_user_regs` checks the sp of an ATRANS process and keeps only the user bits of its xPSR (a stacked exception number wedged the board, [atrans-swap.md](atrans-swap.md#tried-and-rejected)) |
 | `kernel/entry-v7m.S` | MemManage, BusFault and UsageFault go to `__fault_entry`, which also handles stacking faults |
 | `kernel/traps.c` | `set_tls` updates the thread pointer word |
 | `kernel/process.c` | `copy_thread` refuses a clone stack outside the block |
@@ -345,7 +345,8 @@ in use: about 5 ms for a small process, and about 60 ms with 1 MiB of heap.
 | `mm/show_mem.c` | the pool's free space in `MemFree`, `MemAvailable` and `sysinfo()` |
 | `include/linux/swap.h` | `si_swapinfo` reports ATRANS swap |
 | `mm/oom_kill.c` | badness leaves out swap (and the OOM changes in [memory.md](memory.md)) |
-| `kernel/sched/core.c` | the swap-in hook ([atrans-swap.md](atrans-swap.md)) |
+| `kernel/sched/core.c` | the end-of-`schedule()` hook: window reload, cancelling an in-flight swap-out ([atrans-swap.md](atrans-swap.md)) |
+| `include/linux/resume_user_mode.h` | swap-in on the way back to user mode ([atrans-swap.md](atrans-swap.md)) |
 
 `CONFIG_COMPAT_32BIT_TIME=y` is set because musl calls the 32-bit-time
 syscalls (`nanosleep`, `futex`, `clock_nanosleep`, `ppoll`, ...) whenever
@@ -362,8 +363,10 @@ the value fits in 32 bits, and the `*_time64` ones only otherwise.
 - **One CPU.** Core 1 runs the I/O. SMP would need one window per core,
   which ATRANS can't provide: the translation and the XIP cache are shared by
   both cores.
-- **A lazily grown stack** (an ATRANS4 BASE offset plus fault-driven growth)
-  is possible but not built.
+- **No lazily grown stack.** Growing the stack on a fault (PSPLIM, or an
+  ATRANS4 BASE offset) fails when an interrupt is what hits the limit: the
+  core loses LR while stacking the frame, so the task can't resume
+  (measured; [atrans-swap.md](atrans-swap.md#tried-and-rejected)).
 
 ## Tests
 

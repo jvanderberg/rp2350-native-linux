@@ -7,9 +7,12 @@ sleeps and come back at another physical address when it wakes, the way
 classic Unix swapped whole processes.
 
 `linux/drivers/rp2350/rp2350-atrans-swap.c` does this. The rest of the
-kernel is untouched apart from one hook at the end of `schedule()`. On the
-board, the swap device is the SD card's second partition (`/dev/mmcblk0p2`),
-or a swap file on its FAT.
+kernel needs only a few hooks: at the end of `schedule()`, on the way back to
+user mode, and in the user-access checks. On the board, the swap device is
+the SD card's second partition (`/dev/mmcblk0p2`), or a swap file on its FAT.
+A process keeps its copy in swap after it comes back, so the next swap-out
+writes only the pages that changed. Without a card, processes can be kept
+LZ4-compressed in memory instead.
 
 ## Using it
 
@@ -22,6 +25,8 @@ echo off > /proc/atrans-swap          # swap everything back in, then stop (EBUS
 echo off force > /proc/atrans-swap    # the same, but kill what doesn't fit
 echo low 1536 > /proc/atrans-swap     # background swap-out below 1536 KiB free (0: off)
 echo age 10 > /proc/atrans-swap       # ...of processes asleep at least 10 s
+echo z 1536 > /proc/atrans-swap       # compressed tier: up to 1536 KiB of images (0: off)
+echo verify 1 > /proc/atrans-swap     # testing: check each page read back against its hash
 ```
 
 - **Swap space** is a block device or a regular file with a Linux swap
@@ -81,21 +86,43 @@ slots back.
   that weren't swapped in during the last second (so runnable processes
   don't just take turns). Within each group, the one that ran least
   recently (`se.exec_start`) goes first.
+- **Not one about to wake,** if there is another way. A process asleep on a
+  timer (nanosleep, poll or select with a timeout, a timed futex wait) that
+  fires before its swap-out and swap-in could be done, about 0.8 ms per KiB
+  of its block and at least 50 ms, ranks after the other blocked processes.
+  The swapper finds those timers in the hrtimer queues, by their function
+  (`hrtimer_wakeup`, static in hrtimer.c, whose address a sleeper
+  initialised in the driver gives). When making room for a block, it first
+  tries without them, and only if that frees nothing tries again with them.
+  The background worker never takes them. In the soak, a third of the
+  swap-outs were cancelled because the victim woke during the write; this
+  rule cut how late the timed wake-ups were from 610 ms to 400 ms on
+  average (`others chosen over ones waking soon` in `/proc/atrans-swap`).
 - **Never chosen:** a process in the middle of fork, exec or growth, or
-  swapping itself in. A task waiting for swap carries `TIF_ATRANS_SWAP`, and
-  growth holds the mmap lock, which the swapper only ever trylocks. A
-  process blocked while it holds its own mmap lock is skipped for the same
-  reason.
-- **Never chosen either:** a process with a task inside a bio submission
-  (`current->bio_list` set), or holding a block plug. One example is a task
-  preempted at the `cond_resched()` in `mtd_queue_rq` while reading the
-  root filesystem. Its swap-in would run from there, and the block layer
-  would only queue the swap reads on that task's `bio_list`, behind the
-  submission it hasn't finished. They would never be issued, and the task
-  would wait on them for ever while holding `swap_lock`, so every other
-  swap-in, swap-out and pool lend would block behind it. As a safety net,
-  the hook kills a process that tries to swap in from inside a submission
-  anyway, with a warning, instead of hanging.
+  swapping itself in. A task waiting for swap carries `TIF_ATRANS_SWAP`. A
+  task allocating a block in its own fork or growth carries
+  `TIF_ATRANS_ALLOC`: once the allocation returns, it copies straight from
+  its window, which must still be there. (Without that flag, another task's
+  reclaim could pick the forking process while it slept in `block_alloc`.
+  An SD swap-out is usually cancelled when the process wakes, but a
+  compressed one commits at once, and `fork` then copied from an empty
+  window, a kernel BusFault the soak found.) Fork sets it from the moment
+  it checks that the parent is resident until the copy is made, since
+  `dup_mmap` has let go of the mmap lock by then. Growth holds the mmap
+  lock throughout, which the swapper only ever trylocks. A process blocked
+  while it holds its own mmap lock is skipped for the same reason.
+- **A new task** of an ATRANS process (fork, a thread, vfork) starts with
+  `TIF_NOTIFY_RESUME` set. Its process may be swapped out while `clone`
+  sleeps, before the new task is on the thread list where swap-out would
+  flag it, so it checks on its first way to user mode.
+- **A task inside a bio submission is fine.** One preempted at the
+  `cond_resched()` in `mtd_queue_rq`, reading the root filesystem, swaps in
+  only when it touches user memory or returns to user mode, never from
+  inside the submission. (A swap-in from there would queue its reads on the
+  task's own `bio_list`, behind the submission it hasn't finished, and wait
+  on them for ever while holding `swap_lock`.) As a safety net, the swap-in
+  kills a process that tries it from inside a submission anyway, with a
+  warning, instead of hanging.
 - **Not retried at once:** a process whose swap-out was just cancelled (it
   woke during the write) isn't tried again by the shrinker or the background
   worker for 2 s. It is awake, so a second write would be cancelled too.
@@ -129,8 +156,12 @@ instead, to free memory elsewhere.
 2. Collect what it uses, by the same rule as fork: the stack from the page
    holding sp (all of it if several tasks share the mm), the image up to
    `brk`, and the mapped runs. Shared text stays resident.
-3. Give it one contiguous run of slots if there is one, so the SD card gets
-   long sequential writes. Otherwise it gets one run per range.
+3. Decide which pages to write (the swap cache, below). New pages get one
+   contiguous run of slots if there is one, so the SD card gets long
+   sequential writes; otherwise they get runs as they come. Pages to write
+   whose slots follow each other go in one bio even when the pages don't
+   (a zero page between them, say): the card charges per command, about
+   1.3 ms for a single page against 1.0 ms per page in a long run.
 4. Set the state to OUT. Write back the window's cache lines, but leave the
    window pointing at the block (see "Races and locks"). Write the pages with
    bios over the block's own `struct page`s, up to 1 MiB per bio, all in
@@ -139,43 +170,134 @@ instead, to free memory elsewhere.
    set `atrans_kva = atrans_size = 0`, empty the window if it shows the
    block, and free the block.
 
-### Swap-in: the `schedule()` hook
+If the device has no room for the pages, the compressed tier (if on) takes
+the process instead.
 
-With `PREEMPT_NONE`, a task off the CPU resumes in one of two ways:
+### The swap cache: writing only what changed
 
-- by returning from `schedule()`: it blocked, stopped, or was preempted on
-  its way back to user mode;
-- by returning from `preempt_schedule_common()`: a `cond_resched()`.
+A process keeps its slots after it is swapped back in. For each page of its
+window it keeps the slot, an xxh64 hash of what the slot holds, and an "ok"
+bit (`struct rp2350_atrans_keep`). The next swap-out hashes every page in
+use and writes only those whose hash differs (or that have no valid slot),
+each back into its own slot. Unchanged pages are already on the card.
 
-The one exception is a new task, which starts in `ret_from_fork`. Between
-the context switch and either return, nothing touches user memory. So
-`kernel/sched/core.c` (patched by `apply.sh`) calls
-`rp2350_atrans_swap_resume()` at the end of both. If the process is swapped
-out, that function:
+- **Swap-in costs nothing extra:** it reads the slots as before, and leaves
+  them allocated.
+- **Hashing** runs at about 14 MB/s, against the card's 2 to 3 MB/s, so it
+  pays as soon as about a fifth of the pages are unchanged. In the soak,
+  half were.
+- **A cancelled or failed write** leaves the dirty pages' ok bits clear: the
+  process ran on, and a slot may be half written. They are written in full
+  next time.
+- **Zero pages** are neither written nor read. A page whose hash is that of
+  a page of zeros (and which then compares as zeros) gets a "zero" bit, and
+  swap-in clears it instead of reading it. Such a page still keeps its slot,
+  so the slots stay in the order of the pages: freeing them scattered the
+  slots of pages that later stopped being zero, and the I/O that followed
+  was a quarter slower per page, more than skipping the zeros saved. In the
+  compressible soak (a fifth of the pages zero), this took a swap-out from
+  102 to 93 ms and a swap-in from 130 to 113 ms on average.
+- **Pages the process no longer uses** (heap shrunk, a run unmapped) give
+  their slots back at the next swap-out.
+- **When slots run out,** the swapper drops the kept copies of resident
+  processes (`kept copies dropped` in `/proc/atrans-swap`), then retries.
+  A resident process's copy is only an optimisation.
+- `/proc/atrans-swap` shows `KiB unchanged (not written)` and the time spent
+  hashing. `verify 1` makes every swap-in check each page against its kept
+  hash and log a `VERIFY` line on a mismatch. That is a testing aid, which
+  costs a hash per page read.
+
+### The compressed tier
+
+`echo z KIB > /proc/atrans-swap` turns it on. A process is compressed a page
+at a time into the front of its own block, which is then cut down to what
+that took. No I/O is needed, and no memory either: the image is made in
+place, at the moment memory is short. It comes back decompressed into a new
+block.
+
+- **Format:** LZ4 block format, one page per block, decompressed by the
+  kernel's `LZ4_decompress_safe`. The compressor is a small one in
+  rp2350-atrans-swap.c (`z_compress`) with a 2 KiB table. The kernel's
+  `LZ4_compress_default` clears a 16 KiB table per call, which fills the
+  16 KiB XIP cache once per page: 2.5 MB/s on the board, against 8.5 MB/s
+  for `z_compress`. Its output is within about 1% of LZ4's size. Zero
+  pages cost nothing; pages that don't shrink are stored as they are.
+- **In place:** page j's output always lands at or below page j's own
+  offset, so nothing not yet read is overwritten. If, after 16 pages, the
+  image is above 3/4 of the input, or over the budget, the pages are put
+  back (decompressed backwards) and the process goes elsewhere (`didn't
+  compress enough`). Nothing sleeps from the idle check to the commit, so no
+  task of the victim runs on a half-compressed block.
+- **Images are pool blocks** owned by their process, and the pool's
+  compaction moves them like any other block (`images moved`).
+- **Used only without a swap device, or when the device is full.** It costs
+  CPU on core 0: about 60 ms, not preemptible, to compress 500 KiB. The
+  card's I/O runs on core 1 ([boot-and-io.md](boot-and-io.md)), so the CPU
+  is free meanwhile. With the same compressible load (`swapload 12 300 512
+  z`), compressed-first made timed wake-ups 3.3 s late on average, against
+  0.5 s with the card alone.
+- **A failure costs as much as a success,** and the same again to put the
+  pages back. So before compressing, 8 pages spread over the process are
+  compressed to estimate the image; if that can't fit in the budget, it
+  isn't tried. And a process that didn't fit isn't tried again until it has
+  run (its data, so its image, is the same; `not tried again`). Without
+  both, in the soak with no card, failures took 58 s of CPU in 300 s, more
+  than the successes; with them, 3 s.
+- **Without a card**, `swapload 12 300 512 z` with `z 1536` passes: about
+  1,200 swap-outs of 430 MB, with no wrong word and nothing killed. That
+  load needs about 5 MB on an 8 MiB board, so wake-ups are 3 s late on
+  average.
+
+### Swap-in: on first access
+
+A swapped-out process comes back when it first needs its memory, like a page
+fault with an MMU, but for the whole process:
+
+- **A user access in a syscall.** `access_ok()`, the unchecked accessors'
+  check (`rp2350_atrans_gone`) and `TASK_SIZE_MAX` for string copies call
+  `rp2350_atrans_swap_self(ATRANS_SWIN_UACCESS)` first. A `read()` that
+  slept while its process went out comes back here, before it copies the
+  data.
+- **Its own mmap hooks** (brk, mmap, munmap, fork), with the mmap lock held
+  (`ATRANS_SWIN_LOCKED`).
+- **The way back to user mode.** Swap-out sets `TIF_NOTIFY_RESUME` on each
+  of the victim's tasks, and `resume_user_mode_work()` (patched by
+  `apply.sh`) calls `rp2350_atrans_swap_user()`. The exception return
+  writes a frame below the user sp, so the block must be back by then.
+
+Each of these:
 
 1. allocates a block (which may swap others out),
 2. reads the pages back,
 3. cleans the cache,
 4. calls `set_block()` and `ensure_loaded()`,
 
-all in the task's own context, where it may sleep. Then it returns to
-whatever the task was doing: a `read()`, `nanosleep`, `wait4`, a stop. The
-syscall's user access that follows finds its memory where it always was.
+in the task's own context, where it may sleep.
 
-`switch_mm` to a swapped-out process empties the window, so in the short gap
-before the hook the previous process's block isn't exposed.
+The hook at the end of `schedule()` (and of `cond_resched()`) no longer
+swaps in. A task wakes there holding whatever it slept with: a
+superblock's `s_umount`, a bio submission in progress, and so on. A swap-in
+from there allocates, reclaims and does I/O, which can deadlock on those.
+The hook now does only what costs nothing: it reloads the window if needed
+(below), and cancels a swap-out of the task's own process that is still in
+flight.
+
+`switch_mm` to a swapped-out process empties the window, so the previous
+process's block isn't exposed.
 
 **When there is no room** even after `block_alloc` has swapped out every
 idle process in the way, the task waits in 100 ms steps, with `swap_lock`
-released, for others to exit or go idle. It logs one line when it starts
-waiting:
+released, for others to exit or go idle. How long depends on who asks: on
+the way to user mode it waits as long as it takes (killable); in a syscall,
+up to 10 s, then it is killed; in its mmap hooks, 3 s, then the call fails
+with ENOMEM and the process stays safely in swap. It logs one line when it
+starts waiting:
 
 ```
 rp2350-atrans-swap: swaptest[151] waits for a 512 KiB block (1748 KiB free)
 ```
 
-After 30 steps (about 3 s), or 3 once a fatal signal is pending, it is
-killed instead, with a log line, and exits without its memory:
+When it is killed, there is a log line, and it exits without its memory:
 
 ```
 rp2350-atrans-swap: swaptest[164] (336 KiB in swap) killed: no room to swap it back in (1688 KiB free, swap 500 of 508 KiB used)
@@ -223,8 +345,19 @@ shrinker (from kswapd) or unloaded by a cancelled background swap-out.
 - `/proc/<pid>/cmdline`, `environ` and `mem` reads (`access_remote_vm`) read
   the pages straight from swap, so `ps` doesn't bring processes back in.
   Writes fail.
-- `access_ok()` fails for a swapped-out process: its block size is 0.
-- Signals are delivered by the process itself after the hook has run.
+- `access_ok()` swaps the process back in first (above). If that can't
+  happen (it is being killed, or the caller can't sleep), it fails: the
+  block size is 0.
+- Signals are delivered by the process itself, after it has come back on
+  its way to user mode.
+- **Futex ops** run with page faults disabled, where a swap-in can't
+  sleep, so on a swapped-out process they fail. Futex then calls
+  `fault_in_user_writeable()` and retries; on nommu that is a `BUG()`
+  (`fixup_user_fault`), so `apply.sh` makes it swap the process back in
+  instead (`rp2350_atrans_fault_in`). A PI futex waiter swapped out while
+  asleep on the rt_mutex takes this path when it takes the lock over.
+- **Drivers that check the block themselves** under the mmap lock (the
+  HDMI console's present ioctl) swap in first while they hold it.
 - **When swap-in is impossible** (a read error, or no room after about 3 s),
   the process is marked DEAD, its slots are freed, and every task of it gets
   SIGKILL, with a log line. It exits without its memory, and every user
@@ -278,7 +411,39 @@ I/O. That keeps the cache invariant in [atrans.md](atrans.md).
 
 On the SD card, swap-out and swap-in each run at about 3.1 MB/s, so about
 330 ms per MiB ([performance.md](performance.md)). A process holding 256 KiB
-comes back in well under a second.
+comes back in well under a second. The swap cache halves what is written in
+the soak: a swap-out took 117 ms on average, against 156 ms before.
+
+What the card charges, measured on pimo by reading slots in different
+shapes:
+
+| I/O | per page |
+|---|---|
+| one bio of many pages | 1.0 ms |
+| runs of 8 pages, in flight or one at a time | 1.02 ms |
+| single pages, one at a time | 1.3 ms |
+| single pages, all in flight | 1.4 ms |
+
+So what counts is the number of commands, not whether they overlap: the
+driver serves one at a time. Clearing a page through the uncached alias
+takes 0.08 ms, and hashing one 0.23 ms when it isn't cached.
+
+`swapload 12 300 512 z` with the card, each change added in turn, each run
+after a fresh boot:
+
+| | timed wake-ups late, avg | swap-out avg | swap-in avg |
+|---|---|---|---|
+| swap cache | 558 ms | 102 ms | 130 ms |
+| + zero pages not written | 610 ms | 93 ms | 113 ms |
+| + not one about to wake | 398 ms | 83 ms | 100 ms |
+
+All three passed, with no wrong word. A third of the swap-outs are still
+cancelled by the victim waking during the write. The timers can't
+predict a wake-up by a pipe or a signal, and swapload's workers sleep in
+pipe reads too.
+
+The compressed tier compresses at about 8.5 MB/s and decompresses at about
+9.4 MB/s, all of it on core 0.
 
 A PSRAM-backed device works too, for testing without a card: a DTB with
 `memory` at 6 MiB instead of 8, `phram` over the top 2 MiB
@@ -307,6 +472,81 @@ swaptest pipes KIB            # fill pipes nobody reads
 - `swaptest wake` exercises a swap-out cancelled by its victim waking, and
   the window reload after it.
 
+`swapload` (`tests/swapload.c`, in the image) is the soak:
+
+```sh
+swapload [PROCS [SECONDS [KIB [z]]]]   # default 12 processes, 120 s, 512 KiB
+```
+
+It forks workers that together hold far more than fits, so swap is busy the
+whole time. Each sleeps (plainly, at the bottom of a deep recursion, or in a
+pipe read), then checks every word it owns and does one of: rewrite, grow or
+shrink its heap, mmap or munmap, fork a child that checks the copy, or exec
+a child that holds memory. It reports how late the timed wake-ups were, and
+counts any wrong word, failed child or killed process as a failure. `z`
+makes the patterns compressible (and a fifth of the pages zero), for the
+compressed tier. `swapload 12 300 512` passes on pimo with the card, and
+`swapload 12 300 512 z` with the card, with `z 1536`, and with `z 1536`
+and no card.
+
+`sigxpsr ipsr` and `sigxpsr arm` (`tests/sigxpsr.c`) check that a signal
+handler rewriting its saved xPSR doesn't wedge the board, and `sigxpsr
+poke` that a tracer setting it with `PTRACE_POKEUSR` doesn't either (next
+section).
+
+## Tried and rejected
+
+**A lazy stack.** The idea: swap a process in without its stack, and fault
+the stack in when touched, using the M33's stack limit register (PSPLIM). It
+was measured on the board with a test program and a kernel experiment.
+
+- An instruction that moves sp below PSPLIM faults precisely (STKOF), with
+  the PC on the instruction and sp unchanged, so it is restartable.
+- But an interrupt taken while sp is near the limit faults while stacking
+  the frame. The core then leaves PSP at the limit and writes only the PC
+  and xPSR words of the frame. r0-r3 and r12 are still in registers, but
+  LR is lost, at every offset tried. The process can't be resumed, so a
+  lazy stack would kill processes at random.
+
+The experiment did find a real bug. A signal handler can rewrite the saved
+xPSR, and stock `valid_user_regs()` on v7-M checks nothing in it. An
+exception number in it makes the exception return fail (INVPC) and retry,
+about 400,000 times a second, in a non-preemptible kernel: one user program
+wedged the board. `rp2350_atrans_user_regs_ok()` now keeps only the flags,
+IT and GE bits and forces the Thumb bit, and `sigxpsr` tests it.
+`PTRACE_POKEUSR` went round it: stock `put_user_reg()` checks a copy and
+then stored the raw value, so `apply.sh` makes it store the checked copy.
+
+**Lazy swap-in by span.** The idea: bring back only the stack at first,
+fence the rest off with the MPU, and read it in when touched. Any fence has
+the same hazard as the lazy stack: an interrupt arriving while sp points
+into a fenced span (a thread library switching stacks, say) loses the
+frame. And measured, it would gain nothing. A kernel probe (since removed)
+let a swapped-in process's MPU region end at its stack, and timed the first
+access past it, from user mode or from the kernel. Over 119 swap-ins of
+idle `sh` and `dropbear` sessions, ssh commands and a shell loop, every
+process touched the rest within 10 ms: 110 within 100 µs, 117 within 1 ms.
+None was swapped out again first. C programs reach `.data`, `.bss` and the
+heap at once, and the kernel's own user accesses (a `read()` filling its
+buffer) do too. A swap-in took 9 ms on average, so reading the rest later
+would only add a fault.
+
+**Pre-cleaning.** The idea: while memory is getting short, write the
+changed pages of processes that have slept a while to their kept slots
+in the background, 128 KiB per pass, while they stay resident. Then,
+when one is picked as a victim, its swap-out finds nothing changed and
+only hashes. It did what it was meant to do, but nobody waited less:
+
+- **Five idle 512 KiB holders, then a burst that forces them out.** With
+  pre-cleaning, the burst's swap-outs wrote 52 KiB in 20 ms; without it,
+  1,292 KiB in 403 ms. But the burst took 1.86 s against 1.78 s: the
+  400 ms of writing it saved didn't make it any shorter.
+- **In the soak** the card is never idle, so there was no time to pre-clean
+  in: 14 passes in 300 s.
+
+It also held `swap_lock` for each pass, a write that an allocation could
+end up waiting behind. It was removed.
+
 ## Limitations
 
 - One swap area at a time, and no priorities.
@@ -315,5 +555,11 @@ swaptest pipes KIB            # fill pipes nobody reads
 - FDPIC processes (PID 1 and the small daemons) can't be swapped: they live
   in ordinary kernel memory, scattered.
 - Pulling the card while processes are swapped out is handled by the code
-  paths for capacity 0 and read errors; it has not been exercised on the
-  board.
+  paths for capacity 0 and read errors. It hasn't been pulled by hand, but
+  once, in the middle of a soak, the board was moved and the card shifted
+  in its slot: a read failed and the SD driver took the card for gone (it
+  came back a second later). Those paths did their job:
+  each swapped-out process was killed with a `swap read error` or
+  `swapoff with the device gone` line, nothing came back with wrong data,
+  and `S03sd` turned swap on again when the card returned. Anything
+  swapped out at that moment dies with it, dropbear included.

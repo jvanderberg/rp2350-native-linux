@@ -21,6 +21,15 @@ set -- "$1"
 "$CC" -Os -mthumb -mcpu=cortex-m4 -mfloat-abi=soft -mno-fdpic -fno-pic -ffreestanding \
   -fno-builtin -nostdlib -static -Wl,-T,/native/tests/atrans.ld -Wl,--build-id=none \
   -Wl,--no-warn-rwx-segments -o "$1/usr/bin/swaptest" /native/tests/swaptest.c
+# swapload: the swap soak (many processes over RAM, sleeping and waking,
+# every word checked); sigxpsr: sigreturn with a bad xPSR must not wedge.
+# v3 layout, 128 KiB stack (swapload recurses deeply while it sleeps)
+for t in swapload sigxpsr; do
+  "$CC" -Os -mthumb -mcpu=cortex-m4 -mfloat-abi=soft -mno-fdpic -fno-pic -ffreestanding \
+    -fno-builtin -nostdlib -static -Wl,-T,/native/tests/atrans-v3.ld \
+    -Wl,--defsym=__atrans_stack=0x20000 -Wl,--build-id=none \
+    -Wl,--no-warn-rwx-segments -o "$1/usr/bin/$t" /native/tests/$t.c
+done
 # Buildroot leaves mkswap out of busybox on nommu: the kernel writes the
 # same Linux swap signature (rp2350-atrans-swap.c, "mkswap PATH")
 mkdir -p "$1/usr/sbin"

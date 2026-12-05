@@ -65,6 +65,7 @@
 #include <linux/seq_file.h>
 #include <linux/slab.h>
 #include <linux/uaccess.h>
+#include <linux/workqueue.h>
 #include <asm/mmu_context.h>
 #include <asm/rp2350-atrans.h>
 #include <asm/thread_notify.h>
@@ -282,8 +283,9 @@ void rp2350_atrans_switch(struct mm_struct *next)
 	local_irq_save(flags);
 	if (!kva) {
 		if (next && next->context.atrans && loaded) {
-			/* swapped out: it swaps in at the end of schedule(),
-			 * before touching the window; show nothing meanwhile */
+			/* swapped out: it swaps in when it first touches
+			 * its memory or returns to user mode; show nothing
+			 * meanwhile */
 			xip_flush_all();
 			atrans_map(0, 0);
 		}
@@ -332,6 +334,20 @@ void rp2350_atrans_fault_dump(void)
 }
 
 /*
+ * A swapped-out process comes back when it first needs its memory (see
+ * rp2350_atrans_swap_resume): here, for a user access or one of its mmap
+ * hooks. 0: resident (or not ATRANS, or the caller can't sleep and gets an
+ * error from the access itself).
+ */
+static inline int atrans_self_in(struct mm_struct *mm, int how)
+{
+	if (likely(!mm || !mm->context.atrans || mm->context.atrans_kva ||
+		   !READ_ONCE(mm->context.atrans->swap)))
+		return 0;
+	return rp2350_atrans_swap_self(how);
+}
+
+/*
  * access_ok() (arch/arm/include/asm/uaccess.h, patched by apply.sh): an
  * ATRANS process's user pointers must lie inside its block (above the
  * thread pointer word). Stock nommu
@@ -348,6 +364,8 @@ bool rp2350_atrans_access_ok(unsigned long addr, unsigned long size)
 	 * second iovec must succeed, as on stock Linux */
 	if (!size)
 		return true;
+	if (addr - ATRANS_WINDOW < ATRANS_MAX)
+		atrans_self_in(mm, ATRANS_SWIN_UACCESS);	/* back from swap */
 	/* not the thread pointer word: user mode may not write it, and a
 	 * privileged write there faults (MPU region 1 is read-only) */
 	win = mm->context.atrans_size;
@@ -376,9 +394,27 @@ bool rp2350_atrans_gone(unsigned long addr)
 {
 	struct mm_struct *mm = current->mm;
 
+	atrans_self_in(mm, ATRANS_SWIN_UACCESS);	/* back from swap */
 	return !mm || !mm->context.atrans_kva || addr - ATRANS_WINDOW >= mm->context.atrans_size;
 }
 EXPORT_SYMBOL(rp2350_atrans_gone);
+
+/*
+ * fault_in_user_writeable() (kernel/futex/core.c, patched by apply.sh):
+ * an atomic futex op (pagefault_disable) failed and futex asks to fault
+ * the word in, then retries. Stock nommu has nothing to fault in, and
+ * fixup_user_fault() is a BUG() there. For an ATRANS process it fails when
+ * the process was swapped out while it slept (on a PI futex's rt_mutex,
+ * say): bring it back. 0: retry; -EFAULT: the address is bad.
+ */
+int rp2350_atrans_fault_in(u32 __user *uaddr)
+{
+	struct mm_struct *mm = current->mm;
+
+	if (atrans_self_in(mm, ATRANS_SWIN_UACCESS) || !mm->context.atrans_kva)
+		return -EFAULT;
+	return access_ok(uaddr, sizeof(u32)) && !rp2350_atrans_ro(uaddr) ? 0 : -EFAULT;
+}
 
 /* TASK_SIZE_MAX: strnlen_user() and strncpy_from_user() check
  * access_ok(str, TASK_SIZE_MAX - str), so it is the block's end. */
@@ -388,6 +424,7 @@ unsigned long rp2350_atrans_task_size_max(void)
 
 	if (!mm || !mm->context.atrans)
 		return TASK_SIZE;
+	atrans_self_in(mm, ATRANS_SWIN_UACCESS);	/* back from swap */
 	return ATRANS_WINDOW + mm->context.atrans_size;
 }
 EXPORT_SYMBOL(rp2350_atrans_task_size_max);
@@ -415,12 +452,27 @@ int rp2350_atrans_sp_ok(struct mm_struct *mm, unsigned long sp)
 {
 	if (!mm || !mm->context.atrans)
 		return 1;
+	if (mm == current->mm)
+		atrans_self_in(mm, ATRANS_SWIN_UACCESS);	/* clone: back from swap */
 	return sp >= ATRANS_WINDOW + ATRANS_TPSIZE + 40 &&
 	       sp <= ATRANS_WINDOW + mm->context.atrans_size;
 }
 
+/*
+ * Registers from user space (sigreturn, ptrace) also give the xPSR that the
+ * exception return loads, and stock valid_user_regs() checks nothing on
+ * M-profile. A stacked exception number (IPSR) fails the return's integrity
+ * check (INVPC); measured (tests/sigxpsr.c): the fault then repeats some
+ * 400,000 times a second, the task never reaches its signal, and with a
+ * kernel that isn't preemptible nothing else runs again. Keep the flags,
+ * IT/ICI and GE bits; Thumb is the only state M-profile has.
+ */
+#define V7M_xPSR_USER	0xfe0ffc00UL	/* N Z C V Q, IT/ICI, GE */
+#define V7M_xPSR_T	0x01000000UL
+
 int rp2350_atrans_user_regs_ok(struct pt_regs *regs)
 {
+	regs->ARM_cpsr = (regs->ARM_cpsr & V7M_xPSR_USER) | V7M_xPSR_T;
 	if (rp2350_atrans_sp_ok(current->mm, regs->ARM_sp))
 		return 1;
 	st.badsp++;
@@ -655,6 +707,17 @@ bool __weak rp2350_atrans_swap_out_idle(void)
 	return false;
 }
 
+bool __weak rp2350_atrans_swap_zmove(struct mm_struct *mm, unsigned long src, unsigned long dst,
+				     unsigned long size)
+{
+	return false;
+}
+
+int __weak rp2350_atrans_swap_self(int how)
+{
+	return 0;
+}
+
 int __weak rp2350_atrans_swap_diag(char *buf, int len)
 {
 	return scnprintf(buf, len, "no swap");
@@ -705,6 +768,28 @@ static void drop_caches(void)
 	st.drops++;
 }
 
+static void drop_caches_fn(struct work_struct *w)
+{
+	drop_caches();
+}
+
+static DECLARE_WORK(drop_work, drop_caches_fn);
+
+/*
+ * drop_caches() for a block wanted inside swap code: a swap-in may run
+ * inside a syscall (a user access), with whatever locks the task holds. A
+ * task swapped out in umount, remount or sync holds its filesystem's
+ * s_umount, which iterate_supers() would wait for, for ever, with swap_lock
+ * held. So only the slab caches here (their shrinkers only trylock
+ * s_umount), and the page cache from a worker, for the swap-in's retries.
+ */
+static void drop_caches_swapping(void)
+{
+	lru_add_drain_all();
+	drop_slab();
+	queue_work(system_long_wq, &drop_work);
+}
+
 /* A new block with no stale cache lines for it (callers fill it next):
  * physically contiguous, exactly `size`. No OOM killer: the caller gets
  * ENOMEM. alloc_pages_exact is the fallback, as it may reclaim a little. */
@@ -723,7 +808,11 @@ unsigned long block_alloc(unsigned long size)
 	if (!p)
 		p = (void *)run_alloc(size >> PAGE_SHIFT);
 	if (!p) {
-		drop_caches();		/* the pool may grow into what this frees */
+		/* the pool may grow into what this frees */
+		if (test_thread_flag(TIF_ATRANS_SWAP))
+			drop_caches_swapping();
+		else
+			drop_caches();
 		p = (void *)atrans_pool_alloc(size);
 		if (!p)
 			p = (void *)run_alloc(size >> PAGE_SHIFT);
@@ -794,6 +883,18 @@ void block_free(unsigned long kva, unsigned long size)
 	st.live_bytes -= size;
 }
 
+/* keep the first nsize bytes (pages, at least one) of a block, free the rest */
+void block_trim(unsigned long kva, unsigned long size, unsigned long nsize)
+{
+	if (nsize >= size)
+		return;
+	if (atrans_pool_has(kva))
+		atrans_pool_trim(kva, nsize);
+	else
+		free_pages_exact((void *)(kva + nsize), size - nsize);	/* (runs are split pages) */
+	st.live_bytes -= size - nsize;
+}
+
 /*
  * The mm's RSS counters, which /proc/<pid>/stat, statm and status,
  * getrusage() and the OOM killer read: the block is anonymous memory
@@ -825,12 +926,23 @@ void set_block(struct mm_struct *mm, unsigned long kva, unsigned long size)
 }
 
 /*
- * The task allowed to have its own process's block and text moved while it
- * allocates (atrans_grow, fork): it holds its mmap lock and touches its
- * window only through ensure_loaded() after block_alloc(). Saved and
- * restored around the allocation; another task sees it only as "not me".
+ * A task allocating in its own process's mmap hooks (atrans_grow, fork)
+ * sets TIF_ATRANS_ALLOC around block_alloc(): the pool may move its own
+ * block and text meanwhile (it holds its mmap lock and touches its window
+ * only through ensure_loaded() afterwards), and swap-out leaves its process
+ * alone (mm_idle), or the block it is about to copy from would be gone when
+ * it wakes. Per task: two tasks allocating at once each keep their own.
  */
-static struct task_struct *self_move;
+static inline bool alloc_begin(void)
+{
+	return test_and_set_thread_flag(TIF_ATRANS_ALLOC);
+}
+
+static inline void alloc_end(bool was)
+{
+	if (!was)
+		clear_thread_flag(TIF_ATRANS_ALLOC);
+}
 
 /* May the pool move this block now? (rp2350-atrans-pool.c) */
 bool atrans_may_move(struct mm_struct *mm, struct atrans_text *t)
@@ -838,10 +950,10 @@ bool atrans_may_move(struct mm_struct *mm, struct atrans_text *t)
 	struct mm_struct *cur = current->mm;
 
 	if (mm)
-		return mm != cur || self_move == current;
+		return mm != cur || test_thread_flag(TIF_ATRANS_ALLOC);
 	if (t)
 		return t->users && (!cur || !cur->context.atrans || cur->context.atrans->text != t ||
-				    self_move == current);
+				    test_thread_flag(TIF_ATRANS_ALLOC));
 	return false;			/* being filled */
 }
 
@@ -850,7 +962,7 @@ bool atrans_may_move(struct mm_struct *mm, struct atrans_text *t)
  * rp2350-atrans-pool.c): mm's data block, or the shared text t. Another
  * process's block only if its mmap lock is free (not growing, forking,
  * being swapped out or read through /proc); the current process's only
- * when it allows it (self_move), and then the windows are repointed at
+ * when it allows it (TIF_ATRANS_ALLOC), and then the windows are repointed at
  * once. Otherwise at the next switch to the process. Copied through the
  * uncached alias after a full cache flush. Nothing here sleeps, so no task
  * runs meanwhile (UP, not preemptible).
@@ -870,6 +982,14 @@ bool atrans_block_move(struct mm_struct *mm, struct atrans_text *t, unsigned lon
 			if (!down_write_trylock(&mm->mmap_lock))
 				return false;
 			locked = true;
+		}
+		/* swapped out: its compressed image, if it is one */
+		if (!mm->context.atrans_kva && mm->context.atrans && mm->context.atrans->swap) {
+			bool ok = rp2350_atrans_swap_zmove(mm, src, dst, size);
+
+			if (locked)
+				up_write(&mm->mmap_lock);
+			return ok;
 		}
 		if (mm->context.atrans_kva != src || mm->context.atrans_size != size ||
 		    (mm->context.atrans && mm->context.atrans->swap))
@@ -1030,7 +1150,7 @@ static int atrans_grow(struct mm_struct *mm, unsigned long need)
 {
 	unsigned long old = mm->context.atrans_size, okva = mm->context.atrans_kva;
 	unsigned long size, kva, flags, n;
-	struct task_struct *prev;
+	bool prev;
 	u32 c0, c;
 	int i;
 
@@ -1043,8 +1163,7 @@ static int atrans_grow(struct mm_struct *mm, unsigned long need)
 	/* in place, when the pages after the block are free (in the pool: can
 	 * be made free, moving this block too): no copy, and no second block
 	 * while the first is still held */
-	prev = self_move;
-	self_move = current;
+	prev = alloc_begin();
 	n = run_extend(okva, old, size);
 	if (!n && size > need) {
 		okva = mm->context.atrans_kva;
@@ -1058,7 +1177,7 @@ static int atrans_grow(struct mm_struct *mm, unsigned long need)
 	 */
 	for (i = 0; !n && i < 3 && rp2350_atrans_swap_reclaim(need - old); i++)
 		n = run_extend(mm->context.atrans_kva, old, size = need);
-	self_move = prev;
+	alloc_end(prev);
 	okva = mm->context.atrans_kva;		/* the pool may have moved it */
 	if (n) {
 in_place:
@@ -1073,22 +1192,20 @@ in_place:
 		return 0;
 	}
 	size = grow_target(old, need);
-	prev = self_move;
-	self_move = current;		/* the pool may move this block meanwhile */
+	prev = alloc_begin();		/* the pool may move this block meanwhile */
 	kva = block_alloc(size);
 	if (!kva && size > need)
 		kva = block_alloc(size = need);
-	self_move = prev;
+	alloc_end(prev);
 	if (!kva) {
 		/* no second block: in place, at the low watermark */
 		struct task_struct *rprev = reserve_low;
 
-		prev = self_move;
-		self_move = current;
+		prev = alloc_begin();
 		reserve_low = current;
 		n = run_extend(mm->context.atrans_kva, old, size = need);
 		reserve_low = rprev;
-		self_move = prev;
+		alloc_end(prev);
 		okva = mm->context.atrans_kva;
 		if (n) {
 			st.lowres++;
@@ -1179,12 +1296,37 @@ static ssize_t text_read(struct file *file, unsigned long kva, unsigned long off
 	return done ?: r;
 }
 
+/* a text block already loaded for this file, with one more user; NULL if
+ * none. text_lock held. */
+static struct atrans_text *text_find(struct inode *inode, struct timespec64 *mtime,
+				     unsigned long size)
+{
+	struct atrans_text *t;
+
+	list_for_each_entry(t, &texts, list) {
+		if (t->inode == inode && t->isize == i_size_read(inode) &&
+		    timespec64_equal(&t->mtime, mtime) && t->size == size) {
+			t->users++;
+			st.text_hits++;
+			return t;
+		}
+	}
+	return NULL;
+}
+
 /*
  * The text of the program being exec'd (its PT_LOADs in the text window,
  * all read-only, ending at thi): an existing block for the same file, or a
  * new one filled from it. Filled through the cached kernel alias and then
  * written back (no window maps the new block yet), or, in the high pool,
  * through the uncached alias.
+ *
+ * text_lock is not held across block_alloc() and the reads: block_alloc may
+ * swap others out, and dropping the last reference to a victim's mm there
+ * runs its exit, whose text_put() takes text_lock. So the block is
+ * allocated and filled unlocked, and the list is searched again before the
+ * new text goes in: an exec of the same file that finished meanwhile wins,
+ * and this copy is freed.
  */
 static struct atrans_text *text_get(struct linux_binprm *bprm, struct elf32_phdr *ph, int n,
 				    unsigned long tlo, unsigned long thi)
@@ -1192,30 +1334,23 @@ static struct atrans_text *text_get(struct linux_binprm *bprm, struct elf32_phdr
 	struct inode *inode = file_inode(bprm->file);
 	struct timespec64 mtime = inode_get_mtime(inode);
 	unsigned long size = PAGE_ALIGN(thi - ATRANS_TEXT), flags;
-	struct atrans_text *t;
+	struct atrans_text *t, *old;
 	loff_t pos;
 	ssize_t r;
 	int i;
 
 	mutex_lock(&text_lock);
-	list_for_each_entry(t, &texts, list) {
-		if (t->inode == inode && t->isize == i_size_read(inode) &&
-		    timespec64_equal(&t->mtime, &mtime) && t->size == size) {
-			t->users++;
-			st.text_hits++;
-			goto out;
-		}
-	}
+	t = text_find(inode, &mtime, size);
+	mutex_unlock(&text_lock);
+	if (t)
+		return t;
 	t = kzalloc(sizeof(*t), GFP_KERNEL);
-	if (!t) {
-		t = ERR_PTR(-ENOMEM);
-		goto out;
-	}
+	if (!t)
+		return ERR_PTR(-ENOMEM);
 	t->kva = block_alloc(size);
 	if (!t->kva) {
 		kfree(t);
-		t = ERR_PTR(-ENOMEM);
-		goto out;
+		return ERR_PTR(-ENOMEM);
 	}
 	memset(block_direct(t->kva) ? (void *)t->kva : notrans(t->kva), 0, size);
 	for (i = 0; i < n; i++) {
@@ -1226,13 +1361,20 @@ static struct atrans_text *text_get(struct linux_binprm *bprm, struct elf32_phdr
 		if (r != ph[i].p_filesz) {
 			block_free(t->kva, size);
 			kfree(t);
-			t = ERR_PTR(r < 0 ? r : -EIO);
-			goto out;
+			return ERR_PTR(r < 0 ? r : -EIO);
 		}
 	}
 	local_irq_save(flags);
 	xip_flush_all();		/* to PSRAM; no lines left under the kva */
 	local_irq_restore(flags);
+	mutex_lock(&text_lock);
+	old = text_find(inode, &mtime, size);
+	if (old) {
+		mutex_unlock(&text_lock);
+		block_free(t->kva, size);
+		kfree(t);
+		return old;
+	}
 	t->size = size;
 	t->start = tlo;
 	t->end = thi;
@@ -1247,7 +1389,6 @@ static struct atrans_text *text_get(struct linux_binprm *bprm, struct elf32_phdr
 	st.texts++;
 	st.text_bytes += size;
 	st.text_loads++;
-out:
 	mutex_unlock(&text_lock);
 	return t;
 }
@@ -1294,6 +1435,8 @@ unsigned long rp2350_atrans_brk(struct mm_struct *mm, unsigned long brk)
 	if (mmap_write_lock_killable(mm))
 		return mm->brk;
 	ret = mm->brk;
+	if (atrans_self_in(mm, ATRANS_SWIN_LOCKED))
+		goto out;		/* swapped out while waiting for the lock: no room */
 	if (brk < mm->start_brk || brk > mm->context.end_brk)
 		goto out;
 	if (brk > ATRANS_WINDOW + mm->context.atrans_size &&
@@ -1380,6 +1523,8 @@ unsigned long rp2350_atrans_mmap(struct file *file, unsigned long addr, unsigned
 	dev = rp2350_atrans_dev_mmap(file, len, prot, flags, pgoff);
 	if (dev != (unsigned long)-ENOSYS)
 		return dev;
+	if (atrans_self_in(mm, ATRANS_SWIN_LOCKED))
+		return -ENOMEM;
 	if (!len || (flags & MAP_TYPE) == MAP_SHARED_VALIDATE)
 		return -EINVAL;
 	if ((flags & MAP_TYPE) == MAP_SHARED && (prot & PROT_WRITE))
@@ -1450,6 +1595,8 @@ int rp2350_atrans_munmap(struct mm_struct *mm, unsigned long start, size_t len)
 		return -EINVAL;
 	if (rp2350_atrans_dev_munmap(mm, start, len))
 		return 0;
+	if (mm == current->mm && atrans_self_in(mm, ATRANS_SWIN_LOCKED))
+		return -ENOMEM;
 	end = PAGE_ALIGN(start + len);
 	if (end <= start)
 		return -EINVAL;
@@ -1475,7 +1622,7 @@ int rp2350_atrans_dup(struct mm_struct *oldmm, struct mm_struct *mm)
 {
 	struct rp2350_atrans_mm *a;
 	unsigned long kva, used, size, n;
-	struct task_struct *prev;
+	bool prev;
 	u32 c0, c;
 
 	/* dup_mm copied the parent's mm, context and counters included */
@@ -1483,24 +1630,48 @@ int rp2350_atrans_dup(struct mm_struct *oldmm, struct mm_struct *mm)
 	mm->context.atrans_size = 0;
 	mm->context.atrans = NULL;
 	mm->total_vm = 0;
-	if (!oldmm->context.atrans_kva || oldmm != current->mm)
+	if (oldmm != current->mm)
 		return -EINVAL;
-	a = kmemdup(oldmm->context.atrans, sizeof(*a), GFP_KERNEL);
-	if (!a)
+	/* swapped out while fork slept (allocating, or for the mmap lock,
+	 * which dup_mmap has let go of by now) */
+	if (atrans_self_in(oldmm, ATRANS_SWIN_LOCKED))
 		return -ENOMEM;
+	if (!oldmm->context.atrans_kva)
+		return -EINVAL;
+	/*
+	 * From here on the parent copies from its window, and anything that
+	 * sleeps (kmemdup's reclaim too) would let another task's reclaim
+	 * swap it out: a compressed swap-out commits at once, and copy_used
+	 * would read an empty window. So not a victim until the copy is made
+	 * (the pool may move its block meanwhile: that repoints the window).
+	 */
+	prev = alloc_begin();
+	a = kmemdup(oldmm->context.atrans, sizeof(*a), GFP_KERNEL);
+	if (!a) {
+		alloc_end(prev);
+		return -ENOMEM;
+	}
+	/*
+	 * Not the parent's swap record: a parent that woke during its own
+	 * swap-out (CANCEL) runs, and may fork, while the write is still in
+	 * flight; swap-out then frees that record. A child holding it would
+	 * free it again at exit and clear swap slots another process owns by
+	 * then, and its hook would read the freed record at every resume.
+	 */
+	a->swap = NULL;
+	a->keep = NULL;			/* (its swap slots are the parent's) */
+	a->zkey = 0;
 	if (a->text)
 		text_hold(a->text);		/* shared, not copied */
 	rp2350_atrans_dev_dup(a);		/* the same device ranges */
 	mm->context.atrans = a;			/* exit_mmap frees it on failure */
 	used = used_top(oldmm) - ATRANS_WINDOW;
 	size = min(oldmm->context.atrans_size, PAGE_ALIGN(used + ATRANS_SLACK));
-	prev = self_move;
-	self_move = current;		/* the pool may move the parent meanwhile */
 	kva = block_alloc(size);
 	if (!kva && size > used)
 		kva = block_alloc(size = used);
-	self_move = prev;
 	if (!kva) {
+		alloc_end(prev);
 		pr_info_ratelimited("rp2350-atrans: %s[%d] fork: no %lu KiB block\n",
 				    current->comm, task_pid_nr(current), size >> 10);
 		return -ENOMEM;
@@ -1508,6 +1679,7 @@ int rp2350_atrans_dup(struct mm_struct *oldmm, struct mm_struct *mm)
 	ensure_loaded(oldmm);
 	c0 = cycles();
 	n = copy_used(oldmm, kva, current_pt_regs()->ARM_sp);
+	alloc_end(prev);
 	set_block(mm, kva, size);
 	c = cycles() - c0;
 	st.forks++;

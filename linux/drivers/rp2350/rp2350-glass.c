@@ -1237,6 +1237,9 @@ static long glass_present(struct rp_glass_present __user *up, bool chase)
 		mutex_unlock(&present_lock);
 		return -EINTR;
 	}
+	/* swapped out while it waited for the locks: back in (swap-out
+	 * can't take it again while the mmap lock is held) */
+	rp2350_atrans_swap_self(ATRANS_SWIN_LOCKED);
 	kva = mm->context.atrans_kva;
 	size = mm->context.atrans_size;
 	if (!kva || p.src < ATRANS_WINDOW + ATRANS_TPSIZE || p.src - ATRANS_WINDOW >= size ||
