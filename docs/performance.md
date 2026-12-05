@@ -20,6 +20,44 @@ at 116 MHz and the SD card's bus at 43.5 MHz.
 | Init started | 2.6 s after the kernel |
 | ssh reachable | about 7 s after a reset |
 
+## The benchmark suite
+
+`tools/perf-bench.py` against `docs/perf-baseline.json` (PR #46), on the
+Pimoroni board (SD bus at 87 MHz), with a `busybox-atrans` shell resident.
+"Combined" is the median of three runs with all three of: kernel stacks and
+the shell's hot code in SRAM ([below](#the-free-sram-kernel-stacks-and-the-shells-hot-code)),
+ATRANS memory written through the uncached alias
+([atrans.md](atrans.md#writing-blocks-the-uncached-alias-in-bursts)), and
+the SD changes ([below](#sd-card)).
+
+| | Baseline | Combined | Change |
+|---|---|---|---|
+| `getpid` | 650 ns | 644 ns | -1% |
+| Pipe round trip, ATRANS | 372 µs | 263 µs | -29% |
+| Pipe round trip, FDPIC | 84.4 µs | 68–74 µs | -14% |
+| ATRANS switch | 82.5 µs | 58.2 µs | -29% |
+| `brk` growth, 256 KiB | 17.9 ms (14.7 MB/s) | 5.0 ms (52.5 MB/s) | -72% |
+| Anonymous `mmap`, 256 KiB | 17.9 ms (14.6 MB/s) | 5.0 ms (52.8 MB/s) | -72% |
+| File `mmap`, 256 KiB | 57.7 ms | 24.8 ms | -57% |
+| Small fork | 2.40 ms | 1.65–1.71 ms | -30% |
+| Fork with 512 KiB in use | 27.1 ms | 23.4 ms | -14% |
+| `vfork` + exec `true` | 4.67 ms | 2.86 ms | -39% |
+| `vfork` + exec `lua` | 116 ms | 45 ms (60 ms in the first run) | -61% |
+| 2000-iteration `ash` loop | 880 ms | 134 ms | -85% |
+| XIP cache hits in the `ash` loop | 94.1% | 99.7% | |
+| 30 × `echo x \| cat` | 364 ms | 255 ms | -30% |
+| `seq 3000 \| sed \| grep` | 415 ms | 161 ms | -61% |
+| `md5` in MicroPython (xip) | 148 ms | 128 ms | -14% |
+| `md5sum` 512 KiB | 180 ms | 156 ms | -13% |
+| Lua compute | 401 ms | 293 ms | -27% |
+| SD file write, 4 MiB | 2.52 s (1.67 MB/s) | 1.25 s (3.37 MB/s; one run 2.15 s) | -50% |
+| SD file read, 4 MiB | 1.07 s (3.92 MB/s) | 0.64 s (6.51 MB/s) | -40% |
+| SD read slot waits | 750 | 45 | -94% |
+| SD CRC mismatches | 0 | 0 | |
+
+All 13 SRAM stacks served every fork in the runs (`/proc/sram`: no
+page-allocator fallbacks). The SD write's spread is the card's busy time.
+
 ## ATRANS processes
 
 | | |
@@ -28,8 +66,8 @@ at 116 MHz and the SD card's bus at 43.5 MHz.
 | ...with 1 MiB of heap in use | about 46 ms (the copy runs at about 24 MB/s) |
 | Growing the heap by 256 KiB in place | about 5 ms, nearly all of it zeroing the new heap (52 MB/s, uncached) |
 | Growing with a copy (512 KiB to 1 MiB) | about 71 ms |
-| Switch: cache flush and ATRANS write | about 73 µs |
-| Pipe round trip (two switches) | about 0.33 ms, against 0.08 ms between FDPIC processes |
+| Switch: cache flush and ATRANS write | about 58 µs (kernel stacks in SRAM) |
+| Pipe round trip (two switches) | about 0.26 ms, against 0.07 ms between FDPIC processes |
 
 Most of a switch is refilling the 16 KiB XIP cache, which the switch empties
 and which also holds the kernel's data and the kernel code that isn't in
@@ -191,9 +229,19 @@ resident, on the console or over ssh.
 
 The bus's ceiling at 43.5 MHz is 5.4 MB/s. The rest of a block's time is
 core 1's work per block (waiting for the card's data token, the commands)
-and, for reads, Linux copying the slots out; with one request in flight
-those barely overlap. About one read block per request waits for a free
-slot (`slot_waits`).
+and, for reads, Linux copying the slots out. (Measured with one request in
+flight; see below for what changed.)
+
+Since then the driver keeps two requests queued (`queue_depth=2`), core 1
+writes a block's 128-byte DMA chunks while it computes the next one's CRC
+(a nibble table), core 0 copies read slots out through the uncached alias
+(`rd_uncached`) and rings core 1's doorbell once per two blocks
+(`rd_batch`), and requests go up to 128 KiB. Core 0 no longer checks each
+copied block's CRC: `verify_crc=1` (`/sys/module/rp2350_sd/parameters`)
+turns that back on for testing (stats: `mismatch`). On the Pimoroni board
+at 87 MHz, 4 MiB through FAT went from 1.67 to 3.4 MB/s written and from
+3.9 to 6.5 MB/s read, and read slot waits from 750 to about 45 per 4 MiB
+([the benchmark suite](#the-benchmark-suite)).
 
 The SD card clock setting ([boot-and-io.md](boot-and-io.md#sd-card))
 overclocks the bus. On the Pico LiPo 2 XL W at 336 MHz (PIO0, a 6-pin

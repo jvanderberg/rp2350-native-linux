@@ -192,7 +192,9 @@ allocator:
   any process uses it.
 - The first exec allocates a contiguous block for the text and reads the
   file into it through a bounce page and the block's uncached alias, zeroing
-  only the gaps between segments; no flush is needed. Later execs and
+  only the gaps between segments; no flush is needed. An SRAM text
+  ([above](#the-sram-text)) is read straight into SRAM, which has no cache
+  in front of it, also zeroing only what its segments leave. Later execs and
   every `fork` take a reference. The last exit or exec frees the block.
 - **Switching:** ATRANS7 is rewritten in the same critical section as
   ATRANS4, after the same flush, and only when the next process runs a

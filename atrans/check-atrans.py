@@ -5,6 +5,9 @@
   - every PT_LOAD inside the data window [0x11000000, 0x11400000) or (v3)
     the text window [0x11c00000, 0x12000000); text-window segments are
     read-only with p_filesz == p_memsz, writable ones are in the data window
+  - (v3) optionally an SRAM text in [0x20058000, 0x20068000)
+    (RP2350_SRAM_UTEXT, rp2350-atrans.c), read-only, no bss, only with a
+    text window
   - the stack, [0x11000020, lowest data-window segment), is at least 8 KiB
   - code is Thumb only (no $a mapping symbols), and the disassembly for
     ARMv7E-M holds no VFP/NEON or coprocessor instruction (cp15 included), no
@@ -22,6 +25,7 @@ import sys
 
 LO, HI = 0x11000000, 0x11400000        # data window (ATRANS4)
 TLO, THI = 0x11C00000, 0x12000000      # text window (ATRANS7), v3
+HLO, HHI = 0x20058000, 0x20068000      # SRAM text (linux/include/asm/rp2350-sram.h)
 MIN_STACK = 8192
 OBJDUMP = os.environ.get("OBJDUMP", "atrans-objdump")
 READELF = os.environ.get("READELF", "atrans-readelf")
@@ -77,14 +81,18 @@ def check(path):
         return errs, ""
     data = [l for l in loads if LO <= l[0] and l[1] <= HI]
     text = [l for l in loads if TLO <= l[0] and l[1] <= THI]
+    sram = [l for l in loads if HLO <= l[0] and l[1] <= HHI]
     for a, b, fs, w in loads:
-        if (a, b, fs, w) not in data and (a, b, fs, w) not in text:
+        if (a, b, fs, w) not in data + text + sram:
             errs.append("segment %#x-%#x outside the windows" % (a, b))
-    for a, b, fs, w in text:
-        if w:
-            errs.append("writable segment %#x-%#x in the text window" % (a, b))
-        if fs != b - a:
-            errs.append("segment %#x-%#x in the text window has bss" % (a, b))
+    for what, segs in (("the text window", text), ("the SRAM text", sram)):
+        for a, b, fs, w in segs:
+            if w:
+                errs.append("writable segment %#x-%#x in %s" % (a, b, what))
+            if fs != b - a:
+                errs.append("segment %#x-%#x in %s has bss" % (a, b, what))
+    if sram and not text:
+        errs.append("SRAM text without a text window")
     if not (info["entry"] & 1):
         errs.append("entry %#x is not Thumb" % info["entry"])
     stack = (min(a for a, _, _, _ in data) if data else LO + 0x10000) - LO - 0x20
@@ -95,6 +103,8 @@ def check(path):
         dsize = (max(b for _, b, _, _ in data) - min(a for a, _, _, _ in data)) if data else 0
         summary = "v3: text %d KiB shared, data+bss %d KiB, stack %d KiB" % (
             (tsize + 1023) // 1024, (dsize + 1023) // 1024, (stack + 0x20) // 1024)
+        if sram:
+            summary += ", SRAM text %d KiB" % ((max(b for _, b, _, _ in sram) - HLO + 1023) // 1024)
     else:
         lo = min(a for a, _, _, _ in loads)
         hi = max(b for _, b, _, _ in loads)

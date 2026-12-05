@@ -2135,8 +2135,16 @@ int rp2350_atrans_show_maps(struct seq_file *m, struct mm_struct *mm)
 		seq_pad(m, ' ');
 		seq_printf(m, "[text %#lx, %lu KiB, %d users]\n", a->text->kva - CONFIG_DRAM_BASE,
 			   a->text->size >> 10, a->text->users);
-		if (a->text->hot_end)
-			map_line(m, RP2350_SRAM_UTEXT, a->text->hot_end, "r-xs", exe, "[sram text]");
+		if (a->text->hot_end) {
+			/* the SRAM text (from the file, like the text window),
+			 * then the rest of its region, as for the text window */
+			map_line(m, RP2350_SRAM_UTEXT, a->text->hot_end, "r-xs", exe, NULL);
+			seq_printf(m, "%08lx-%08lx ---p 00000000 00:00 0", a->text->hot_end,
+				   RP2350_SRAM_UTEXT_END);
+			seq_pad(m, ' ');
+			seq_printf(m, "[sram text, %lu KiB]\n",
+				   (a->text->hot_end - RP2350_SRAM_UTEXT + 1023) >> 10);
+		}
 	}
 	rp2350_atrans_dev_show(m, mm);
 	if (exe)

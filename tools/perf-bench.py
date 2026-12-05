@@ -15,7 +15,6 @@ Usage:
 import argparse
 import base64
 import json
-import os
 import re
 import subprocess
 import sys
@@ -59,7 +58,7 @@ class BoardRunner:
             if self.port:
                 argv += ["--port", self.port]
             argv += [cmd]
-        r = subprocess.run(argv, capture_output=True, text=True, timeout=t + 15)
+        r = subprocess.run(argv, check=False, capture_output=True, text=True, timeout=t + 15)
         if r.returncode != 0:
             raise RuntimeError(
                 f"command failed (rc={r.returncode}): {cmd}\nstdout:\n{r.stdout}\nstderr:\n{r.stderr}"
@@ -288,14 +287,14 @@ def print_report(results, baseline=None):
                 else:
                     # negative % = faster
                     tag = f"{pct:+.1f}%"
-                print(f"{k:<26} {str(b):>12} {str(cur):>12} {tag:>12}  {unit}")
+                print(f"{k:<26} {b!s:>12} {cur!s:>12} {tag:>12}  {unit}")
             else:
-                print(f"{k:<26} {'-':>12} {str(cur):>12} {'-':>12}  {unit}")
+                print(f"{k:<26} {'-':>12} {cur!s:>12} {'-':>12}  {unit}")
     else:
         print(f"{'Metric':<26} {'Value':>12}  Unit")
         print("-" * 52)
         for k, item in results["metrics"].items():
-            print(f"{k:<26} {str(item['value']):>12}  {item['unit']}")
+            print(f"{k:<26} {item['value']!s:>12}  {item['unit']}")
 
 
 def main():
