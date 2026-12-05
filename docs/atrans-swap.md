@@ -556,8 +556,9 @@ end up waiting behind. It was removed.
   in ordinary kernel memory, scattered.
 - Pulling the card while processes are swapped out is handled by the code
   paths for capacity 0 and read errors. It hasn't been pulled by hand, but
-  once, in the middle of a soak, a read failed and the SD driver took the
-  card for gone (it came back a second later). Those paths did their job:
+  once, in the middle of a soak, the board was moved and the card shifted
+  in its slot: a read failed and the SD driver took the card for gone (it
+  came back a second later). Those paths did their job:
   each swapped-out process was killed with a `swap read error` or
   `swapoff with the device gone` line, nothing came back with wrong data,
   and `S03sd` turned swap on again when the card returned. Anything
