@@ -24,12 +24,12 @@ at 116 MHz and the SD card's bus at 43.5 MHz.
 
 | | |
 |---|---|
-| `fork` + `exit` + `wait`, small process | about 5 ms |
-| ...with 1 MiB of heap in use | about 60 ms (the copy runs at about 19 MB/s) |
-| Growing the heap by 256 KiB in place | about 20 ms, nearly all of it zeroing the new heap |
+| `fork` + `exit` + `wait`, small process | about 3 ms |
+| ...with 1 MiB of heap in use | about 46 ms (the copy runs at about 24 MB/s) |
+| Growing the heap by 256 KiB in place | about 5 ms, nearly all of it zeroing the new heap (52 MB/s, uncached) |
 | Growing with a copy (512 KiB to 1 MiB) | about 71 ms |
-| Switch: cache flush and ATRANS write | about 130 µs |
-| Pipe round trip (two switches) | about 0.35 ms, against 0.10 ms between FDPIC processes |
+| Switch: cache flush and ATRANS write | about 73 µs |
+| Pipe round trip (two switches) | about 0.33 ms, against 0.08 ms between FDPIC processes |
 
 Most of a switch is refilling the 16 KiB XIP cache, which the switch empties
 and which also holds the kernel's data and the kernel code that isn't in

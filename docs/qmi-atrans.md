@@ -134,11 +134,28 @@ Copying PSRAM to PSRAM, 256 KiB:
 | DMA, uncached to uncached | 11.4 MB/s |
 | DMA, cached source to uncached destination | 14.1 MB/s |
 
-The kernel copies from the cached window to the uncached untranslated alias
-(fork, growth by moving). The rates are near what QSPI allows with 4- and
-8-byte transactions, each carrying about 14 clocks of command, address and
-dummy overhead. Longer bursts (direct mode, the XIP stream FIFO) are not
-used.
+The rates above are near what QSPI allows with 4- and 8-byte transactions,
+each carrying about 14 clocks of command, address and dummy overhead. But
+the QMI merges sequential transfers in the same direction into one burst
+(COOLDOWN keeps chip select asserted, up to PAGEBREAK, 1 KiB), so a copy
+that doesn't alternate goes much faster. Measured under Linux at 348 MHz
+(the PSRAM at 116 MHz, interrupts off, 256 KiB, `memcpy`/`memset`):
+
+| Method | Rate |
+|---|---|
+| Uncached sequential reads (0x1d) into a cached 4 KiB buffer | 44.9 MB/s |
+| Uncached sequential writes (0x1d) from a cached 4 KiB buffer | 50.6 MB/s |
+| `memset` uncached (0x1d) | **54.2 MB/s** |
+| `memset` cached, then clean | 14.7 MB/s |
+| Uncached to uncached, `memcpy` | 21.6 MB/s |
+| Uncached to uncached, in 1–4 KiB chunks through a buffer (cached or SRAM) | **24.1–24.3 MB/s** |
+| Cached source to uncached destination, `memcpy` | 21.7 MB/s |
+| Cached source to uncached, through a cached buffer | 15.8 MB/s (the source's line fills evict the buffer) |
+| Cached reads alone (line fills) | 22.9 MB/s |
+
+So the kernel writes new memory uncached and copies uncached to uncached in
+chunks through a bounce buffer ([atrans.md](atrans.md#writing-blocks-the-uncached-alias-in-bursts)).
+Longer bursts (direct mode, the XIP stream FIFO) are not used.
 
 ## The bootrom's flash routines
 
@@ -165,7 +182,7 @@ cache. The boot stub's flash routine (`boot/src/flash.rs`) does this.
   flushes the other core's cache contents too. Linux runs on core 0 only.
 - **The cache is small and shared.** 16 KiB holds the kernel's flash text,
   the kernel's data and the process. Every switch empties it.
-- **Copying costs milliseconds.** At 14–19 MB/s, fork and growth by moving
+- **Copying costs milliseconds.** At about 24 MB/s, fork and growth by moving
   cost time in proportion to the memory in use.
 - **Each process is one physical chunk.** Base and bounds can't scatter a
   process, so fragmentation has to be managed by the allocator: the ATRANS

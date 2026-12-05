@@ -225,6 +225,18 @@ static unsigned long top_start(struct pool *p)
 	return e->kva + e->size;
 }
 
+/* No cache line under the kernel address of pool memory, so that blocks
+ * from the pool need no flush (block_alloc): the kernel may have left dirty
+ * ones on pages the pool takes. */
+static void pool_clean(void)
+{
+	unsigned long flags;
+
+	local_irq_save(flags);
+	xip_flush_all();
+	local_irq_restore(flags);
+}
+
 /* Grow the pool's end by up to `want` bytes into free pages past it (the
  * pool in the kernel's RAM only: the high pool's end is its limit). */
 static unsigned long pool_grow(struct pool *p, unsigned long want)
@@ -234,6 +246,7 @@ static unsigned long pool_grow(struct pool *p, unsigned long want)
 	want = min(PAGE_ALIGN(want), p->hi - p->end);
 	got = atrans_run_take_at(p->end, want);
 	if (got) {
+		pool_clean();		/* the page allocator's lines under them */
 		p->end += got;
 		pst.grown += got;
 		pst.grows++;
@@ -925,6 +938,15 @@ void __init atrans_pool_init(void)
 	lo.hi = (unsigned long)__va(memblock_end_of_DRAM());
 	pr_info("rp2350-atrans: pool of %lu KiB at %#lx\n", pool_req >> 10, kva);
 }
+
+/* (after pool_init: whatever touched the pools' memory before is gone from
+ * the cache) */
+static int __init atrans_pool_clean(void)
+{
+	pool_clean();
+	return 0;
+}
+core_initcall_sync(atrans_pool_clean);
 
 /*
  * Take lent space back: every 2 s, while the pool is below its boot size,
