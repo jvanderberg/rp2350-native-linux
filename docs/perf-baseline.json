@@ -1,0 +1,112 @@
+{
+  "meta": {
+    "uname": "Linux pimo 6.12.116 #10 Sat Dec  5 20:37:46 UTC 2026 armv7ml GNU/Linux",
+    "timestamp": "2026-12-05T21:19:32Z"
+  },
+  "metrics": {
+    "syscall_getpid_ns": {
+      "value": 650,
+      "unit": "ns"
+    },
+    "atrans_pipe_rtt_us": {
+      "value": 372,
+      "unit": "us"
+    },
+    "brk_grow_256k_us": {
+      "value": 17875,
+      "unit": "us"
+    },
+    "brk_grow_mbps": {
+      "value": 14.67,
+      "unit": "MB/s"
+    },
+    "mmap_anon_256k_us": {
+      "value": 17936,
+      "unit": "us"
+    },
+    "mmap_anon_mbps": {
+      "value": 14.61,
+      "unit": "MB/s"
+    },
+    "mmap_file_256k_us": {
+      "value": 57721,
+      "unit": "us"
+    },
+    "fork_small_us": {
+      "value": 2399,
+      "unit": "us"
+    },
+    "fork_512k_us": {
+      "value": 27108,
+      "unit": "us"
+    },
+    "vfork_exec_true_us": {
+      "value": 4672,
+      "unit": "us"
+    },
+    "vfork_exec_lua_us": {
+      "value": 115857,
+      "unit": "us"
+    },
+    "atrans_switch_avg_us": {
+      "value": 82.5,
+      "unit": "us (at 348 MHz)"
+    },
+    "fdpic_pipe_rtt_us": {
+      "value": 84.4,
+      "unit": "us"
+    },
+    "ash_loop_2000_ms": {
+      "value": 880,
+      "unit": "ms"
+    },
+    "ash_xip_hit_pct": {
+      "value": 94.1,
+      "unit": "%"
+    },
+    "pipe_30x_echo_cat_ms": {
+      "value": 364,
+      "unit": "ms"
+    },
+    "seq3000_sed_grep_ms": {
+      "value": 415,
+      "unit": "ms"
+    },
+    "xip_md5_micropython_ms": {
+      "value": 148,
+      "unit": "ms"
+    },
+    "md5_512k_ms": {
+      "value": 180,
+      "unit": "ms"
+    },
+    "lua_compute_ms": {
+      "value": 401,
+      "unit": "ms"
+    },
+    "sd_write_4m_ms": {
+      "value": 2516,
+      "unit": "ms"
+    },
+    "sd_read_4m_ms": {
+      "value": 1071,
+      "unit": "ms"
+    },
+    "sd_write_mbps": {
+      "value": 1.67,
+      "unit": "MB/s"
+    },
+    "sd_read_mbps": {
+      "value": 3.92,
+      "unit": "MB/s"
+    },
+    "sd_read_slot_waits": {
+      "value": 750,
+      "unit": "waits"
+    },
+    "sd_crc_mismatch": {
+      "value": 0,
+      "unit": "errors"
+    }
+  }
+}
