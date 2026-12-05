@@ -39,8 +39,10 @@
 
 #define QMI_ATRANS4	((void __iomem *)0x400d0044)
 #define QMI_ATRANS7	((void __iomem *)0x400d0050)
+#define XIP_CACHED	0x10000000UL	/* the cached alias the maintenance window mirrors */
 #define XIP_MAINT	0x18000000UL
 #define XIP_SETWAY_HI	0x03ffc000UL	/* docs/qmi-atrans.md: set/way clean rewrites the tag */
+#define XIP_OP_INVAL_ADDR 2		/* maintenance op (address bits 2:0) */
 #define XIP_CACHE	(16 * 1024)
 #define XIP_LINE	8
 #define PSRAM_NOTRANS	0x1d000000UL	/* uncached, untranslated alias */
