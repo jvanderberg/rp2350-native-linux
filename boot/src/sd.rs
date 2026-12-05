@@ -147,13 +147,18 @@ const BLOCK_TIMEOUT_US: u64 = 100_000;
 static FF: u8 = 0xff;
 static mut SINK: u8 = 0;
 /// A block for the card goes out through here, a piece at a time, copied
-/// out of Linux's buffer (PSRAM, see `FF`) by core 1 before the DMA sends
-/// it. A piece, not a block: core 1's RAM has no 512 bytes to spare.
-static mut TX_PIECE: [u8; TX_PIECE_LEN] = [0; TX_PIECE_LEN];
+/// out of Linux's buffer (PSRAM, see `FF`) by core 1 into one half while
+/// the DMA sends the other (`send_block`). Pieces, not a block: core 1's
+/// RAM has no 512 bytes to spare.
+static mut TX_PIECES: [u8; 2 * TX_PIECE_LEN] = [0; 2 * TX_PIECE_LEN];
 const TX_PIECE_LEN: usize = 128;
 
 /// A read slot holds one data block.
 const RD_SLOT_LEN: usize = 512;
+
+/// SRAM (SRAM0-9), which the DMA reads and writes coherently with the CPUs.
+const SRAM_START: u32 = 0x2000_0000;
+const SRAM_END: u32 = 0x2008_2000;
 
 /// Linux's RAM: the only place request buffers may be.
 const RAM_START: u32 = 0x1140_0000;
@@ -487,23 +492,43 @@ impl BoardSd {
         self.wait_idle();
     }
 
+    /// Empty the RX FIFO.
+    #[inline(always)]
+    fn drain_rx(&self) {
+        while self.rx_has() {
+            let _ = self.get();
+        }
+    }
+
     /// `n` bytes by DMA: from `tx` (or 0xFF bytes), into `rx` (or nowhere);
     /// returns the CRC-16 of the bytes sent (`sniff_tx`) or received.
     /// Both buffers must be in memory the DMA reads or writes coherently
     /// with the CPUs: SRAM, or (read only) PSRAM through the XIP cache.
-    /// `seed`: the sniffer's CRC starts again (else it runs on from the
-    /// last transfer, for a block sent in pieces).
     fn dma_block(
         &self,
         tx: Option<*const u8>,
         rx: Option<*mut u8>,
         n: usize,
         sniff_tx: bool,
-        seed: bool,
     ) -> u16 {
-        while self.rx_has() {
-            let _ = self.get();
-        }
+        self.drain_rx();
+        self.dma_start(tx, rx, n, sniff_tx, true);
+        self.dma_wait();
+        self.dma_end()
+    }
+
+    /// Start `n` bytes by DMA (as `dma_block`), with the RX FIFO empty;
+    /// `dma_wait` waits for them. `seed`: the sniffer's CRC starts again
+    /// (else it runs on from the last transfer, for a block sent in pieces).
+    #[inline(always)]
+    fn dma_start(
+        &self,
+        tx: Option<*const u8>,
+        rx: Option<*mut u8>,
+        n: usize,
+        sniff_tx: bool,
+        seed: bool,
+    ) {
         let (txr, rxr) = (self.tx_reg(), self.rx_reg());
         let (dreq_tx, dreq_rx) = match self.engine {
             Engine::Spi { block, .. } => (DREQ_SPI_TX[block], DREQ_SPI_RX[block]),
@@ -511,44 +536,55 @@ impl BoardSd {
         };
         // the bus's FIFO registers, the DMA's TX_CH and RX_CH and the
         // sniffer (ours); the buffers are the caller's
-        let crc = {
-            if seed {
-                wr(DMA_SNIFF_DATA, 0);
+        if seed {
+            wr(DMA_SNIFF_DATA, 0);
+        }
+        wr(
+            DMA_SNIFF_CTRL,
+            sniff_ctrl(if sniff_tx { TX_CH } else { RX_CH }),
+        );
+        let sink = core::ptr::addr_of_mut!(SINK);
+        wr(dma_ch(RX_CH, CH_READ_ADDR), rxr as u32);
+        wr(dma_ch(RX_CH, CH_WRITE_ADDR), rx.unwrap_or(sink) as u32);
+        wr(dma_ch(RX_CH, CH_TRANS_COUNT), n as u32);
+        wr(dma_ch(TX_CH, CH_READ_ADDR), tx.unwrap_or(&FF) as u32);
+        wr(dma_ch(TX_CH, CH_WRITE_ADDR), txr as u32);
+        wr(dma_ch(TX_CH, CH_TRANS_COUNT), n as u32);
+        // (and whatever the caller put in `tx` before this)
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        // RX first, so nothing the bus receives is missed
+        wr(
+            dma_ch(RX_CH, CH_CTRL_TRIG),
+            dma_ctrl(RX_CH, dreq_rx, false, rx.is_some(), !sniff_tx),
+        );
+        wr(
+            dma_ch(TX_CH, CH_CTRL_TRIG),
+            dma_ctrl(TX_CH, dreq_tx, tx.is_some(), false, sniff_tx),
+        );
+    }
+
+    /// Wait for what `dma_start` started: both channels done, or (the card
+    /// stopped answering, `BLOCK_TIMEOUT_US`) both aborted, which may leave
+    /// bytes in the RX FIFO.
+    #[inline(always)]
+    fn dma_wait(&self) {
+        let t0 = io::now_us();
+        while rd(dma_ch(RX_CH, CH_CTRL_TRIG)) & DMA_BUSY != 0
+            || rd(dma_ch(TX_CH, CH_CTRL_TRIG)) & DMA_BUSY != 0
+        {
+            if io::now_us() - t0 > BLOCK_TIMEOUT_US {
+                wr(DMA_CHAN_ABORT, 1 << TX_CH | 1 << RX_CH);
+                while rd(DMA_CHAN_ABORT) & (1 << TX_CH | 1 << RX_CH) != 0 {}
+                break;
             }
-            wr(
-                DMA_SNIFF_CTRL,
-                sniff_ctrl(if sniff_tx { TX_CH } else { RX_CH }),
-            );
-            let sink = core::ptr::addr_of_mut!(SINK);
-            wr(dma_ch(RX_CH, CH_READ_ADDR), rxr as u32);
-            wr(dma_ch(RX_CH, CH_WRITE_ADDR), rx.unwrap_or(sink) as u32);
-            wr(dma_ch(RX_CH, CH_TRANS_COUNT), n as u32);
-            wr(dma_ch(TX_CH, CH_READ_ADDR), tx.unwrap_or(&FF) as u32);
-            wr(dma_ch(TX_CH, CH_WRITE_ADDR), txr as u32);
-            wr(dma_ch(TX_CH, CH_TRANS_COUNT), n as u32);
-            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-            // RX first, so nothing the bus receives is missed
-            wr(
-                dma_ch(RX_CH, CH_CTRL_TRIG),
-                dma_ctrl(RX_CH, dreq_rx, false, rx.is_some(), !sniff_tx),
-            );
-            wr(
-                dma_ch(TX_CH, CH_CTRL_TRIG),
-                dma_ctrl(TX_CH, dreq_tx, tx.is_some(), false, sniff_tx),
-            );
-            let t0 = io::now_us();
-            while rd(dma_ch(RX_CH, CH_CTRL_TRIG)) & DMA_BUSY != 0
-                || rd(dma_ch(TX_CH, CH_CTRL_TRIG)) & DMA_BUSY != 0
-            {
-                if io::now_us() - t0 > BLOCK_TIMEOUT_US {
-                    wr(DMA_CHAN_ABORT, 1 << TX_CH | 1 << RX_CH);
-                    while rd(DMA_CHAN_ABORT) & (1 << TX_CH | 1 << RX_CH) != 0 {}
-                    break;
-                }
-            }
-            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
-            rd(DMA_SNIFF_DATA) as u16
-        };
+        }
+        core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+    }
+
+    /// The sniffer's CRC of the transfers since the seed; the sniffer off
+    /// and the bus idle.
+    fn dma_end(&self) -> u16 {
+        let crc = rd(DMA_SNIFF_DATA) as u16;
         wr(DMA_SNIFF_CTRL, 0);
         self.wait_idle();
         crc
@@ -719,16 +755,29 @@ impl sdcard::SdBus for BoardSd {
         // Out of Linux's buffer (PSRAM) into SRAM first, so the DMA reads
         // no PSRAM (see `FF`). The CRC is the copy's, the sniffer's as the
         // DMA sends it: Linux may write the buffer meanwhile (a process
-        // woken while it is swapped out), and the CRC is of what the card got.
+        // woken while it is swapped out), and the CRC is of what the card
+        // got. Each piece is copied while the DMA sends the one before
+        // (the sniffer's CRC runs on from piece to piece), so the card's
+        // clock barely stops between them.
         let t0 = xfer_start(blk.len());
-        let mut crc = 0;
+        let half = |k: usize| {
+            // SAFETY: inside core 1's own TX_PIECES (k is 0 or 1)
+            unsafe { (core::ptr::addr_of_mut!(TX_PIECES) as *mut u8).add(k * TX_PIECE_LEN) }
+        };
         for (i, piece) in blk.chunks(TX_PIECE_LEN).enumerate() {
-            // SAFETY: core 1's own buffer; the DMA is done with the last piece.
-            let tx = unsafe { &mut *core::ptr::addr_of_mut!(TX_PIECE) };
-            tx[..piece.len()].copy_from_slice(piece);
-            // the sniffer's CRC runs on from piece to piece
-            crc = self.dma_block(Some(tx.as_ptr()), None, piece.len(), true, i == 0);
+            let dst = half(i % 2);
+            // SAFETY: a half the DMA is done with (the last transfer read
+            // the other one; the one before that has been waited for), a
+            // piece at most TX_PIECE_LEN long
+            unsafe { core::ptr::copy_nonoverlapping(piece.as_ptr(), dst, piece.len()) };
+            if i > 0 {
+                self.dma_wait();
+            }
+            self.drain_rx();
+            self.dma_start(Some(dst), None, piece.len(), true, i == 0);
         }
+        self.dma_wait();
+        let crc = self.dma_end();
         xfer_end(t0);
         crc
     }
@@ -742,14 +791,22 @@ impl sdcard::SdBus for BoardSd {
         // only core 0 dirtying PSRAM lines, that flush can't lose anything.
         // Linux copies each block out of its slot (rp2350-sd.c).
         if !self.slot_block(buf) {
-            // the card's registers and status, into core 1's own buffers;
-            // or a kernel without the slots (BLK_RD_ON 0): straight in
+            // the card's registers and status, into core 1's own buffers
+            // (and setup's, on core 0): in SRAM, which the DMA may write;
+            // a kernel without the slots (BLK_RD_ON 0): straight into its
+            // buffer, by core 1 (see `FF`)
+            let p = buf.as_mut_ptr();
+            if (SRAM_START..SRAM_END).contains(&(p as u32)) {
+                return self.dma_block(None, Some(p), buf.len(), false);
+            }
             self.recv(buf);
             return crc16(buf);
         }
         // a slot Linux has copied (the card waits meanwhile: no clock)
         if self.rd_filled.wrapping_sub(rd(BLK_RD_COPIED)) >= BLK_RD_SLOTS as u32 {
             wr(DBG_SD_SLOT_WAITS, rd(DBG_SD_SLOT_WAITS).wrapping_add(1));
+            // (rung already, unless Linux asked for more than there are slots)
+            io::ring_other(BELL_BLK);
             while self.rd_filled.wrapping_sub(rd(BLK_RD_COPIED)) >= BLK_RD_SLOTS as u32 {
                 // Linux writes flash with interrupts off, and waits for
                 // core 1 to park: it can't copy until then
@@ -760,7 +817,7 @@ impl sdcard::SdBus for BoardSd {
         }
         let slot = BLK_RD_SLOT + RD_SLOT_LEN * (self.rd_filled as usize % BLK_RD_SLOTS);
         let t0 = xfer_start(RD_SLOT_LEN);
-        let crc = self.dma_block(None, Some(slot as *mut u8), RD_SLOT_LEN, false, true);
+        let crc = self.dma_block(None, Some(slot as *mut u8), RD_SLOT_LEN, false);
         xfer_end(t0);
         self.rd_crc = crc;
         crc
@@ -778,7 +835,13 @@ impl sdcard::SdBus for BoardSd {
         self.rd_filled = self.rd_filled.wrapping_add(1);
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         wr(BLK_RD_FILLED, self.rd_filled);
-        io::ring_other(BELL_BLK);
+        // Linux copies the blocks waiting when rung, and those that come
+        // meanwhile: a ring every `BLK_RD_BATCH` blocks spares it
+        // interrupts; the request's end (`BLK_DONE`) rings for the rest
+        let batch = rd(BLK_RD_BATCH).clamp(1, BLK_RD_SLOTS as u32);
+        if self.rd_filled.wrapping_sub(rd(BLK_RD_COPIED)) >= batch {
+            io::ring_other(BELL_BLK);
+        }
     }
     fn recv(&mut self, rx: &mut [u8]) {
         let t0 = xfer_start(rx.len());
