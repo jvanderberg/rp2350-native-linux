@@ -320,6 +320,8 @@ static long slots_get(unsigned long n)
 
 static void slot_free(u32 slot)
 {
+	if (WARN_ON_ONCE(!sw.map))
+		return;		/* (swapoff frees every kept copy first) */
 	bitmap_clear(sw.map, slot, 1);
 	sw.used--;
 }
@@ -380,14 +382,20 @@ static unsigned long keep_drop(struct mm_struct *except)
 	for_each_process(p) {
 		struct mm_struct *mm;
 
+		struct rp2350_atrans_swap *s;
+		struct rp2350_atrans_mm *a;
+
 		task_lock(p);
 		mm = p->mm;
-		/* resident, or compressed in memory (not reading its slots) */
-		if (mm && mm != except && mm->context.atrans && mm->context.atrans->keep &&
-		    ((mm->context.atrans_kva && !mm->context.atrans->swap) ||
-		     (mm->context.atrans->swap && mm->context.atrans->swap->zkva &&
-		      mm->context.atrans->swap->state == SW_SWAPPED)))
-			keep_free(mm->context.atrans);
+		a = mm && mm != except ? mm->context.atrans : NULL;
+		s = a ? a->swap : NULL;
+		/* resident (LOAD too: swapoff brought it back, its own hook
+		 * hasn't run yet), or compressed in memory: not reading or
+		 * writing its slots */
+		if (a && a->keep &&
+		    ((mm->context.atrans_kva && (!s || s->state == SW_LOAD)) ||
+		     (s && s->zkva && s->state == SW_SWAPPED)))
+			keep_free(a);
 		task_unlock(p);
 	}
 	rcu_read_unlock();

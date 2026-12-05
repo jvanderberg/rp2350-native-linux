@@ -106,19 +106,23 @@ slots back.
   reclaim could pick the forking process while it slept in `block_alloc`.
   An SD swap-out is usually cancelled when the process wakes, but a
   compressed one commits at once, and `fork` then copied from an empty
-  window, a kernel BusFault the soak found.) Growth and fork also hold the
-  mmap lock, which the swapper only ever trylocks. A process blocked while it
-  holds its own mmap lock is skipped for the same reason.
-- **Never chosen either:** a process with a task inside a bio submission
-  (`current->bio_list` set), or holding a block plug. One example is a task
-  preempted at the `cond_resched()` in `mtd_queue_rq` while reading the
-  root filesystem. Its swap-in would run from there, and the block layer
-  would only queue the swap reads on that task's `bio_list`, behind the
-  submission it hasn't finished. They would never be issued, and the task
-  would wait on them for ever while holding `swap_lock`, so every other
-  swap-in, swap-out and pool lend would block behind it. As a safety net,
-  the hook kills a process that tries to swap in from inside a submission
-  anyway, with a warning, instead of hanging.
+  window, a kernel BusFault the soak found.) Fork sets it from the moment
+  it checks that the parent is resident until the copy is made, since
+  `dup_mmap` has let go of the mmap lock by then. Growth holds the mmap
+  lock throughout, which the swapper only ever trylocks. A process blocked
+  while it holds its own mmap lock is skipped for the same reason.
+- **A new task** of an ATRANS process (fork, a thread, vfork) starts with
+  `TIF_NOTIFY_RESUME` set. Its process may be swapped out while `clone`
+  sleeps, before the new task is on the thread list where swap-out would
+  flag it, so it checks on its first way to user mode.
+- **A task inside a bio submission is fine.** One preempted at the
+  `cond_resched()` in `mtd_queue_rq`, reading the root filesystem, swaps in
+  only when it touches user memory or returns to user mode, never from
+  inside the submission. (A swap-in from there would queue its reads on the
+  task's own `bio_list`, behind the submission it hasn't finished, and wait
+  on them for ever while holding `swap_lock`.) As a safety net, the swap-in
+  kills a process that tries it from inside a submission anyway, with a
+  warning, instead of hanging.
 - **Not retried at once:** a process whose swap-out was just cancelled (it
   woke during the write) isn't tried again by the shrinker or the background
   worker for 2 s. It is awake, so a second write would be cancelled too.
@@ -346,6 +350,14 @@ shrinker (from kswapd) or unloaded by a cancelled background swap-out.
   block size is 0.
 - Signals are delivered by the process itself, after it has come back on
   its way to user mode.
+- **Futex ops** run with page faults disabled, where a swap-in can't
+  sleep, so on a swapped-out process they fail. Futex then calls
+  `fault_in_user_writeable()` and retries; on nommu that is a `BUG()`
+  (`fixup_user_fault`), so `apply.sh` makes it swap the process back in
+  instead (`rp2350_atrans_fault_in`). A PI futex waiter swapped out while
+  asleep on the rt_mutex takes this path when it takes the lock over.
+- **Drivers that check the block themselves** under the mmap lock (the
+  HDMI console's present ioctl) swap in first while they hold it.
 - **When swap-in is impossible** (a read error, or no room after about 3 s),
   the process is marked DEAD, its slots are freed, and every task of it gets
   SIGKILL, with a log line. It exits without its memory, and every user
@@ -478,7 +490,9 @@ compressed tier. `swapload 12 300 512` passes on pimo with the card, and
 and no card.
 
 `sigxpsr ipsr` and `sigxpsr arm` (`tests/sigxpsr.c`) check that a signal
-handler rewriting its saved xPSR doesn't wedge the board (next section).
+handler rewriting its saved xPSR doesn't wedge the board, and `sigxpsr
+poke` that a tracer setting it with `PTRACE_POKEUSR` doesn't either (next
+section).
 
 ## Tried and rejected
 
@@ -500,6 +514,8 @@ exception number in it makes the exception return fail (INVPC) and retry,
 about 400,000 times a second, in a non-preemptible kernel: one user program
 wedged the board. `rp2350_atrans_user_regs_ok()` now keeps only the flags,
 IT and GE bits and forces the Thumb bit, and `sigxpsr` tests it.
+`PTRACE_POKEUSR` went round it: stock `put_user_reg()` checks a copy and
+then stored the raw value, so `apply.sh` makes it store the checked copy.
 
 **Lazy swap-in by span.** The idea: bring back only the stack at first,
 fence the rest off with the MPU, and read it in when touched. Any fence has
@@ -539,5 +555,10 @@ end up waiting behind. It was removed.
 - FDPIC processes (PID 1 and the small daemons) can't be swapped: they live
   in ordinary kernel memory, scattered.
 - Pulling the card while processes are swapped out is handled by the code
-  paths for capacity 0 and read errors; it has not been exercised on the
-  board.
+  paths for capacity 0 and read errors. It hasn't been pulled by hand, but
+  once, in the middle of a soak, a read failed and the SD driver took the
+  card for gone (it came back a second later). Those paths did their job:
+  each swapped-out process was killed with a `swap read error` or
+  `swapoff with the device gone` line, nothing came back with wrong data,
+  and `S03sd` turned swap on again when the card returned. Anything
+  swapped out at that moment dies with it, dropbear included.

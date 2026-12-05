@@ -32,6 +32,7 @@ bool rp2350_atrans_access_ok(unsigned long addr, unsigned long size);
 unsigned long rp2350_atrans_task_size_max(void);
 unsigned long rp2350_atrans_stkerr_frame(void);
 unsigned long rp2350_atrans_str_max(unsigned long addr);
+int rp2350_atrans_fault_in(u32 __user *uaddr);	/* futex: fault_in_user_writeable */
 void *rp2350_alloc_exact(size_t size);		/* mm/nommu.c: do_mmap_private */
 /* memory reporting: mm/show_mem.c, fs/proc/rp2350-task.inc, /proc/meminfo */
 unsigned long rp2350_atrans_free_pages(void);	/* free space in the ATRANS pools */

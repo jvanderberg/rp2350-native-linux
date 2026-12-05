@@ -283,8 +283,9 @@ void rp2350_atrans_switch(struct mm_struct *next)
 	local_irq_save(flags);
 	if (!kva) {
 		if (next && next->context.atrans && loaded) {
-			/* swapped out: it swaps in at the end of schedule(),
-			 * before touching the window; show nothing meanwhile */
+			/* swapped out: it swaps in when it first touches
+			 * its memory or returns to user mode; show nothing
+			 * meanwhile */
 			xip_flush_all();
 			atrans_map(0, 0);
 		}
@@ -397,6 +398,23 @@ bool rp2350_atrans_gone(unsigned long addr)
 	return !mm || !mm->context.atrans_kva || addr - ATRANS_WINDOW >= mm->context.atrans_size;
 }
 EXPORT_SYMBOL(rp2350_atrans_gone);
+
+/*
+ * fault_in_user_writeable() (kernel/futex/core.c, patched by apply.sh):
+ * an atomic futex op (pagefault_disable) failed and futex asks to fault
+ * the word in, then retries. Stock nommu has nothing to fault in, and
+ * fixup_user_fault() is a BUG() there. For an ATRANS process it fails when
+ * the process was swapped out while it slept (on a PI futex's rt_mutex,
+ * say): bring it back. 0: retry; -EFAULT: the address is bad.
+ */
+int rp2350_atrans_fault_in(u32 __user *uaddr)
+{
+	struct mm_struct *mm = current->mm;
+
+	if (atrans_self_in(mm, ATRANS_SWIN_UACCESS) || !mm->context.atrans_kva)
+		return -EFAULT;
+	return access_ok(uaddr, sizeof(u32)) && !rp2350_atrans_ro(uaddr) ? 0 : -EFAULT;
+}
 
 /* TASK_SIZE_MAX: strnlen_user() and strncpy_from_user() check
  * access_ok(str, TASK_SIZE_MAX - str), so it is the block's end. */
@@ -758,8 +776,8 @@ static void drop_caches_fn(struct work_struct *w)
 static DECLARE_WORK(drop_work, drop_caches_fn);
 
 /*
- * drop_caches() for a block wanted inside swap code: the swap-in hook runs
- * at the end of schedule(), with whatever locks the task slept holding. A
+ * drop_caches() for a block wanted inside swap code: a swap-in may run
+ * inside a syscall (a user access), with whatever locks the task holds. A
  * task swapped out in umount, remount or sync holds its filesystem's
  * s_umount, which iterate_supers() would wait for, for ever, with swap_lock
  * held. So only the slab caches here (their shrinkers only trylock
@@ -1614,14 +1632,25 @@ int rp2350_atrans_dup(struct mm_struct *oldmm, struct mm_struct *mm)
 	mm->total_vm = 0;
 	if (oldmm != current->mm)
 		return -EINVAL;
-	/* swapped out while fork slept (allocating, or for the mmap lock) */
+	/* swapped out while fork slept (allocating, or for the mmap lock,
+	 * which dup_mmap has let go of by now) */
 	if (atrans_self_in(oldmm, ATRANS_SWIN_LOCKED))
 		return -ENOMEM;
 	if (!oldmm->context.atrans_kva)
 		return -EINVAL;
+	/*
+	 * From here on the parent copies from its window, and anything that
+	 * sleeps (kmemdup's reclaim too) would let another task's reclaim
+	 * swap it out: a compressed swap-out commits at once, and copy_used
+	 * would read an empty window. So not a victim until the copy is made
+	 * (the pool may move its block meanwhile: that repoints the window).
+	 */
+	prev = alloc_begin();
 	a = kmemdup(oldmm->context.atrans, sizeof(*a), GFP_KERNEL);
-	if (!a)
+	if (!a) {
+		alloc_end(prev);
 		return -ENOMEM;
+	}
 	/*
 	 * Not the parent's swap record: a parent that woke during its own
 	 * swap-out (CANCEL) runs, and may fork, while the write is still in
@@ -1638,12 +1667,11 @@ int rp2350_atrans_dup(struct mm_struct *oldmm, struct mm_struct *mm)
 	mm->context.atrans = a;			/* exit_mmap frees it on failure */
 	used = used_top(oldmm) - ATRANS_WINDOW;
 	size = min(oldmm->context.atrans_size, PAGE_ALIGN(used + ATRANS_SLACK));
-	prev = alloc_begin();		/* the pool may move the parent meanwhile */
 	kva = block_alloc(size);
 	if (!kva && size > used)
 		kva = block_alloc(size = used);
-	alloc_end(prev);
 	if (!kva) {
+		alloc_end(prev);
 		pr_info_ratelimited("rp2350-atrans: %s[%d] fork: no %lu KiB block\n",
 				    current->comm, task_pid_nr(current), size >> 10);
 		return -ENOMEM;
@@ -1651,6 +1679,7 @@ int rp2350_atrans_dup(struct mm_struct *oldmm, struct mm_struct *mm)
 	ensure_loaded(oldmm);
 	c0 = cycles();
 	n = copy_used(oldmm, kva, current_pt_regs()->ARM_sp);
+	alloc_end(prev);
 	set_block(mm, kva, size);
 	c = cycles() - c0;
 	st.forks++;
