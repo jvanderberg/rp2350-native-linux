@@ -76,18 +76,14 @@ controller (or, for SD pins off the SPI order, a PIO0 state machine). The remain
 
 3. A fresh board opens setup. Press Ctrl-L to redraw a blank screen.
    Check the pins, use **Find and test the PSRAM** to identify its chip
-   select and check it (on a 16 MiB chip, then set **PSRAM past 8 MiB**), and enter your Wi-Fi credentials. Choose **Save and boot**,
-   then log in on the console as `root` with an empty password.
-4. On first install, initialize persistent storage for `/home`, which
-   includes `/root`. Until then, home directories live in RAM. Run the
-   first command below and confirm that `mtd3` is named `"home"` before
-   running the erase command. It destroys any contents of that partition.
-
-   ```sh
-   grep home /proc/mtd
-   flash_eraseall -j /dev/mtd3
-   reboot
-   ```
+   select and check it (on a 16 MiB chip, then set **PSRAM past 8 MiB**), and enter your Wi-Fi credentials.
+4. On first install, check the **Home (/home)** line. Until `/home` holds
+   jffs2, home directories (`/root` among them) live in RAM and are lost
+   at reboot. If the line doesn't say `jffs2`, choose **Initialize /home**.
+   It erases the 1 MiB `/home` region and asks for `y` first if the region
+   holds anything.
+5. Choose **Save and boot**, then log in on the console as `root` with an
+   empty password.
 
 For firmware updates, repeat step 1. The UF2 preserves both the home
 partition and the saved board settings. To revisit setup, run
@@ -200,7 +196,7 @@ the static link. The Vim extra sets this variable for its own build.
 | Address | Contents |
 |---|---|
 | 0x10000000 | Boot stub (`nativeboot`) |
-| 0x10100000 | `/home`: jffs2, 1 MiB (mtd3). Kept across reboots; never formatted or erased by `load.sh` or at boot |
+| 0x10100000 | `/home`: jffs2, 1 MiB (mtd3). Kept across reboots; formatted only by setup's **Initialize /home** (or `flash_eraseall -j` in Linux), never by `load.sh` or at boot |
 | 0x10200000 | xip romfs, at most 2016 KiB (mtd2): shared libraries and large read-only files, run in place and bound over the root filesystem at boot |
 | 0x103F8000 | Device tree |
 | 0x103FF000 | Board config (written only by the boot stub's setup screen; read-only to Linux) |

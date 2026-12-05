@@ -59,6 +59,16 @@ writes it: Linux's flash routine refuses that sector.
 | USB port (Linux) | the console, or a host for keyboards (only with the display on) |
 | Setup countdown | 0–60 s, 10 by default |
 
+Setup's **Home (/home)** line isn't part of the config. It shows what the
+1 MiB `/home` flash region holds: `jffs2`, which Linux mounts, so `/home`
+and `/root` are kept across reboots; `erased`; or `other data` (another
+firmware's files or code). Only `jffs2` is mounted: otherwise `/home` is in
+RAM. **Initialize /home** (or Enter on the line) erases the region and
+writes a jffs2 cleanmarker at the start of each 16 KiB erase block, as
+`flash_eraseall -j` does: an empty jffs2. It asks for `y` first unless the
+region is already erased. A full erase takes about 12 seconds. Firmware
+updates don't touch the region.
+
 The sector has space reserved for options to come; it is zero now and
 covered by the CRC.
 
@@ -84,7 +94,7 @@ spread over the card, and a 1 KiB request at each run's end rewritten
 with what it held and read back; it reports failed tries, and a card that
 fell back from an overclock; pins the radio or the PSRAM has are
 refused) and the radio (it powers the chip and reads its bus test word,
-0xFEEDBEAD), save and boot, boot the saved settings (dropping what was
+0xFEEDBEAD), initialize `/home` (above), save and boot, boot the saved settings (dropping what was
 changed on the screen), and restore the defaults (the board's). Saving checks the config first:
 no pin used twice, the SD pins on one SPI block, a passphrase of 8 to 63
 characters. A new CPU speed takes a reboot, which skips the countdown.
@@ -417,7 +427,8 @@ read slot, core 1 still answers the park request.
 
 - It writes only `/home` (0x10100000–0x101FFFFF) and a scratch region
   (0x10FF0000–0x10FFFFFF). The board config sector is written only by
-  the stub's setup screen, before Linux runs.
+  the stub's setup screen, before Linux runs. Setup also uses the routine
+  to initialize `/home`.
 - A 4 KiB erase stalls the whole system for about 45 ms. The `stats` file
   in the flash device's sysfs directory has the longest stall.
 
@@ -436,7 +447,7 @@ The kernel mounts the squashfs (`root=/dev/mtdblock1`) and runs
    binds it over `/bin/busybox`, if it fits ([memory.md](memory.md)).
 4. Mounts `/home`, but only if the flash region already holds jffs2 (it
    looks for a node's magic). It never formats or erases it; without jffs2,
-   `/home` is in RAM.
+   `/home` is in RAM until setup's **Initialize /home** makes one.
 5. Binds `/home/root` over `/root`.
 6. Writes `/proc/rp2350/boot_ok` (the boot got this far: see "Failed
    boots" above).

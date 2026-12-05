@@ -22,6 +22,11 @@
 //!
 //! The display's mode sets the CPU speed (`glass::mode`): choosing a mode
 //! sets it, and the CPU speed line can't change while the display is on.
+//!
+//! The Home line shows what the /home flash region holds (`flash::home`):
+//! jffs2, which Linux mounts, or nothing it mounts, so /home is in RAM. Its
+//! action (Enter on the line, or Initialize /home) makes it an empty jffs2
+//! (`flash::format_home`), after a y if there is anything to lose.
 
 use core::fmt::Write as _;
 
@@ -75,15 +80,17 @@ enum Row {
     HdmiPins,
     Usb,
     Countdown,
+    Home,
     FindPsram,
     TestSd,
     TestRadio,
+    InitHome,
     SaveBoot,
     BootSaved,
     Defaults,
 }
 
-const ROWS: [Row; 24] = [
+const ROWS: [Row; 26] = [
     Row::Board,
     Row::Name,
     Row::Cpu,
@@ -102,9 +109,11 @@ const ROWS: [Row; 24] = [
     Row::HdmiPins,
     Row::Usb,
     Row::Countdown,
+    Row::Home,
     Row::FindPsram,
     Row::TestSd,
     Row::TestRadio,
+    Row::InitHome,
     Row::SaveBoot,
     Row::BootSaved,
     Row::Defaults,
@@ -176,6 +185,9 @@ struct State {
     edit: Option<Edit>,
     pick: Option<Pick>,
     status: Line,
+    /// What the /home flash holds (read when setup opens and after an
+    /// initialize).
+    home: flash::Home,
     dtr: bool,
     /// The last byte was a CR (a terminal may send CR LF for Enter).
     cr: bool,
@@ -415,6 +427,13 @@ fn value(st: &State, row: Row, l: &mut Line) {
                 let _ = write!(l, " (no countdown: 'reboot config' opens setup)");
             }
         }
+        Row::Home => {
+            let _ = l.write_str(match st.home {
+                flash::Home::Jffs2 => "jffs2: kept across reboots",
+                flash::Home::Erased => "erased: in RAM until initialized",
+                flash::Home::Other => "other data, not jffs2: in RAM until initialized",
+            });
+        }
         _ => {}
     }
 }
@@ -652,9 +671,11 @@ fn label(row: Row) -> &'static str {
         Row::HdmiPins => "HDMI pins",
         Row::Usb => "USB port (Linux)",
         Row::Countdown => "Setup countdown",
+        Row::Home => "Home (/home)",
         Row::FindPsram => "Find and test the PSRAM",
         Row::TestSd => "Test the SD card",
         Row::TestRadio => "Test the Wi-Fi radio",
+        Row::InitHome => "Initialize /home (erases it)",
         Row::SaveBoot => "Save and boot",
         Row::BootSaved => "Boot the saved settings",
         Row::Defaults => "Restore the defaults",
@@ -667,6 +688,7 @@ fn is_action(row: Row) -> bool {
         Row::FindPsram
             | Row::TestSd
             | Row::TestRadio
+            | Row::InitHome
             | Row::SaveBoot
             | Row::BootSaved
             | Row::Defaults
@@ -1319,6 +1341,7 @@ fn action(hw: &mut Hw, st: &mut State, row: Row) -> Option<Config> {
                 );
             }
         }
+        Row::InitHome => init_home(hw, st),
         Row::SaveBoot => {
             if let Err(e) = st.cfg.check() {
                 status(st, format_args!("Not saved: {}.", e));
@@ -1361,6 +1384,47 @@ fn action(hw: &mut Hw, st: &mut State, row: Row) -> Option<Config> {
     None
 }
 
+/// Make /home an empty jffs2, asking first unless it is erased already.
+fn init_home(hw: &mut Hw, st: &mut State) {
+    let ask = match st.home {
+        flash::Home::Erased => None,
+        flash::Home::Jffs2 => Some("files, /root, SSH host keys"),
+        flash::Home::Other => Some("data that isn't jffs2"),
+    };
+    if let Some(what) = ask {
+        status(
+            st,
+            format_args!("Erase /home ({})? y erases it, other keys cancel.", what),
+        );
+        draw_status(st);
+        if !matches!(read_key(hw, st), Key::Char(b'y' | b'Y')) {
+            status(st, format_args!("/home left as it was."));
+            return;
+        }
+    }
+    let mut shown = u32::MAX;
+    let r = flash::format_home(|done, of| {
+        let pct = done * 100 / of;
+        if pct != shown {
+            shown = pct;
+            status(st, format_args!("Initializing /home: {}%", pct));
+            draw_status(st);
+        }
+        poll(hw.con);
+    });
+    st.home = flash::home();
+    match r {
+        Ok(()) => status(
+            st,
+            format_args!("/home is an empty jffs2: Linux mounts it from the next boot on."),
+        ),
+        Err(e) => status(
+            st,
+            format_args!("Not initialized: the flash write failed ({}).", e),
+        ),
+    }
+}
+
 /// `c` with the network and the system name of `from`.
 fn with_own(mut c: Config, from: &Config) -> Config {
     c.name = from.name;
@@ -1386,6 +1450,7 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: &mut Option<Config>, why: Why) -> Co
         edit: None,
         pick: None,
         status: Line::new(),
+        home: flash::home(),
         dtr: console::terminal_open(),
         cr: false,
     };
@@ -1516,6 +1581,11 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: &mut Option<Config>, why: Why) -> Co
             Key::Down => st.sel = (st.sel + 1) % ROWS.len(),
             Key::Left => step(&mut st, row, -1),
             Key::Right | Key::Char(b' ') => step(&mut st, row, 1),
+            Key::Enter if row == Row::Home => {
+                init_home(hw, &mut st);
+                draw(hw, &st);
+                continue;
+            }
             Key::Enter if is_action(row) => {
                 if let Some(c) = action(hw, &mut st, row) {
                     break c;

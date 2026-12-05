@@ -170,7 +170,8 @@ mtd sram-text; s=$m
 # /home: jffs2 on the flash region at 0x10100000 (the MTD device "home",
 # rp2350-flash.c), kept across reboots; /root lives in it as /home/root.
 # It is mounted only if it already holds jffs2 (an erase block that starts
-# with a node's magic, 0x1985): this script never formats or erases it.
+# with a node's magic, 0x1985): this script never formats or erases it
+# (setup's Initialize /home does, boot/src/flash.rs's format_home).
 mark home
 mtd home; home=$m
 [ -n "$home" ] && home=/dev/$home
@@ -187,7 +188,7 @@ if [ -n "$home" ] && [ -e "$home" ]; then
   if [ $ok = 1 ]; then
     mount -t jffs2 -o noatime "${home#/dev/}" home || ok=0
   else
-    echo "overlay-init: no jffs2 in the /home flash; not touching it"
+    echo "overlay-init: no jffs2 in the /home flash; not touching it (setup's Initialize /home makes one)"
   fi
 fi
 if [ $ok = 1 ]; then
