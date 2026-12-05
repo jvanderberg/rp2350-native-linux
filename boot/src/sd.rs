@@ -805,6 +805,8 @@ impl sdcard::SdBus for BoardSd {
         // a slot Linux has copied (the card waits meanwhile: no clock)
         if self.rd_filled.wrapping_sub(rd(BLK_RD_COPIED)) >= BLK_RD_SLOTS as u32 {
             wr(DBG_SD_SLOT_WAITS, rd(DBG_SD_SLOT_WAITS).wrapping_add(1));
+            // (rung already, unless Linux asked for more than there are slots)
+            io::ring_other(BELL_BLK);
             while self.rd_filled.wrapping_sub(rd(BLK_RD_COPIED)) >= BLK_RD_SLOTS as u32 {
                 // Linux writes flash with interrupts off, and waits for
                 // core 1 to park: it can't copy until then
@@ -833,7 +835,13 @@ impl sdcard::SdBus for BoardSd {
         self.rd_filled = self.rd_filled.wrapping_add(1);
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
         wr(BLK_RD_FILLED, self.rd_filled);
-        io::ring_other(BELL_BLK);
+        // Linux copies the blocks waiting when rung, and those that come
+        // meanwhile: a ring every `BLK_RD_BATCH` blocks spares it
+        // interrupts; the request's end (`BLK_DONE`) rings for the rest
+        let batch = rd(BLK_RD_BATCH).clamp(1, BLK_RD_SLOTS as u32);
+        if self.rd_filled.wrapping_sub(rd(BLK_RD_COPIED)) >= batch {
+            io::ring_other(BELL_BLK);
+        }
     }
     fn recv(&mut self, rx: &mut [u8]) {
         let t0 = xfer_start(rx.len());

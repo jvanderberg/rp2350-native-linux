@@ -19,8 +19,10 @@
  * writing PSRAM, nothing can be. Core 1 has checked each block's CRC16 on
  * the wire; with verify_crc set, each copy is checked against it again
  * (stats: mismatch, which should stay 0), at the cost of a pass over every
- * block in interrupt context. Core 1 rings RPIO_BELL_BLK for each block,
- * when it is done, and when the card changed (the size is 0 while there is
+ * block in interrupt context. The copy goes past the XIP cache (rpsd_put).
+ * Core 1 rings RPIO_BELL_BLK for every rd_batch read blocks (the interrupt
+ * copies all that are waiting, and those that come meanwhile), when it is
+ * done, and when the card changed (the size is 0 while there is
  * none); a change updates the capacity (a uevent) and marks the media
  * changed. Partitions are reread by userspace (S03sd: partprobe).
  */
@@ -32,12 +34,13 @@
 #include <linux/moduleparam.h>
 #include <linux/of.h>
 #include <linux/platform_device.h>
+#include <linux/stringify.h>
 #include <linux/workqueue.h>
 
 #include "rp2350-io.h"
 
 #define RPSD_MINORS	16
-#define RPSD_MAX_BYTES	(64 * 1024)
+#define RPSD_MAX_BYTES	(128 * 1024)
 #define RPSD_QUEUE_DEPTH	2
 
 /* check each read block's copy against its CRC16 (core 1 has checked the
@@ -45,6 +48,27 @@
 static bool verify_crc;
 module_param(verify_crc, bool, 0644);
 MODULE_PARM_DESC(verify_crc, "check each read block copied out against its CRC16");
+
+/* copy read blocks into PSRAM through the uncached alias (rpsd_put) */
+static bool rd_uncached = true;
+module_param(rd_uncached, bool, 0644);
+MODULE_PARM_DESC(rd_uncached, "write read blocks to PSRAM uncached, past the XIP cache");
+
+/* read blocks core 1 lets wait in their slots before it rings (1..slots) */
+static uint rd_batch = 2;
+module_param(rd_batch, uint, 0644);
+MODULE_PARM_DESC(rd_batch, "read blocks per doorbell from core 1 (1-" __stringify(RPIO_BLK_RD_SLOTS) ")");
+
+/* The XIP cache (docs/qmi-atrans.md): 8-byte lines, virtually tagged,
+ * write-back and write-allocate. A write at 0x15xxxxxx goes to the same
+ * PSRAM as one at 0x11xxxxxx (the same translation), past the cache; a
+ * write of 0x18000000 + (address - 0x10000000) + 2 invalidates the line
+ * cached for that address. */
+#define RPSD_XIP_BASE		0x10000000UL
+#define RPSD_XIP_MAINT		0x18000000UL
+#define RPSD_XIP_INVAL_ADDR	2
+#define RPSD_XIP_NOCACHE	0x04000000UL
+#define RPSD_XIP_LINE		8
 
 /* a request's buffers, physically contiguous ones merged (queue_rq) */
 struct rpsd_cmd {
@@ -91,6 +115,7 @@ static void rpsd_start(struct rpsd *s, struct request *rq)
 	}
 	writel(c->op, s->io + RPIO_BLK_OP);
 	writel(c->nseg, s->io + RPIO_BLK_NSEG);
+	writel(clamp_val(READ_ONCE(rd_batch), 1, RPIO_BLK_RD_SLOTS), s->io + RPIO_BLK_RD_BATCH);
 	writel(lower_32_bits(blk_rq_pos(rq)), s->io + RPIO_BLK_SECTOR_LO);
 	writel(upper_32_bits(blk_rq_pos(rq)), s->io + RPIO_BLK_SECTOR_HI);
 	s->cur = rq;
@@ -177,33 +202,60 @@ static bool rpsd_dest_ok(struct rpsd *s, u32 a)
 	return false;
 }
 
-/* Copy out the read blocks core 1 has handed over (s->lock held). */
+/*
+ * A read block from its slot to `a` (in the kernel's RAM). A cached copy
+ * would cost a PSRAM read per 8-byte line (write-allocate fills it first)
+ * and evict 512 bytes of whatever was cached, to be written back later. So
+ * the lines are invalidated (dirty or not, all 512 bytes are about to be
+ * written) and the block goes past the cache, through the uncached alias:
+ * sequential writes from SRAM, nothing for the cache to write back, and
+ * the next cached read gets the new bytes from PSRAM. Only core 0 writes
+ * PSRAM either way, and nothing else here can cache those lines in between
+ * (the interrupt holds core 0; core 1 and the DMA don't read Linux's RAM
+ * during a read).
+ */
+static void rpsd_put(u32 a, const void __iomem *slot)
+{
+	if (!READ_ONCE(rd_uncached) || !IS_ALIGNED(a, RPSD_XIP_LINE)) {
+		memcpy_fromio((void *)a, slot, RPIO_BLK_RD_SLOT_LEN);
+		return;
+	}
+	for (u32 o = 0; o < RPIO_BLK_RD_SLOT_LEN; o += RPSD_XIP_LINE)
+		writeb_relaxed(0, (void __iomem *)(RPSD_XIP_MAINT + (a - RPSD_XIP_BASE) + o +
+						   RPSD_XIP_INVAL_ADDR));
+	mb();
+	memcpy_fromio((void *)(a + RPSD_XIP_NOCACHE), slot, RPIO_BLK_RD_SLOT_LEN);
+}
+
+/* Copy out the read blocks core 1 has handed over (s->lock held), and any
+ * it hands over meanwhile (core 1 rings for every rd_batch blocks). */
 static void rpsd_copy(struct rpsd *s)
 {
 	u32 filled = readl(s->io + RPIO_BLK_RD_FILLED);
 
-	if (filled == s->copied)
-		return;
-	rmb();
-	for (; s->copied != filled; s->copied++) {
-		u32 k = s->copied % RPIO_BLK_RD_SLOTS;
-		u32 a = readl(s->io + RPIO_BLK_RD_DEST + 4 * k);
-		void __iomem *slot = s->io + RPIO_BLK_RD_SLOT + RPIO_BLK_RD_SLOT_LEN * k;
+	while (filled != s->copied) {
+		rmb();
+		for (; s->copied != filled; s->copied++) {
+			u32 k = s->copied % RPIO_BLK_RD_SLOTS;
+			u32 a = readl(s->io + RPIO_BLK_RD_DEST + 4 * k);
+			void __iomem *slot = s->io + RPIO_BLK_RD_SLOT + RPIO_BLK_RD_SLOT_LEN * k;
 
-		if (!rpsd_dest_ok(s, a)) {
-			s->bad_dest++;
-			continue;
+			if (!rpsd_dest_ok(s, a)) {
+				s->bad_dest++;
+				continue;
+			}
+			rpsd_put(a, slot);
+			if (unlikely(READ_ONCE(verify_crc)) &&
+			    crc_itu_t(0, (void *)a, RPIO_BLK_RD_SLOT_LEN) !=
+			    (u16)readl(s->io + RPIO_BLK_RD_CRC + 4 * k)) {
+				s->mismatch++;
+				rpsd_put(a, slot);
+			}
 		}
-		memcpy_fromio((void *)a, slot, RPIO_BLK_RD_SLOT_LEN);
-		if (unlikely(READ_ONCE(verify_crc)) &&
-		    crc_itu_t(0, (void *)a, RPIO_BLK_RD_SLOT_LEN) !=
-		    (u16)readl(s->io + RPIO_BLK_RD_CRC + 4 * k)) {
-			s->mismatch++;
-			memcpy_fromio((void *)a, slot, RPIO_BLK_RD_SLOT_LEN);
-		}
+		mb();
+		writel(s->copied, s->io + RPIO_BLK_RD_COPIED);
+		filled = readl(s->io + RPIO_BLK_RD_FILLED);
 	}
-	mb();
-	writel(s->copied, s->io + RPIO_BLK_RD_COPIED);
 }
 
 static irqreturn_t rpsd_irq(int irq, void *data)

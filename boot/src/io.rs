@@ -140,6 +140,7 @@ pub const BLK_RD: usize = IO + 0x3900;
 pub const BLK_RD_FILLED: usize = BLK_RD; // core 1: blocks handed over
 pub const BLK_RD_COPIED: usize = BLK_RD + 0x04; // Linux: blocks copied out
 pub const BLK_RD_ON: usize = BLK_RD + 0x08; // Linux: 1 = it copies read blocks out
+pub const BLK_RD_BATCH: usize = BLK_RD + 0x0c; // Linux: blocks waiting before a ring (0: 1)
 pub const BLK_RD_DEST: usize = BLK_RD + 0x10; // core 1: [slot] where the block goes
 pub const BLK_RD_CRC: usize = BLK_RD + 0x20; // core 1: [slot] its CRC16
 pub const BLK_RD_SLOT: usize = IO + 0x3a00; // the slots, 512 bytes each
