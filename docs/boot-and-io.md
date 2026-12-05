@@ -54,6 +54,7 @@ writes it: Linux's flash routine refuses that sector.
 | SD card clock | Safe, Slow, Normal (the default), Fast or Super, each shown with the clock it gives at the CPU speed chosen: about 12.5 and 25 MHz (the card's default-speed mode), about 50 MHz (its high-speed mode), then overclocked for a card and wiring that take it ([SD card](#sd-card)) |
 | Wi-Fi radio | WL_ON, DIO, CS, CLK: any pins, with DIO and CLK both in GP0–31 or both in GP16–47 (PIO0 sees 32 at a time; an SD card on PIO0 has to share that window) |
 | Wi-Fi network | name and WPA passphrase (none for an open network) |
+| Root password | none (the default: root logs in without one), or a password typed twice, kept as its SHA-256-crypt hash only ([below](#the-root-password)). Picking a board or restoring the defaults keeps it |
 | Display | off, or an HDMI mode ([HDMI display and USB keyboards](display.md)) |
 | HDMI pins | the + pins of the CK, D0, D1 and D2 pairs in GP12–19 (the DVI Sock's by default; `14 12 16 18` for Adafruit's 22-pin HSTX FPC and its DVI adapter) |
 | USB port (Linux) | the console, or a host for keyboards (only with the display on) |
@@ -72,6 +73,21 @@ updates don't touch the region.
 The sector has space reserved for options to come; it is zero now and
 covered by the CRC.
 
+### The root password
+
+Setup keeps root's password as a SHA-256-crypt hash (`$5$`, 5000 rounds, a
+16-character salt from the times of the keys pressed in setup:
+`boot/rootpw`), never the password itself. The stub hands it to Linux in
+the device tree (`/chosen/rp2350,root-hash`). The kernel takes the property
+out of the live tree and wipes it there, because `/proc/device-tree` is
+readable by everyone, and offers the hash to root alone as
+`/proc/rp2350/root_hash` (`linux/mach-rp2350/board.c`). `overlay-init`
+writes it into root's `/etc/shadow` entry in the overlay. So the console,
+telnet and SSH logins all ask for it, and Dropbear accepts it as well as
+public keys. A `passwd` lasts until reboot, as any change outside `/home`
+does: each boot starts from setup's password. With none set, root's
+password stays empty, as in the image.
+
 **When setup opens.** When the sector holds no valid config (a new board
 starts in setup and waits for a terminal); after two boots in a row that
 didn't reach Linux's init; when Linux asked for it (`reboot config`); when
@@ -81,11 +97,16 @@ images: a network only) isn't a config, but it boots the defaults with that
 network, as before, so a board without a terminal keeps booting; save in
 setup to replace it.
 
-**The screen.** Up and down choose a line, and left and right change its
-value; the screen scrolls when the lines don't all fit. Enter on Board, CPU speed, PSRAM chip select, PSRAM past 8 MiB, Flash/PSRAM clock,
+**The screen.** Setup asks the terminal for its height (the cursor's
+position at the bottom right corner) when it opens, on Ctrl-L and when a
+terminal connects, and takes all of it: one line a row, scrolling only
+on a terminal too short for them all (resize, then Ctrl-L). A terminal
+that doesn't answer is taken as 24 lines. Up and down choose a line, and
+left and right change its value. Enter on Board, CPU speed, PSRAM chip select, PSRAM past 8 MiB, Flash/PSRAM clock,
 SD card clock, Display or USB port opens a list of the choices (up and down, Enter to take one; a choice
-whose pins something else uses says so). On the SD card pins, the Wi-Fi lines, the HDMI pins
-and the countdown, Enter types a value. On an action, it runs it. Esc cancels, and Ctrl-L draws the
+whose pins something else uses says so). On the SD card pins, the Wi-Fi lines, the HDMI pins,
+the network, the root password (shown as stars, and typed twice) and the
+countdown, Enter types a value. On an action, it runs it. Esc cancels, and Ctrl-L draws the
 screen again. The actions find the PSRAM and test it (its chip
 select, its size, and every word written and read back twice, with an
 address-dependent pattern and its complement: a few seconds for 16 MiB), test the SD

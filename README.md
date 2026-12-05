@@ -77,13 +77,15 @@ controller (or, for SD pins off the SPI order, a PIO0 state machine). The remain
 3. A fresh board opens setup. Press Ctrl-L to redraw a blank screen.
    Check the pins, use **Find and test the PSRAM** to identify its chip
    select and check it (on a 16 MiB chip, then set **PSRAM past 8 MiB**), and enter your Wi-Fi credentials.
+   Set a **Root password** too, unless the board stays on a network you
+   trust: without one, the console and telnet let anyone in as root.
 4. On first install, check the **Home (/home)** line. Until `/home` holds
    jffs2, home directories (`/root` among them) live in RAM and are lost
    at reboot. If the line doesn't say `jffs2`, choose **Initialize /home**.
    It erases the 1 MiB `/home` region and asks for `y` first if the region
    holds anything.
-5. Choose **Save and boot**, then log in on the console as `root` with an
-   empty password.
+5. Choose **Save and boot**, then log in on the console as `root` with
+   that password, or with none if you didn't set one.
 
 For firmware updates, repeat step 1. The UF2 preserves both the home
 partition and the saved board settings. To revisit setup, run
@@ -92,11 +94,12 @@ partition and the saved board settings. To revisit setup, run
 ### Connect and compile
 
 From the console, put your SSH public key in `/root/.ssh/authorized_keys`.
-Dropbear accepts public keys only and keeps its host keys in
-`/home/dropbear`. Connect from your host with `ssh root@rp2350.local`.
-If your host lacks mDNS, use the DHCP address shown by
-`ip addr show eth0` on the console. Telnet on port 23 also gives a root
-shell without authentication or encryption. Use it only on a trusted network.
+Dropbear keeps its host keys in `/home/dropbear`. It accepts public keys,
+and root's password once setup has one. Connect from your host with
+`ssh root@rp2350.local`. If your host lacks mDNS, use the DHCP address
+shown by `ip addr show eth0` on the console. Telnet on port 23 also gives
+a root login, without encryption: it asks for root's password, and with
+none set it lets anyone in. Use it only on a trusted network.
 
 Try the native compiler from either shell:
 

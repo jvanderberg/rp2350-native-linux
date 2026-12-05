@@ -26,6 +26,10 @@
 		 * stub fills it in on a chip bigger than 8 MiB, and the ATRANS
 		 * driver makes it its high pool (rp2350-atrans-pool.c) */
 		rp2350,psram-high = <0 0>;
+		/* root's password hash (crypt's $5$...), from the stub's setup,
+		 * or "": none. The kernel takes it out of the tree and offers
+		 * it to root alone (linux/mach-rp2350/board.c) */
+		rp2350,root-hash = "";
 	};
 
 	/* PSRAM through the ATRANS5/6 windows (set up by the boot stub, which

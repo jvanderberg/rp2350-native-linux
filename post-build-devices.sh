@@ -167,6 +167,14 @@ mark "sram text"
 mtd sram-text; s=$m
 [ -n "$s" ] && sramload bin/busybox "/dev/$s" >/dev/null &&
   mount -t romfs -o ro "$s" sram && mount --bind sram/busybox bin/busybox
+# root's password, if setup has one: its hash, which the kernel offers to
+# root alone (/proc/rp2350/root_hash, linux/mach-rp2350/board.c), goes in
+# root's /etc/shadow entry, in the overlay. Without one the image's empty
+# password stays. Every boot starts from setup's: a passwd lasts until
+# reboot, as any change outside /home does.
+h=
+[ -e /proc/rp2350/root_hash ] && read -r h < /proc/rp2350/root_hash
+[ -n "$h" ] && $bb sed -i "s|^root:[^:]*:|root:$h:|" etc/shadow
 # /home: jffs2 on the flash region at 0x10100000 (the MTD device "home",
 # rp2350-flash.c), kept across reboots; /root lives in it as /home/root.
 # It is mounted only if it already holds jffs2 (an erase block that starts

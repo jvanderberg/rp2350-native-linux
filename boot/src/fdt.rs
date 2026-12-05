@@ -30,6 +30,10 @@
 //!
 //! - `/chosen/bootargs` ends with `hostname=` and the system name (the
 //!   config's), which the kernel takes as its hostname before init runs.
+//! - `/chosen/rp2350,root-hash`: root's password hash (`rootpw`), or ""
+//!   for none. The kernel takes it out of the tree, so only root can read
+//!   it (`/proc/rp2350/root_hash`, linux/mach-rp2350/board.c), and
+//!   overlay-init puts it in /etc/shadow.
 //!
 //! `/chosen/rp2350,boot-watchdog` says the kernel feeds the watchdog the
 //! stub starts (linux/mach-rp2350/board.c); `Patched::watchdog` reports it.
@@ -620,6 +624,12 @@ pub fn build(
                         }
                         w.bytes(b" hostname=");
                         w.bytes(c.name());
+                        w.bytes(b"\0");
+                    }),
+                    (b"chosen", b"rp2350,root-hash") => prop(&mut |w| {
+                        if c.root_set() {
+                            w.bytes(&c.root);
+                        }
                         w.bytes(b"\0");
                     }),
                     _ => prop(&mut |w| w.bytes(value)),

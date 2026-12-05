@@ -1,0 +1,9 @@
+[package]
+name = "rootpw"
+version = "0.1.0"
+edition = "2024"
+description = "The root password setup stores: SHA-256-crypt ($5$, 5000 rounds), the hash /etc/shadow takes, without an allocator"
+
+[dependencies]
+sha-crypt = { version = "0.6", default-features = false }
+base64ct = { version = "1.8", default-features = false }

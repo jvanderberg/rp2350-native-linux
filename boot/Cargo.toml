@@ -5,7 +5,7 @@ edition = "2024"
 description = "Boot stub for native nommu Linux on the RP2350's Cortex-M33: core 0 sets up clocks and PSRAM and jumps to the XIP kernel; core 1 is the I/O processor (USB console or keyboard, Wi-Fi, SD card, HDMI text display) and Linux writes flash through its SRAM routine"
 
 [workspace]
-members = ["sdcard", "glass", "usbhost"]
+members = ["sdcard", "glass", "usbhost", "rootpw"]
 
 [dependencies]
 rp235x-hal = { version = "0.4", features = ["rt", "critical-section-impl", "binary-info"] }
@@ -27,6 +27,8 @@ fugit = "0.3"
 sdcard = { path = "sdcard" }
 # the HDMI glass terminal's modes, command lists and renderer (glass/)
 glass = { path = "glass" }
+# the root password's hash (rootpw/): SHA-256-crypt, for /etc/shadow
+rootpw = { path = "rootpw" }
 # the USB host for a keyboard: enumeration, hubs, boot keyboards (usbhost/)
 usbhost = { path = "usbhost" }
 
