@@ -46,7 +46,7 @@ const SPI_FIFO: usize = 8;
 
 // PIO0's SM2, when the pins aren't an SPI block's (`Pio`). SM0 is the
 // radio's (instructions 24-31, wifi.rs), SM1 the display's (0-19,
-// video.rs); the SD card's program is at 20-21. Shared registers are
+// video.rs); the SD card's program is at 20-22. Shared registers are
 // written through their atomic SET and CLR aliases.
 const PIO0: usize = 0x5020_0000;
 const PIO_CTRL: usize = PIO0;
@@ -75,13 +75,21 @@ const FDEBUG_TXSTALL: u32 = 1 << (24 + SM);
 const PIO_FIFO: usize = 4;
 /// Where the program sits, and its last instruction.
 const PROG_AT: u32 = 20;
-const PROG_TOP: u32 = PROG_AT + 1;
+const PROG_TOP: u32 = PROG_AT + 2;
 /// SHIFTCTRL: bytes, MSB first, both ways, autopull and autopush.
 const SHIFT_BYTES: u32 = 1 << 16 | 1 << 17 | 8 << 20 | 8 << 25;
 const FJOIN_RX: u32 = 1 << 31;
 /// A bit's half takes up to this many PIO cycles (the delay field holds
 /// 15 with one side-set bit; see `Pio::program`).
 const HALF_MAX: u32 = 16;
+/// SCK low or high lasts at least this long, in ps, whatever the dividers
+/// allow: the card asks for 7 ns at 50 MHz, and 5.75 ns (87 MHz at
+/// 348 MHz) has run on both test boards.
+const PHASE_MIN_PS: u64 = 5_500;
+/// Above this rate PIO0 reads MISO a cycle after SCK rises: on the Pico
+/// LiPo 2 XL W, reading as it rises works at 67.2 MHz (14.9 ns a bit) and
+/// fails at 84 (11.9 ns), under the card's output delay plus the pads'.
+const LATE_HZ: u32 = 70_000_000;
 /// DREQs: PIO0 SM2's TX, RX.
 const DREQ_PIO_TX: u32 = SM;
 const DREQ_PIO_RX: u32 = 4 + SM;
@@ -281,42 +289,106 @@ impl BoardSd {
         let Engine::Spi { base, .. } = self.engine else {
             return 0;
         };
-        let freq_in = self.peri_hz;
-        let mut prescale: u8 = u8::MAX;
-        let mut postdiv: u8 = 0;
-
-        // Find smallest prescale value which puts output frequency in range of
-        // post-divide. Prescale is an even number from 2 to 254 inclusive.
-        for prescale_option in (2u32..=254).step_by(2) {
-            // We need to use an saturating_mul here because with a high baudrate certain invalid prescale
-            // values might not fit in u32. However we can be sure those values exceed the max sys_clk frequency
-            // So clamping a u32::MAX is fine here...
-            if freq_in < ((prescale_option + 2) * 256).saturating_mul(baudrate) {
-                prescale = prescale_option as u8;
-                break;
-            }
-        }
-
-        // Find largest post-divide which makes output <= baudrate. Post-divide is
-        // an integer in the range 0 to 255 inclusive.
-        for postdiv_option in (1..=255u8).rev() {
-            if freq_in / (prescale as u32 * postdiv_option as u32) > baudrate {
-                postdiv = postdiv_option;
-                break;
-            }
-        }
-
+        let (prescale, postdiv) = pl022_divs(self.peri_hz, baudrate.min(pl022_max(self.peri_hz)));
         wr(base + SSPCPSR, u32::from(prescale));
         wr(
             base + SSPCR0,
             (rd(base + SSPCR0) & !(0xff << CR0_SCR_LSB)) | u32::from(postdiv) << CR0_SCR_LSB,
         );
-
-        // Return the frequency we were able to achieve
-        freq_in / (prescale as u32 * (1 + postdiv as u32))
+        pl022_hz(self.peri_hz, prescale, postdiv)
     }
-    // SPDX-SnippetEnd
+}
 
+/// The PL022's prescale and post-divide for at most `baudrate` from
+/// `freq_in` (clk_peri): from rp235x-hal's `Spi::set_baudrate`, but for
+/// the prescale test, whose `(prescale + 2)` took a prescale the
+/// post-divide (at most 256) couldn't bring down to `baudrate`: the 400 kHz
+/// of the card's initialisation ran at 680 kHz at 348 MHz.
+#[unsafe(link_section = ".text.sd_cold.pl022_divs")]
+fn pl022_divs(freq_in: u32, baudrate: u32) -> (u8, u8) {
+    let mut prescale: u8 = u8::MAX;
+    let mut postdiv: u8 = 0;
+
+    // Find smallest prescale value which puts output frequency in range of
+    // post-divide (freq_in / prescale / 256 at most `baudrate`). Prescale is
+    // an even number from 2 to 254 inclusive.
+    for prescale_option in (2u32..=254).step_by(2) {
+        // We need to use an saturating_mul here because with a high baudrate certain invalid prescale
+        // values might not fit in u32. However we can be sure those values exceed the max sys_clk frequency
+        // So clamping a u32::MAX is fine here...
+        if freq_in <= (prescale_option * 256).saturating_mul(baudrate) {
+            prescale = prescale_option as u8;
+            break;
+        }
+    }
+
+    // Find largest post-divide which makes output <= baudrate. Post-divide is
+    // an integer in the range 0 to 255 inclusive.
+    for postdiv_option in (1..=255u8).rev() {
+        if freq_in / (prescale as u32 * postdiv_option as u32) > baudrate {
+            postdiv = postdiv_option;
+            break;
+        }
+    }
+
+    (prescale, postdiv)
+}
+// SPDX-SnippetEnd
+
+/// The rate the PL022 runs at with these dividers.
+fn pl022_hz(freq_in: u32, prescale: u8, postdiv: u8) -> u32 {
+    freq_in / (u32::from(prescale) * (1 + u32::from(postdiv)))
+}
+
+/// Whether `cycles` of a `hz` clock last `PHASE_MIN_PS`.
+fn phase_ok(cycles: u32, hz: u32) -> bool {
+    u64::from(cycles) * 1_000_000_000_000 >= PHASE_MIN_PS * u64::from(hz)
+}
+
+/// The fewest clk_peri cycles a PL022 bit takes: an even number (half low,
+/// half high), each half `phase_ok`.
+fn pl022_bit_min(freq_in: u32) -> u32 {
+    (1..=127).find(|&k| phase_ok(k, freq_in)).unwrap_or(127) * 2
+}
+
+/// The PL022's fastest rate from `freq_in`.
+fn pl022_max(freq_in: u32) -> u32 {
+    freq_in / pl022_bit_min(freq_in)
+}
+
+/// The clock to ask the card for at SD card clock setting `level`
+/// (`config::SD_*`), on an SPI block (`spi`, clk_peri = clk_sys) or PIO0
+/// at clk_sys `sys_hz`: clk_sys over the cycles a bit takes (rounded up,
+/// so the bus picks that count). Safe and Slow are at most 12.5 and
+/// 25 MHz, in the card's default-speed mode; Normal at most 50 MHz, in
+/// high-speed mode (CMD6), which at 150 MHz on PIO0 is a 3-cycle bit, SCK
+/// low 6.7 ns (the card asks for 7); Fast a bit's cycle (PIO0) or two (the PL022's
+/// even count) shorter than Normal; Super the shortest bit
+/// (`PHASE_MIN_PS`). Fast and Super above 50 MHz are an overclock.
+pub fn level_hz(level: i8, spi: bool, sys_hz: u32) -> u32 {
+    use crate::config::{SD_FAST, SD_SAFE, SD_SLOW, SD_SUPER};
+    let (min, step) = if spi {
+        (pl022_bit_min(sys_hz), 2)
+    } else {
+        (Pio::bit_min(sys_hz), 1)
+    };
+    // the fewest cycles a bit at most `hz` takes
+    let cycles = |hz: u32| {
+        let n = sys_hz.div_ceil(hz);
+        (if spi { n.next_multiple_of(2) } else { n }).max(min)
+    };
+    let normal = cycles(sdcard::HIGH_HZ);
+    let n = match level {
+        SD_SAFE => cycles(12_500_000),
+        SD_SLOW => cycles(sdcard::DEFAULT_HZ),
+        SD_FAST => normal.saturating_sub(step).max(min),
+        SD_SUPER => min,
+        _ => normal,
+    };
+    sys_hz.div_ceil(n)
+}
+
+impl BoardSd {
     /// Room in the TX FIFO.
     #[inline(always)]
     fn tx_room(&self) -> bool {
@@ -488,7 +560,8 @@ impl BoardSd {
 ///
 /// ```text
 ///     out pins, 1   side 0 [L-1]   ; MOSI, SCK low: L cycles
-///     in  pins, 1   side 1 [H-1]   ; SCK high: H cycles, MISO read in the first
+///     in  pins, 1   side 1         ; SCK high: H cycles, MISO read in the first
+///     nop           side 1 [H-2]
 /// ```
 ///
 /// with autopull and autopush at 8 bits: it waits at `out`, SCK low, while
@@ -498,7 +571,8 @@ impl BoardSd {
 /// of the card's timings: in default speed it changes MISO up to 14 ns
 /// after a falling edge, half a bit before; in high speed (CMD6), up to
 /// 14 ns after a rising edge, holding the bit before for only 2.5 ns, so a
-/// read later in the high half could get the next bit.
+/// read later in the high half could get the next bit. Overclocked, past
+/// what the card promises, the `in` and the `nop` swap (`Pio::set_hz`).
 struct Pio;
 
 impl Pio {
@@ -531,37 +605,72 @@ impl Pio {
         wr(PIO_CTRL + SET, CTRL_RESTART);
     }
 
-    /// The program for `l` cycles with SCK low and `h` high (1..=16 each).
-    fn program(l: u32, h: u32) -> [u32; 2] {
+    /// The program for `l` cycles with SCK low (1..=16) and `h` high
+    /// (2..=16), reading MISO as SCK rises, or a cycle later (`late`).
+    /// A bit of 3 cycles is one low and two high (the `in` and the `nop`).
+    fn program(l: u32, h: u32, late: bool) -> [u32; 3] {
         const SIDE1: u32 = 1 << 12;
-        [
-            0x6001 | (l - 1) << 8,         // out pins, 1  side 0 [l-1]
-            0x4001 | SIDE1 | (h - 1) << 8, // in pins, 1   side 1 [h-1]
-        ]
+        let read = 0x4001 | SIDE1; // in pins, 1  side 1
+        let wait = 0xa042 | SIDE1; // nop         side 1
+        let (first, then) = if late { (wait, read) } else { (read, wait) };
+        [0x6001 | (l - 1) << 8, first, then | (h - 2) << 8]
     }
 
-    /// SM2 stopped, its program and clock set for at most `hz`, started
-    /// again at the program's start; the rate it runs at. Like the PL022's
-    /// (clk over an even number), the bit is an even number of cycles,
-    /// at least 4, of the PIO's clock: clk_sys, or clk_sys over a whole
-    /// divider below `HALF_MAX` cycles a half.
-    #[unsafe(link_section = ".text.sd_cold.pio_set_hz")]
-    fn set_hz(sys_hz: u32, hz: u32) -> u32 {
+    /// A bit's cycles with SCK low and high: half each (the odd one low,
+    /// MOSI's setup), at least two high.
+    fn halves(bit: u32) -> (u32, u32) {
+        let high = (bit / 2).max(2);
+        (bit - high, high)
+    }
+
+    /// The fewest cycles a bit takes at a PIO clock of `pio_hz`: at least
+    /// 3, each half `phase_ok`.
+    fn bit_min(pio_hz: u32) -> u32 {
+        (3..2 * HALF_MAX)
+            .find(|&b| {
+                let (l, h) = Self::halves(b);
+                phase_ok(l.min(h), pio_hz)
+            })
+            .unwrap_or(2 * HALF_MAX)
+    }
+
+    /// The PIO's clock divider and the cycles a bit takes, for at most `hz`
+    /// at clk_sys `sys_hz`.
+    fn timing(sys_hz: u32, hz: u32) -> (u32, u32) {
         let hz = hz.max(1);
         let div = sys_hz
             .div_ceil((2 * HALF_MAX).saturating_mul(hz))
             .clamp(1, 0xffff);
         let pio_hz = sys_hz / div;
-        let half = pio_hz.div_ceil(2 * hz).clamp(2, HALF_MAX);
+        let bit = pio_hz
+            .div_ceil(hz)
+            .clamp(Self::bit_min(pio_hz), 2 * HALF_MAX);
+        (div, bit)
+    }
+
+    /// SM2 stopped, its program and clock set for at most `hz`, started
+    /// again at the program's start; the rate it runs at. The bit is a
+    /// whole number of cycles of the PIO's clock (clk_sys, or clk_sys over
+    /// a whole divider below `HALF_MAX` cycles a half), at least 3 and
+    /// `bit_min`. Unlike the PL022's, it may be odd: 50 MHz asked for at
+    /// 336 MHz is 48 (7 cycles), where the PL022's even count gives 42
+    /// (8), and at 150 MHz it is 50 (3), where the PL022 gives 37.5 (4).
+    /// Above `LATE_HZ` MISO is read a cycle after SCK rises; the card's
+    /// next bit comes later than that cycle.
+    #[unsafe(link_section = ".text.sd_cold.pio_set_hz")]
+    fn set_hz(sys_hz: u32, hz: u32) -> u32 {
+        let (div, bit) = Self::timing(sys_hz, hz);
+        let (low, high) = Self::halves(bit);
+        let late = sys_hz / div / bit > LATE_HZ;
         wr(PIO_CTRL + CLR, CTRL_EN);
-        for (i, w) in Self::program(half, half).into_iter().enumerate() {
+        for (i, w) in Self::program(low, high, late).into_iter().enumerate() {
             wr(PIO_INSTR_MEM + 4 * (PROG_AT as usize + i), w);
         }
         wr(PIO_SM2_CLKDIV, div << 16);
         wr(PIO_SM2_INSTR, PROG_AT); // jmp PROG_AT
         wr(PIO_CTRL + SET, CTRL_CLKDIV_RESTART);
         wr(PIO_CTRL + SET, CTRL_EN);
-        pio_hz / (2 * half)
+        sys_hz / div / bit
     }
 }
 
@@ -572,6 +681,13 @@ impl BoardSd {
         buf.len() == RD_SLOT_LEN
             && (RAM_START..RAM_END).contains(&(buf.as_ptr() as u32))
             && rd(BLK_RD_ON) == 1
+    }
+}
+
+impl BoardSd {
+    /// The rate the bus really runs at.
+    pub fn clock(&self) -> u32 {
+        self.actual_hz
     }
 }
 
@@ -713,9 +829,9 @@ fn err_code(e: Option<SdError>) -> u32 {
 
 impl SdService {
     /// Looks for a card at once (core 0, at boot), so one that is in is there
-    /// when Linux probes.
-    pub fn new(bus: BoardSd) -> Self {
-        let mut card = SdCard::new(bus, sdcard::HIGH_HZ);
+    /// when Linux probes; it runs at up to `hz` (`Config::sd_hz`).
+    pub fn new(bus: BoardSd, hz: u32) -> Self {
+        let mut card = SdCard::new(bus, hz);
         card.start();
         let mut s = SdService {
             card,
@@ -738,6 +854,11 @@ impl SdService {
 
     pub fn present(&self) -> bool {
         self.card.present()
+    }
+
+    /// The rate the card's bus runs at.
+    pub fn clock(&self) -> u32 {
+        self.card.bus.clock()
     }
 
     /// One pass: a request, if Linux posted one; otherwise the card check

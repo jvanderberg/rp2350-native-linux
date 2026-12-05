@@ -599,26 +599,30 @@ fn boot_linux(r: Rest) -> ! {
     );
 
     // the SD card, looked for now so a card that is in is there when Linux probes
-    let sd = sd::SdService::new(sd::BoardSd::new(
-        sd::SdPins(cfg.sd),
-        resets,
-        peri_hz,
-        sys_hz,
-        cfg.pio0_base(),
-    ));
+    let sd = sd::SdService::new(
+        sd::BoardSd::new(sd::SdPins(cfg.sd), resets, peri_hz, sys_hz, cfg.pio0_base()),
+        cfg.sd_hz(sys_hz),
+    );
     let bus = match config::sd_spi(cfg.sd) {
         Some(0) => "SPI0",
         Some(_) => "SPI1",
         None => "PIO0",
     };
-    say_now(
-        &mut con,
-        format_args!(
-            "nativeboot: SD card ({}): {}\n",
-            bus,
-            if sd.present() { "present" } else { "none" }
-        ),
-    );
+    if sd.present() {
+        say_now(
+            &mut con,
+            format_args!(
+                "nativeboot: SD card ({}): present, {} MHz\n",
+                bus,
+                board::Mhz(sd.clock() / 1000)
+            ),
+        );
+    } else {
+        say_now(
+            &mut con,
+            format_args!("nativeboot: SD card ({}): none\n", bus),
+        );
+    }
 
     match creds {
         Some(c) => say(format_args!(

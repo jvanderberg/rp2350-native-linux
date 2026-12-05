@@ -81,11 +81,15 @@ pub const INIT_HZ: u32 = 400_000;
 /// Default clock once the card is up: the default-speed mode's limit.
 pub const DEFAULT_HZ: u32 = 25_000_000;
 /// High-speed mode's limit (CMD6, function group 1), for a card that
-/// switches; the bus runs at the nearest rate below.
+/// switches; the bus runs at the nearest rate below. A clock asked for
+/// above it is an overclock, for cards and wiring that take it.
 pub const HIGH_HZ: u32 = 50_000_000;
-/// CRC errors at a clock above `DEFAULT_HZ` before the driver settles for
-/// `DEFAULT_HZ` (the wiring can't take the faster clock).
+/// CRC errors at a clock above `DEFAULT_HZ` (up to `HIGH_HZ`) before the
+/// driver settles for `DEFAULT_HZ` (the wiring can't take the faster clock).
 const FAST_CRC_LIMIT: u32 = 3;
+/// Failed tries at an overclock (above `HIGH_HZ`), of any kind, before the
+/// driver settles for `HIGH_HZ`: a misread response is no CRC error.
+const OVER_LIMIT: u32 = 3;
 /// How long the card may take to leave idle state (ACMD41).
 const INIT_US: u64 = 1_000_000;
 /// How long a read's data token may take (Nac for SDHC is at most 100 ms).
@@ -145,8 +149,10 @@ pub struct SdStats {
     pub write_rejects: u32,
     /// Waits for the card (busy, or a read's data token) that ran out.
     pub timeouts: u32,
-    /// CRC errors at a clock above `DEFAULT_HZ`.
+    /// CRC errors at a clock above `DEFAULT_HZ`, up to `HIGH_HZ`.
     pub fast_crc_errors: u32,
+    /// Failed tries at a clock above `HIGH_HZ`.
+    pub over_errors: u32,
     /// Requests that failed every try.
     pub failed: u32,
     /// Cards initialised (insertions, and re-initialisations after errors).
@@ -325,13 +331,30 @@ impl<B: SdBus> SdCard<B> {
 
     fn crc_error(&mut self) {
         self.stats.crc_errors += 1;
-        if self.run_hz > DEFAULT_HZ {
+        // above HIGH_HZ the failed try counts instead (`over_error`)
+        if self.run_hz > DEFAULT_HZ && self.run_hz <= HIGH_HZ {
             self.stats.fast_crc_errors += 1;
             if self.stats.fast_crc_errors >= FAST_CRC_LIMIT {
                 self.run_hz = DEFAULT_HZ;
                 self.bus.set_hz(DEFAULT_HZ);
             }
         }
+    }
+
+    /// A failed try: overclocked, the card runs at `HIGH_HZ` from the
+    /// `OVER_LIMIT`th on (initialised again too: `self.hz`). True when it
+    /// just dropped.
+    fn over_error(&mut self) -> bool {
+        if self.run_hz > HIGH_HZ {
+            self.stats.over_errors += 1;
+            if self.stats.over_errors >= OVER_LIMIT {
+                self.hz = HIGH_HZ;
+                self.run_hz = HIGH_HZ;
+                self.bus.set_hz(HIGH_HZ);
+                return true;
+            }
+        }
+        false
     }
 
     /// Bring a card from power-up (or any state) to transfer state at `hz`.
@@ -622,9 +645,14 @@ impl<B: SdBus> SdCard<B> {
         (n > 0 && sector + n <= self.sectors()).then_some(n)
     }
 
-    /// Run a transfer, retrying after `recover`.
+    /// Run a transfer, retrying after `recover`; tries anew at `HIGH_HZ`
+    /// when the failures of an overclock drop it there (`over_error`), so
+    /// the request they hit (Linux's first, the partition table) doesn't
+    /// fail with them.
     fn io(&mut self, mut f: impl FnMut(&mut Self) -> Result<(), SdError>) -> bool {
-        for _ in 0..TRIES {
+        let mut tries = TRIES;
+        while tries > 0 {
+            tries -= 1;
             if self.state != State::Ready {
                 return false;
             }
@@ -633,6 +661,9 @@ impl<B: SdBus> SdCard<B> {
                 Err(e) => {
                     self.stats.errors += 1;
                     self.stats.last_error = Some(e);
+                    if self.over_error() {
+                        tries = TRIES;
+                    }
                     if !self.recover() {
                         break;
                     }

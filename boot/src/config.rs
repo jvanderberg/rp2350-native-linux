@@ -23,7 +23,7 @@
 //! | 60 | passphrase (64 bytes) |
 //! | 124 | display (0: off; else `glass::mode::MODES` index + 1), USB port (`USB_*`), 0, 0 |
 //! | 128 | HDMI: the + pins of CK, D0, D1, D2 (all 0: the DVI Sock's) |
-//! | 132 | PSRAM past 8 MiB (0: unused; 1: Linux's ATRANS high pool), flash and PSRAM clock (`QMI_*`), 0, 0 |
+//! | 132 | PSRAM past 8 MiB (0: unused; 1: Linux's ATRANS high pool), flash and PSRAM clock (`QMI_*`), SD card clock (`SD_*`, a signed byte), 0 |
 //! | 136 | system name length (0: `NAME_DEFAULT`), 0, 0, 0 |
 //! | 140 | system name (32 bytes): Linux's hostname |
 //! | 172 | reserved for options to come, zero (covered by the CRC) |
@@ -80,6 +80,8 @@ pub struct Config {
     pub psram_high: u8,
     /// `QMI_*`: how fast the flash and the PSRAM run.
     pub qmi: u8,
+    /// `SD_*`: how fast the SD card runs.
+    pub sd_clock: i8,
     /// The system name, Linux's hostname (`name`); length 0: `NAME_DEFAULT`.
     pub name: [u8; NAME_MAX],
     pub name_len: u8,
@@ -105,6 +107,20 @@ pub fn name_ok(n: &[u8]) -> bool {
 /// the speed at 112 MHz).
 pub const QMI_FULL: u8 = 0;
 pub const QMI_REDUCED: u8 = 1;
+
+/// The SD card's clock, in steps from Normal (`sd::level_hz` has the
+/// rates): Safe and Slow (about 12.5 and 25 MHz, the card's default-speed
+/// mode), Normal (about 50 MHz, its high-speed mode; 0, which older configs
+/// hold), Fast and Super (overclocked, for a card and wiring that take it;
+/// one that fails drops to Normal until the next boot, sdcard's
+/// `OVER_LIMIT`).
+pub const SD_SAFE: i8 = -2;
+pub const SD_SLOW: i8 = -1;
+pub const SD_NORMAL: i8 = 0;
+pub const SD_FAST: i8 = 1;
+pub const SD_SUPER: i8 = 2;
+/// Their names, slowest first (`SD_SAFE` + the index).
+pub const SD_CLOCK_NAMES: [&str; 5] = ["Safe", "Slow", "Normal", "Fast", "Super"];
 
 /// PSRAM past the kernel's 8 MiB (a 16 MiB chip): unused, or the ATRANS
 /// high pool (Linux's processes' memory, `/chosen/rp2350,psram-high`).
@@ -158,6 +174,7 @@ impl Config {
         hdmi: [0; 4],
         psram_high: PSRAM_HIGH_OFF,
         qmi: QMI_FULL,
+        sd_clock: SD_NORMAL,
         name: [0; NAME_MAX],
         name_len: 0,
     };
@@ -169,6 +186,11 @@ impl Config {
         } else {
             116_000_000
         }
+    }
+
+    /// The SD card's clock at clk_sys `sys_hz` (`SdCard::new`).
+    pub fn sd_hz(&self, sys_hz: u32) -> u32 {
+        crate::sd::level_hz(self.sd_clock, sd_spi(self.sd).is_some(), sys_hz)
     }
 
     /// Board `b`'s defaults: its pins, stock clocks, no display, no network.
@@ -272,6 +294,7 @@ impl Config {
             hdmi: [b(128), b(129), b(130), b(131)],
             psram_high: b(132),
             qmi: b(133),
+            sd_clock: b(134) as i8,
             name: [0; NAME_MAX],
             name_len: b(136),
         };
@@ -336,6 +359,7 @@ impl Config {
         out[128..132].copy_from_slice(&self.hdmi);
         out[132] = self.psram_high;
         out[133] = self.qmi;
+        out[134] = self.sd_clock as u8;
         out[136] = self.name_len;
         out[140..140 + NAME_MAX].copy_from_slice(&self.name);
         let crc = crc32(out[12..LEN].iter().copied());
@@ -402,6 +426,9 @@ impl Config {
         }
         if self.qmi > QMI_REDUCED {
             return Err("unknown flash and PSRAM clock");
+        }
+        if !(SD_SAFE..=SD_SUPER).contains(&self.sd_clock) {
+            return Err("unknown SD card clock");
         }
         Ok(())
     }
