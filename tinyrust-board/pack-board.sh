@@ -13,7 +13,7 @@
 # from the same runtime sources (tools/release.sh builds one in the
 # container, where the submodule is read-only). TINYRUST_SRC=the tinyrust tree
 # (default: the tinyrust/ submodule beside this directory); another tree
-# builds the board binary too (its build.sh --board, of this crate against
+# builds the board binary too (its build.sh --rp2350-linux, of this crate against
 # it), and the pack stops unless the binary carries the host's build ID.
 set -euo pipefail
 P=$(cd "$(dirname "$0")" && pwd)
@@ -22,7 +22,7 @@ T=${TINYRUST_SRC:-$REPO/tinyrust}
 RSRT=${RSRT:-$T/runtime/librsrt.a}
 TARGET=$(sed -n 's/^ *name: "\(.*\)",$/\1/p' "$P/src/target.rs")
 if [[ -n ${TINYRUST_SRC:-} ]]; then
-	RP2350_LINUX=$REPO "$T/build.sh" --board
+	RP2350_LINUX=$REPO "$T/build.sh" --rp2350-linux
 	B=$T/target/thumbv7m-none-eabi/release/tinyrust
 else
 	"$P/build.sh"

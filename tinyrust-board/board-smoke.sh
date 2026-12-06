@@ -15,7 +15,7 @@
 # root@rp2350.local) over ssh, runs smoke.sh there and exits with its
 # status. TINYRUST_SRC=the tinyrust tree (default: the tinyrust/ submodule
 # beside this directory); another tree builds the board binary too (its
-# build.sh --board, of this crate against it).
+# build.sh --rp2350-linux, of this crate against it).
 #
 # The expected stdout of each run is the text between "--- stdout\n" and
 # "\n--- end" in NAME.expected (runtime/tests/runcase.sh), byte for byte,
@@ -34,7 +34,7 @@ K=$P/target/board-smoke
 rm -rf "$K"
 mkdir -p "$K/runtime" "$K/cases"
 if [[ -n ${TINYRUST_SRC:-} ]]; then
-	RP2350_LINUX=$REPO "$R/build.sh" --board >/dev/null
+	RP2350_LINUX=$REPO "$R/build.sh" --rp2350-linux >/dev/null
 	cp "$R/target/thumbv7m-none-eabi/release/tinyrust" "$K/tinyrust"
 else
 	"$P/build.sh" >/dev/null
