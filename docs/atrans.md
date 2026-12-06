@@ -281,12 +281,12 @@ streams. So the driver writes new memory through the uncached alias
   window) must still be undone, or the task returns to user mode through a
   stale or empty window and the kernel's store of the exception frame on the
   user stack faults with interrupts off.
-- **Cost:** about 70 µs of flush and ATRANS write per switch (the flush
-  loop is unrolled; 29 µs with nothing dirty). Refilling the
-  16 KiB XIP cache, which serves the kernel's data and the kernel code
-  outside SRAM too, brings a whole switch to about 180 µs: a pipe round trip
-  between two ATRANS processes (two switches) takes about 0.33 ms, against
-  0.10 ms between two FDPIC processes.
+- **Cost:** about 58 µs of flush and ATRANS write per switch (the flush
+  loop is unrolled and kernel stacks live in SRAM; 29 µs with nothing dirty).
+  Refilling the 16 KiB XIP cache, which serves the kernel's data and the
+  kernel code outside SRAM too, brings a whole switch to about 130 µs: a pipe
+  round trip between two ATRANS processes (two switches) takes about 0.26 ms,
+  against 0.07 ms between two FDPIC processes.
 - **Cache invariant:** lines tagged with window addresses only ever belong to
   the loaded block. So an unloaded block can be read and written through the
   uncached untranslated alias (0x1d000000 + device offset).

@@ -233,9 +233,10 @@ and, for reads, Linux copying the slots out. (Measured with one request in
 flight; see below for what changed.)
 
 Since then the driver keeps two requests queued (`queue_depth=2`), core 1
-writes a block's 128-byte DMA chunks while it computes the next one's CRC
-(a nibble table), core 0 copies read slots out through the uncached alias
-(`rd_uncached`) and rings core 1's doorbell once per two blocks
+copies each 128-byte write chunk from PSRAM to SRAM while the DMA sends the
+previous one (the DMA hardware sniffer computes the CRC; the fallback table
+is a 32-byte nibble table), core 0 copies read slots out through the uncached
+alias (`rd_uncached`), core 1 rings core 0's doorbell once per two blocks
 (`rd_batch`), and requests go up to 128 KiB. Core 0 no longer checks each
 copied block's CRC: `verify_crc=1` (`/sys/module/rp2350_sd/parameters`)
 turns that back on for testing (stats: `mismatch`). On the Pimoroni board

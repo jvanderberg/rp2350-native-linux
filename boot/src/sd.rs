@@ -110,6 +110,7 @@ const CH_READ_ADDR: usize = 0x00;
 const CH_WRITE_ADDR: usize = 0x04;
 const CH_TRANS_COUNT: usize = 0x08;
 const CH_CTRL_TRIG: usize = 0x0c;
+const CH_AL1_CTRL: usize = 0x10;
 const DMA_CHAN_ABORT: usize = DMA + 0x464;
 const DMA_SNIFF_CTRL: usize = DMA + 0x454;
 const DMA_SNIFF_DATA: usize = DMA + 0x458;
@@ -513,7 +514,7 @@ impl BoardSd {
     ) -> u16 {
         self.drain_rx();
         self.dma_start(tx, rx, n, sniff_tx, true);
-        self.dma_wait();
+        let _ = self.dma_wait();
         self.dma_end()
     }
 
@@ -563,22 +564,27 @@ impl BoardSd {
         );
     }
 
-    /// Wait for what `dma_start` started: both channels done, or (the card
-    /// stopped answering, `BLOCK_TIMEOUT_US`) both aborted, which may leave
-    /// bytes in the RX FIFO.
+    /// Wait for what `dma_start` started: both channels done (true), or (the
+    /// card stopped answering, `BLOCK_TIMEOUT_US`) both aborted (false), which
+    /// may leave bytes in the RX FIFO.
     #[inline(always)]
-    fn dma_wait(&self) {
+    fn dma_wait(&self) -> bool {
         let t0 = io::now_us();
         while rd(dma_ch(RX_CH, CH_CTRL_TRIG)) & DMA_BUSY != 0
             || rd(dma_ch(TX_CH, CH_CTRL_TRIG)) & DMA_BUSY != 0
         {
             if io::now_us() - t0 > BLOCK_TIMEOUT_US {
+                // RP2350-E5: disable before aborting
+                wr(dma_ch(TX_CH, CH_AL1_CTRL), 0);
+                wr(dma_ch(RX_CH, CH_AL1_CTRL), 0);
                 wr(DMA_CHAN_ABORT, 1 << TX_CH | 1 << RX_CH);
                 while rd(DMA_CHAN_ABORT) & (1 << TX_CH | 1 << RX_CH) != 0 {}
-                break;
+                core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+                return false;
             }
         }
         core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        true
     }
 
     /// The sniffer's CRC of the transfers since the seed; the sniffer off
@@ -759,24 +765,34 @@ impl sdcard::SdBus for BoardSd {
         // got. Each piece is copied while the DMA sends the one before
         // (the sniffer's CRC runs on from piece to piece), so the card's
         // clock barely stops between them.
+        if blk.is_empty() {
+            return 0;
+        }
+        // Linux writes flash with interrupts off and waits for core 1 to
+        // park: don't hold it out across a 128 KiB multi-block write.
+        io::serve_park();
         let t0 = xfer_start(blk.len());
         let half = |k: usize| {
             // SAFETY: inside core 1's own TX_PIECES (k is 0 or 1)
             unsafe { (core::ptr::addr_of_mut!(TX_PIECES) as *mut u8).add(k * TX_PIECE_LEN) }
         };
+        let mut ok = true;
         for (i, piece) in blk.chunks(TX_PIECE_LEN).enumerate() {
             let dst = half(i % 2);
             // SAFETY: a half the DMA is done with (the last transfer read
             // the other one; the one before that has been waited for), a
             // piece at most TX_PIECE_LEN long
             unsafe { core::ptr::copy_nonoverlapping(piece.as_ptr(), dst, piece.len()) };
-            if i > 0 {
-                self.dma_wait();
+            if i > 0 && !self.dma_wait() {
+                ok = false;
+                break;
             }
             self.drain_rx();
             self.dma_start(Some(dst), None, piece.len(), true, i == 0);
         }
-        self.dma_wait();
+        if ok {
+            let _ = self.dma_wait();
+        }
         let crc = self.dma_end();
         xfer_end(t0);
         crc

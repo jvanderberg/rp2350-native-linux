@@ -11,7 +11,7 @@
 /*
  * SRAM text: an ATRANS program may link its hottest code here, in a
  * read-only PT_LOAD of its own (docs/atrans.md). Fixed addresses, an ABI:
- * atrans/busybox-sram.ld links busybox-atrans-sram's at the same place.
+ * atrans/busybox-atrans.sh links busybox-atrans-sram's at the same place.
  */
 #define RP2350_SRAM_UTEXT	0x20058000UL
 #define RP2350_SRAM_UTEXT_END	0x20068000UL	/* the I/O area */

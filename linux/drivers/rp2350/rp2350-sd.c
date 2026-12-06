@@ -197,7 +197,8 @@ static bool rpsd_dest_ok(struct rpsd *s, u32 a)
 		return false;
 	c = blk_mq_rq_to_pdu(s->cur);
 	for (u32 i = 0; i < c->nseg; i++)
-		if (a >= c->addr[i] && a - c->addr[i] <= c->len[i] - RPIO_BLK_RD_SLOT_LEN)
+		if (c->len[i] >= RPIO_BLK_RD_SLOT_LEN && a >= c->addr[i] &&
+		    a - c->addr[i] <= c->len[i] - RPIO_BLK_RD_SLOT_LEN)
 			return true;
 	return false;
 }
@@ -225,6 +226,7 @@ static void rpsd_put(u32 a, const void __iomem *slot)
 						   RPSD_XIP_INVAL_ADDR));
 	mb();
 	memcpy_fromio((void *)(a + RPSD_XIP_NOCACHE), slot, RPIO_BLK_RD_SLOT_LEN);
+	dsb(sy);
 }
 
 /* Copy out the read blocks core 1 has handed over (s->lock held), and any

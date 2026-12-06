@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: MIT
 """
 Choose busybox-atrans's hot code from /proc/pcsample profiles and write the
-list of input sections atrans/busybox-sram.ld links into its SRAM text
+list of input sections atrans/busybox-atrans.sh links into its SRAM text
 (docs/atrans.md, "SRAM text").
 
 usage: hot-utext.py MAP OUT KIB PROFILE...
