@@ -1145,6 +1145,7 @@ static bool mm_idle(struct mm_struct *mm, unsigned int *ntasks, unsigned long *s
 	u64 last = 0;
 
 	*ntasks = 0;
+	*sp = 0;
 	for_each_process_thread(g, t) {
 		if (t->mm != mm)
 			continue;
@@ -1173,7 +1174,13 @@ static bool mm_idle(struct mm_struct *mm, unsigned int *ntasks, unsigned long *s
 			class = max(class, soon && wakes_soon(t, mm) ? K_SOON : K_BLOCKED);
 		}
 		last = max(last, t->se.exec_start);
-		*sp = task_pt_regs(t)->ARM_sp;
+		{
+			unsigned long tsp = task_pt_regs(t)->ARM_sp;
+
+			if (tsp > ATRANS_WINDOW && tsp <= ATRANS_WINDOW + mm->context.atrans_size &&
+			    tsp > *sp)
+				*sp = tsp;
+		}
 		*who = t;
 		(*ntasks)++;
 	}
@@ -1403,6 +1410,10 @@ static int swap_out(struct mm_struct *mm)
 		err = -EINVAL;
 		goto unlock;
 	}
+	/* Keep swap_in_size() large enough for every live thread's ARM_sp (e.g. a
+	 * thread preempted between munmap() and exit() in musl's __unmapself()). */
+	if (sp > ATRANS_WINDOW && sp <= ATRANS_WINDOW + size)
+		s->need = max(s->need, PAGE_ALIGN(sp - ATRANS_WINDOW));
 
 	/* the window's lines to PSRAM */
 	sw_flush();
