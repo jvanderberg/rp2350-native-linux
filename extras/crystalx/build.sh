@@ -38,7 +38,7 @@ targets="$*"
 status=0
 for t in $targets; do
     case $t in
-        crystalx-web) build crystalx-web main.c util.c http.c ws.c || status=1 ;;
+        crystalx-web) build crystalx-web main.c util.c auth.c http.c ws.c || status=1 ;;
         *) echo "unknown program: $t" >&2; status=1 ;;
     esac
 done

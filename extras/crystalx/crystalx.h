@@ -35,6 +35,7 @@
 #define WS_MAX_FRAME  (1024 * 1024)
 #define WS_MAX_OUT    (1024 * 1024)
 #define BUF_SHRINK_AT 32768
+#define AUTH_TOKEN_HEX 32
 
 struct buf {
     uint8_t *data;
@@ -97,6 +98,7 @@ extern char g_shell[256];
 extern char g_hostname[128];
 extern char g_xauth_path[128];
 extern uint8_t g_cookie[16];
+extern int g_no_auth;
 extern struct http_conn g_http[MAX_HTTP];
 extern struct ws_session *g_ws[MAX_WS];
 
@@ -114,6 +116,7 @@ void set_nonblock_cloexec(int fd);
 void set_nodelay(int fd);
 const char *base_name(const char *p);
 int file_exists(const char *path);
+void random_bytes(uint8_t *dst, size_t n);
 int write_xauthority(void);
 int bind_x11_listener(uint32_t *out_display, char *out_path, size_t path_cap);
 
@@ -128,7 +131,18 @@ void term_close_slot(struct ws_session *s, struct term_slot *t, int notify_ws);
 void x11_close_slot(struct ws_session *s, struct x11_conn *x, int notify_ws);
 void accept_x11(struct ws_session *s, struct term_slot *t);
 
+/* auth.c */
+enum auth_result {
+    AUTH_OK = 0,
+    AUTH_DENY,
+    AUTH_FORBIDDEN
+};
+enum auth_result auth_check(const char *req, size_t hdr_end, int is_ws,
+                            char out_new_sid[AUTH_TOKEN_HEX + 1]);
+
 /* http.c */
+int http_find_header(const char *req, size_t req_len, const char *name,
+                     char *val, size_t val_cap);
 void http_close(struct http_conn *h);
 void http_on_read(struct http_conn *h);
 void http_on_write(struct http_conn *h);

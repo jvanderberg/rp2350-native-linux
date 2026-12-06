@@ -261,7 +261,7 @@ int file_exists(const char *path)
     return stat(path, &st) == 0 && S_ISREG(st.st_mode);
 }
 
-static void random_bytes(uint8_t *dst, size_t n)
+void random_bytes(uint8_t *dst, size_t n)
 {
     int fd = open("/dev/urandom", O_RDONLY);
     size_t got = 0;

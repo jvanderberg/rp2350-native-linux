@@ -20,6 +20,7 @@ char g_shell[256] = "/bin/sh";
 char g_hostname[128] = "device";
 char g_xauth_path[128] = "";
 uint8_t g_cookie[16];
+int g_no_auth = 0;
 struct http_conn g_http[MAX_HTTP];
 struct ws_session *g_ws[MAX_WS];
 
@@ -80,11 +81,12 @@ static void detect_asset_dir(const char *argv0)
 static void usage(const char *prog)
 {
     fprintf(stderr,
-            "usage: %s [-p port] [-b addr] [-d dir] [-s shell]\n"
+            "usage: %s [-p port] [-b addr] [-d dir] [-s shell] [-A]\n"
             "  -p port   TCP port to listen on (default: 8080)\n"
             "  -b addr   bind address (default: 0.0.0.0)\n"
             "  -d dir    directory containing index.html, app.js, crystalx.wasm[.gz]\n"
-            "  -s shell  shell for terminal tabs (default: $SHELL or /bin/sh)\n",
+            "  -s shell  shell for terminal tabs (default: $SHELL or /bin/sh)\n"
+            "  -A        disable root password check against /etc/shadow\n",
             prog);
 }
 
@@ -96,7 +98,7 @@ int main(int argc, char **argv)
     int opt, lfd, one = 1, i, j;
     struct sockaddr_in sin;
 
-    while ((opt = getopt(argc, argv, "p:b:d:s:h")) != -1) {
+    while ((opt = getopt(argc, argv, "p:b:d:s:Ah")) != -1) {
         switch (opt) {
         case 'p':
             port = atoi(optarg);
@@ -115,6 +117,9 @@ int main(int argc, char **argv)
         case 's':
             snprintf(g_shell, sizeof g_shell, "%s", optarg);
             shell_explicit = 1;
+            break;
+        case 'A':
+            g_no_auth = 1;
             break;
         case 'h':
         default:

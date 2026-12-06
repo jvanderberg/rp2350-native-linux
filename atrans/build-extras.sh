@@ -29,7 +29,7 @@ cc -D_GNU_SOURCE -Wl,--defsym=__atrans_stack=0x8000 -o "$OUT/usr/bin/glassterm" 
 # bridges its terminal PTYs and X11 sockets; 32 KiB stack (runs all the time)
 CW=/native/extras/crystalx
 cc -D_GNU_SOURCE -Wl,--defsym=__atrans_stack=0x8000 -o "$OUT/usr/sbin/crystalx-web" \
-  "$CW/main.c" "$CW/util.c" "$CW/http.c" "$CW/ws.c"
+  "$CW/main.c" "$CW/util.c" "$CW/auth.c" "$CW/http.c" "$CW/ws.c"
 
 # crystalx (xserver/): the glass display's X server, which x11.h programs
 # start on a console; built on the host (run-build.sh), Rust with std

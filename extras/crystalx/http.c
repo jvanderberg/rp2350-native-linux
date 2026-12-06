@@ -41,6 +41,24 @@ static void http_send_error(struct http_conn *h, int code, const char *reason)
     h->state = HTTP_SEND_RESP;
 }
 
+static void http_send_unauthorized(struct http_conn *h)
+{
+    static const char body[] = "401 Unauthorized\n";
+    int n = snprintf((char *)h->wbuf, sizeof h->wbuf,
+                     "HTTP/1.1 401 Unauthorized\r\n"
+                     "WWW-Authenticate: Basic realm=\"crystalX\"\r\n"
+                     "Content-Type: text/plain\r\n"
+                     "Content-Length: %zu\r\n"
+                     "Cache-Control: no-store\r\n"
+                     "Connection: close\r\n"
+                     "\r\n%s",
+                     sizeof(body) - 1, body);
+    h->wlen = n > 0 ? (size_t)n : 0;
+    h->woff = 0;
+    h->file_fd = -1;
+    h->state = HTTP_SEND_RESP;
+}
+
 static int ci_contains(const char *haystack, const char *needle)
 {
     size_t nlen = strlen(needle);
@@ -54,7 +72,7 @@ static int ci_contains(const char *haystack, const char *needle)
     return 0;
 }
 
-static int find_header(const char *req, size_t req_len, const char *name,
+int http_find_header(const char *req, size_t req_len, const char *name,
                        char *val, size_t val_cap)
 {
     size_t nlen = strlen(name);
@@ -95,10 +113,11 @@ static int find_header(const char *req, size_t req_len, const char *name,
     return 0;
 }
 
-static void upgrade_to_ws(struct http_conn *h, const char *ws_key, size_t hdr_end)
+static void upgrade_to_ws(struct http_conn *h, const char *ws_key, size_t hdr_end,
+                          const char *new_sid)
 {
     struct ws_session *s;
-    char accept_val[32], resp[256];
+    char accept_val[32], cookie_hdr[128], resp[384];
     uint8_t hello[1 + 16 + 128];
     size_t hlen_host;
     int rn, slot = -1, i;
@@ -132,14 +151,21 @@ static void upgrade_to_ws(struct http_conn *h, const char *ws_key, size_t hdr_en
 
     set_nodelay(s->fd);
 
+    cookie_hdr[0] = '\0';
+    if (new_sid && new_sid[0]) {
+        snprintf(cookie_hdr, sizeof cookie_hdr,
+                 "Set-Cookie: crystalx_sid=%s; Path=/; HttpOnly; SameSite=Strict\r\n",
+                 new_sid);
+    }
     ws_accept_key(ws_key, accept_val);
     rn = snprintf(resp, sizeof resp,
                   "HTTP/1.1 101 Switching Protocols\r\n"
                   "Upgrade: websocket\r\n"
                   "Connection: Upgrade\r\n"
                   "Sec-WebSocket-Accept: %s\r\n"
+                  "%s"
                   "\r\n",
-                  accept_val);
+                  accept_val, cookie_hdr);
     if (buf_append(&s->out, resp, (size_t)rn) < 0) {
         s->fd = -1;
         ws_destroy(s);
@@ -167,9 +193,9 @@ static void upgrade_to_ws(struct http_conn *h, const char *ws_key, size_t hdr_en
 
 static void http_serve_asset(struct http_conn *h, int is_head,
                              const char *filename, const char *ctype,
-                             int gzipped)
+                             int gzipped, const char *new_sid)
 {
-    char full[768];
+    char full[768], cookie_hdr[128];
     struct stat st;
     int fd, n;
 
@@ -186,15 +212,23 @@ static void http_serve_asset(struct http_conn *h, int is_head,
     }
     fcntl(fd, F_SETFD, FD_CLOEXEC);
 
+    cookie_hdr[0] = '\0';
+    if (new_sid && new_sid[0]) {
+        snprintf(cookie_hdr, sizeof cookie_hdr,
+                 "Set-Cookie: crystalx_sid=%s; Path=/; HttpOnly; SameSite=Strict\r\n",
+                 new_sid);
+    }
     n = snprintf((char *)h->wbuf, sizeof h->wbuf,
                  "HTTP/1.1 200 OK\r\n"
                  "Content-Type: %s\r\n"
+                 "%s"
                  "%s"
                  "Content-Length: %llu\r\n"
                  "Cache-Control: no-cache\r\n"
                  "Connection: close\r\n"
                  "\r\n",
                  ctype,
+                 cookie_hdr,
                  gzipped ? "Content-Encoding: gzip\r\n" : "",
                  (unsigned long long)st.st_size);
     h->wlen = n > 0 ? (size_t)n : 0;
@@ -211,8 +245,10 @@ static void http_serve_asset(struct http_conn *h, int is_head,
 static void http_process_request(struct http_conn *h, size_t hdr_end)
 {
     char method[16], target[256];
+    char new_sid[AUTH_TOKEN_HEX + 1];
     char *q;
-    int is_head;
+    int is_head, is_ws;
+    enum auth_result ar;
 
     if (sscanf(h->rbuf, "%15s %255s", method, target) != 2) {
         http_send_error(h, 400, "Bad Request");
@@ -227,14 +263,25 @@ static void http_process_request(struct http_conn *h, size_t hdr_end)
     if (q)
         *q = '\0';
 
-    if (strcmp(target, "/ws") == 0) {
+    is_ws = strcmp(target, "/ws") == 0;
+    ar = auth_check(h->rbuf, hdr_end, is_ws, new_sid);
+    if (ar == AUTH_FORBIDDEN) {
+        http_send_error(h, 403, "Forbidden");
+        return;
+    }
+    if (ar != AUTH_OK) {
+        http_send_unauthorized(h);
+        return;
+    }
+
+    if (is_ws) {
         char upg[64], key[128];
         if (!is_head &&
-            find_header(h->rbuf, hdr_end, "Upgrade", upg, sizeof upg) &&
+            http_find_header(h->rbuf, hdr_end, "Upgrade", upg, sizeof upg) &&
             ci_contains(upg, "websocket") &&
-            find_header(h->rbuf, hdr_end, "Sec-WebSocket-Key", key, sizeof key) &&
+            http_find_header(h->rbuf, hdr_end, "Sec-WebSocket-Key", key, sizeof key) &&
             key[0] != '\0') {
-            upgrade_to_ws(h, key, hdr_end);
+            upgrade_to_ws(h, key, hdr_end, new_sid);
             return;
         }
         http_send_error(h, 400, "WebSocket Upgrade Required");
@@ -242,26 +289,26 @@ static void http_process_request(struct http_conn *h, size_t hdr_end)
     }
 
     if (strcmp(target, "/") == 0 || strcmp(target, "/index.html") == 0) {
-        http_serve_asset(h, is_head, "index.html", "text/html; charset=utf-8", 0);
+        http_serve_asset(h, is_head, "index.html", "text/html; charset=utf-8", 0, new_sid);
         return;
     }
     if (strcmp(target, "/app.js") == 0) {
-        http_serve_asset(h, is_head, "app.js", "text/javascript; charset=utf-8", 0);
+        http_serve_asset(h, is_head, "app.js", "text/javascript; charset=utf-8", 0, new_sid);
         return;
     }
     if (strcmp(target, "/crystalx.wasm") == 0) {
         char ae[128], gz_path[768];
         snprintf(gz_path, sizeof gz_path, "%s/crystalx.wasm.gz", g_asset_dir);
-        if (find_header(h->rbuf, hdr_end, "Accept-Encoding", ae, sizeof ae) &&
+        if (http_find_header(h->rbuf, hdr_end, "Accept-Encoding", ae, sizeof ae) &&
             ci_contains(ae, "gzip") && file_exists(gz_path)) {
-            http_serve_asset(h, is_head, "crystalx.wasm.gz", "application/wasm", 1);
+            http_serve_asset(h, is_head, "crystalx.wasm.gz", "application/wasm", 1, new_sid);
             return;
         }
-        http_serve_asset(h, is_head, "crystalx.wasm", "application/wasm", 0);
+        http_serve_asset(h, is_head, "crystalx.wasm", "application/wasm", 0, new_sid);
         return;
     }
     if (strcmp(target, "/crystalx.wasm.gz") == 0) {
-        http_serve_asset(h, is_head, "crystalx.wasm.gz", "application/wasm", 1);
+        http_serve_asset(h, is_head, "crystalx.wasm.gz", "application/wasm", 1, new_sid);
         return;
     }
 

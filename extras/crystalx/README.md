@@ -21,11 +21,15 @@ Control the service on the board:
 Or rebuild and run `crystalx-web` manually on the board:
 
     ./build.sh
-    ./crystalx-web [-p PORT] [-b ADDR] [-d DIR] [-s SHELL]
+    ./crystalx-web [-p PORT] [-b ADDR] [-d DIR] [-s SHELL] [-A]
 
 Defaults: port `8080`, bind `0.0.0.0`, asset directory `.`, binary's directory,
 or `/usr/share/crystalx`, shell `$SHELL` or `/bin/sh`.
 
+- Authenticates against root's `/etc/shadow` password when set (HTTP Basic Auth
+  mints an `HttpOnly; SameSite=Strict` session cookie for assets and `/ws`;
+  passwordless boards allow access directly, matching console and telnet; pass
+  `-A` to disable).
 - Single process, single `poll()` loop, no threads and no external libraries.
 - Serves `crystalx.wasm.gz` with `Content-Encoding: gzip` when the browser
   sends `Accept-Encoding: gzip` (~730 KiB, including the DejaVu font family).
