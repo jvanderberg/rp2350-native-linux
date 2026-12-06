@@ -2,8 +2,8 @@
 
 Programs for the board: terminal games and demos, X11 programs, a telnet
 BBS, a Midnight Commander lookalike, a terminal multiplexer, a terminal in
-an X11 window, Wolfenstein 3D, a WS2812 LED driver, ZIP archive tools, and
-MMBasic.
+an X11 window, a web browser, Wolfenstein 3D, a WS2812 LED driver, ZIP
+archive tools, and MMBasic.
 
 The extras are available in the separate release bundle. You can also
 copy most programs' sources to the board and build them there with `cc`
@@ -26,6 +26,7 @@ those programs build with the cross tcc.
 | [`rust/`](rust/README.md) | Rust ports of `mc`, `pulse`, `stackfall` and `xasteroids`, compiled on the board by [tinyrust](../tinyrust/README.md) (in the release bundle, prebuilt, with tinyrust in `tinyrust/`) | `mc/mc` and the others; each `build.sh` rebuilds, see its README |
 | [`bbs/`](bbs/) | A telnet BBS with a MUD | `./bbsctl start` |
 | [`wolf3d/`](wolf3d/README.md) | Wolfenstein 3D in an X11 window | see its README |
+| [`xweb/`](xweb/README.md) | A small HTTP/HTTPS web browser in an X11 window (Rust, cross-built on the host) | Prebuilt in the release bundle: `./xweb` |
 | [`ws2812/`](ws2812/) | WS2812 LEDs driven by PIO | `./build.sh`, see below |
 | [`mmbasic/`](mmbasic/README.md) | MMBasic, the PicoMite's BASIC, with graphics in an X11 window, and sample programs | Prebuilt in the release bundle: `./mmbasic` |
 | `zip/` | Create, list, test and extract ZIP archives | Prebuilt in the release bundle |

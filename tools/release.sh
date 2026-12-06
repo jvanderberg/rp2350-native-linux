@@ -9,7 +9,8 @@
 #       the ATRANS gcc (tools/extras-gcc.sh), and tinyrust's board tree in
 #       extras/tinyrust/ (tinyrust-board/pack-board.sh), the compiler
 #       extras/rust's build.sh scripts use, and those Rust ports prebuilt;
-#       and MMBasic (the mmbasic-anywhere submodule) in extras/mmbasic
+#       MMBasic (the mmbasic-anywhere submodule) in extras/mmbasic; and
+#       xweb (extras/xweb/build.sh)
 #   SHA256SUMS
 # VERSION defaults to `git describe --tags --always --dirty`.
 # The GitHub workflow (.github/workflows/release.yml) runs this.
@@ -18,7 +19,7 @@ cd "$(dirname "$0")/.."
 . tools/preflight.sh
 V=${1:-$(git describe --tags --always --dirty)}
 STUB=boot/target/thumbv8m.main-none-eabihf/release/nativeboot
-for f in $STUB out/xip.romfs out/rp2350.dtb out/rootfs.squashfs out/xipImage; do
+for f in $STUB out/xip.romfs out/rp2350.dtb out/rootfs.squashfs out/xipImage out/atrans-sysroot.tar.gz; do
   need_file $f 'Run ./build-all.sh first.'
 done
 need_tool python3 'Install Python 3.'
@@ -57,11 +58,17 @@ for d in extras/rust/*/; do
     "$OLDPWD/tinyrust/target/release/tinyrust" --target "$OLDPWD/atrans/$TT.json" \
     -c main.rs -o "$OLDPWD/out/tinyrust/obj/$p.o")
 done
+# xweb: Rust std X11 browser, cross-built unstripped on the host so
+# extras-gcc.sh can run check-atrans.py and strip it into the bundle
+CARGO_PROFILE_RELEASE_STRIP=false ATRANS_SYSROOT="$PWD/out/atrans-sysroot.tar.gz" \
+  extras/xweb/build.sh 2>&1 | tee out/xweb.log
+mkdir -p out/xweb
+cp extras/xweb/target/$TT/release/xweb out/xweb/xweb
 docker run --rm -v "$PWD/out:/out" -v "$PWD:/native:ro" -v $WORK_VOLUME:/work --user 0 $BUILD_IMAGE bash -c '
     set -e
     trap "chown -R $1 /out" EXIT
     chown builder /work; chown -R builder /out
-    su builder -c "/native/tools/extras-gcc.sh /out/release/rp2350-extras-$2.zip /native/tinyrust-board/target/tinyrust-board.tar /out/tinyrust/obj"
+    su builder -c "/native/tools/extras-gcc.sh /out/release/rp2350-extras-$2.zip /native/tinyrust-board/target/tinyrust-board.tar /out/tinyrust/obj /out/xweb/xweb"
   ' _ "$(id -u):$(id -g)" "$V" 2>&1 | tee out/extras-gcc.log
 if command -v sha256sum >/dev/null; then sum="sha256sum"; else sum="shasum -a 256"; fi
 (cd $R && $sum -- *.uf2 *.zip > SHA256SUMS)
