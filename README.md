@@ -26,9 +26,9 @@ an idle process to SD and restore it to a different spot in RAM.
   Linux device interfaces. Load PIO programs from C with libpio or from
   MicroPython with the `machine` and `rp2` modules. [Pin interfaces and examples](pins/README.md)
 - **Applications with source.** The optional SD card bundle includes a file
-  manager, an X terminal, a web server, `zip` and `unzip`, games including
-  Wolfenstein 3D, and MMBasic, the PicoMite's BASIC, with graphics in an X
-  window.
+  manager, an X terminal, a web server, a small X11 web browser (`xweb`),
+  `zip` and `unzip`, games including Wolfenstein 3D, and MMBasic, the
+  PicoMite's BASIC, with graphics in an X window.
   [Extras catalogue](extras/README.md)
 
 ### Rust on the board

@@ -44,7 +44,7 @@ jobs:
       - name: cargo fmt --check
         run: |
           set -e
-          for d in boot claude-remote tools/pintester xserver; do
+          for d in boot claude-remote tools/pintester xserver extras/xweb; do
             echo "::group::$d"
             (cd "$d" && cargo fmt --all --check)
             echo "::endgroup::"
@@ -108,6 +108,24 @@ jobs:
           - name: xserver (macos)
             os: macos-15
             dir: xserver
+            run: cargo clippy --locked --all-targets -- -D warnings
+          # extras/xweb: same ATRANS board build plus host builds
+          - name: xweb (board)
+            os: ubuntu-24.04
+            dir: extras/xweb
+            components: rust-src
+            run: >-
+              RUSTC_BOOTSTRAP=1 cargo clippy --locked --release
+              -Z build-std=std,panic_abort -Z json-target-spec
+              --target ../../atrans/thumbv7em-atrans-linux-musleabi.json
+              --all-targets -- -D warnings
+          - name: xweb (linux)
+            os: ubuntu-24.04
+            dir: extras/xweb
+            run: cargo clippy --locked --all-targets -- -D warnings
+          - name: xweb (macos)
+            os: macos-15
+            dir: extras/xweb
             run: cargo clippy --locked --all-targets -- -D warnings
     defaults:
       run:

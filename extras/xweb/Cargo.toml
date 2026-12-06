@@ -1,0 +1,25 @@
+[package]
+name = "xweb"
+version = "0.1.0"
+edition = "2021"
+description = "A small web browser in an X11 window, for native RP2350 Linux"
+license = "MIT"
+
+# Its own workspace: the repository's other crates are for other targets.
+[workspace]
+
+[dependencies]
+rustls = { version = "0.23", default-features = false, features = ["std", "tls12"] }
+rustls-rustcrypto = "0.1.0-pre.0"
+webpki-roots = "1"
+png = "0.18"
+jpeg-decoder = { version = "0.3", default-features = false }
+gif = { version = "0.14", default-features = false, features = ["std"] }
+miniz_oxide = { version = "0.8", features = ["with-alloc"] }
+
+[profile.release]
+opt-level = "s"
+panic = "abort"
+lto = true
+codegen-units = 1
+strip = true
