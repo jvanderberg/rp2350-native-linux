@@ -17,6 +17,7 @@ those programs build with the cross tcc.
 | [`pulse/`](pulse/) | CPU, memory, network and processes, in the terminal and in an X11 window | `./build.sh && ./pulse` |
 | [`samples/`](samples/) | Small samples: `bogomips`, `mandel`, `xeyes`, `xgallery` | `./build.sh && ./mandel` |
 | [`httpd/`](httpd/README.md) | A small static file server | `./build.sh && ./httpd` |
+| [`crystalx/`](crystalx/README.md) | Browser-served crystalX X11 server and tabbed terminal (starts at boot on port 8080) | `./build.sh && ./crystalx-web` |
 | [`tm/`](tm/README.md) | A small tmux work-alike | `./build.sh && ./tm` |
 | [`xterm/`](xterm/README.md) | A terminal in an X11 window | `./build.sh`, see its README |
 | [`glassterm/`](glassterm/README.md) | A terminal with 256 colours on the HDMI display (the board boots into it) | `./build.sh && ./glassterm` |
