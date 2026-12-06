@@ -18,8 +18,9 @@ foreign.h, f_spear.h, the audio*.h and gfxv_*.h headers, wolfpal.inc and
 sodpal.inc. Files not listed below are unchanged.
 
 Left out: signon.c (the sign-on picture as a 64000-byte initializer, too big
-for tcc to compile on the board), the OPL2 emulators (mame/, dosbox/), the
-SDL_mixer sound code and the platform ports and project files.
+for tcc to compile on the board; fetch-shareware.sh makes signon.wl1 from
+it), the OPL2 emulators (mame/, dosbox/), the SDL_mixer sound code and the
+platform ports and project files.
 
 Replaced:
 - id_sd.c: a sound manager with the same interface that plays nothing (the
@@ -40,9 +41,12 @@ Changed (each says how at the top):
 - wl_state.c: a left shift of a negative number, which C leaves undefined,
   is now a multiplication.
 - wl_main.c, wl_game.c: no SDL_syswm or SDL_mixer headers.
+- wl_main.c: the sign-on picture is read from signon.wl1 (signon.EXT, for
+  the data's extension) beside the data; without it, only its background.
 - version.h: set up for the shareware data, version 1.4.
 
 Added (MIT): xwolf.c and SDL.h (the SDL calls the engine makes, on X11
 through ../lib/x11.h), build.sh, fetch-shareware.sh.
 
-Game data is not included: fetch-shareware.sh downloads the shareware.
+Game data is not included: fetch-shareware.sh downloads the shareware, and
+signon.c at the commit above for the sign-on picture.

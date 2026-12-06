@@ -11,6 +11,8 @@
 #   from flash, mkxiprom.py; at most 0x1F8000 bytes, up to the DTB), only
 #   when it differs from what the board holds.
 # usage: load.sh [--stub-only]
+# A running board's disks are synced first, over ssh (BOARD, default
+# root@rp2350.local), and its SD card remounted read-only.
 # Never written: the board config sector (0x103FF000) and /home
 # (0x10100000-0x101FFFFF, the user's jffs2).
 # 0x10200000-0x103F7FFF holds the xip romfs.
@@ -49,13 +51,31 @@ in_bootsel() {
   case $o in *"No accessible RP-series devices in BOOTSEL mode"*) return 1;; *) return 0;; esac
 }
 wait_bootsel() { for _ in $(seq 1 "$1"); do in_bootsel && return 0; sleep 1; done; return 1; }
-request_bootsel() {
+check_console_free() {
   local port
-  # the native console: the 1200-baud touch
-  for port in $(ls /dev/cu.usbmodemnative* 2>/dev/null); do
+  for port in /dev/cu.usbmodemnative*; do
+    [ -e "$port" ] || continue
     if lsof "$port" >/dev/null 2>&1; then
       echo "load.sh: $port is open in another program; close it and run again" >&2; exit 1
     fi
+  done
+}
+# Linux is reset without shutting down: first write out what it has
+# cached for its disks, and leave the SD card's FAT volume clean
+# (read-only), or files just copied to it are lost and its directories
+# damaged. BOARD: ssh login of the running board.
+sync_board() {
+  ssh -n -o BatchMode=yes -o ConnectTimeout=4 "${BOARD:-root@rp2350.local}" \
+    'sync; mount -o remount,ro /mnt/sd 2>/dev/null; sync' 2>/dev/null ||
+    echo "load.sh: no ssh to ${BOARD:-root@rp2350.local}; the board's disks are not synced" >&2
+}
+request_bootsel() {
+  local port
+  check_console_free
+  sync_board
+  # the native console: the 1200-baud touch
+  for port in /dev/cu.usbmodemnative*; do
+    [ -e "$port" ] || continue
     stty -f "$port" 1200 2>/dev/null || true
     wait_bootsel 5 && return 0
   done

@@ -10,8 +10,8 @@ sending about 8 KB a frame, and uses about 1.3 MB of the board's memory.
 
 ## Getting the game data
 
-The data isn't in this repository. On the Mac (it needs curl, unzip and
-7-Zip, `brew install sevenzip`):
+The data isn't in this repository. On the Mac (it needs curl, unzip, xxd
+and 7-Zip, `brew install sevenzip`):
 
 ```
 $ ./fetch-shareware.sh
@@ -19,7 +19,10 @@ $ ./fetch-shareware.sh
 
 This downloads the shareware, version 1.4, checks its MD5 and puts the eight
 `*.wl1` files in `data/`. The shareware is free to copy as it comes; see
-`data/READ1ST.TXT`.
+`data/READ1ST.TXT`. It also makes `signon.wl1`, the picture shown while the
+game starts, from Wolf4SDL's `signon.c` (the commit in [PROVENANCE](PROVENANCE)),
+which is too big for tcc to compile on the board. Without it the sign-on
+screen is only its red background.
 
 ## Building and running
 
