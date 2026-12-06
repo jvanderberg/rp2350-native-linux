@@ -131,14 +131,16 @@
 /* SD read slots: core 1 never writes Linux's RAM. It receives each block
  * of a read into one of RPIO_BLK_RD_SLOTS slots here, then sets the slot's
  * destination (an address in the request's buffers) and the block's CRC16
- * and bumps RD_FILLED; Linux copies the block out, checks the copy against
- * the CRC and bumps RD_COPIED. Core 1 fills a slot only once it is copied.
+ * and bumps RD_FILLED, ringing RPIO_BELL_BLK once RD_BATCH blocks wait
+ * (DONE rings for the rest); Linux copies the block out (checking the copy
+ * against the CRC with rp2350-sd's verify_crc) and bumps RD_COPIED. Core 1 fills a slot only once it is copied.
  * Linux sets RD_ON at probe (while it is 0, core 1 writes the blocks
  * straight into the request's buffers). */
 #define RPIO_BLK_RD		0x3900
 #define RPIO_BLK_RD_FILLED	(RPIO_BLK_RD + 0x00)	/* core 1 */
 #define RPIO_BLK_RD_COPIED	(RPIO_BLK_RD + 0x04)	/* Linux */
 #define RPIO_BLK_RD_ON		(RPIO_BLK_RD + 0x08)	/* Linux: 1 */
+#define RPIO_BLK_RD_BATCH	(RPIO_BLK_RD + 0x0c)	/* Linux: blocks per ring (0: 1) */
 #define RPIO_BLK_RD_DEST	(RPIO_BLK_RD + 0x10)	/* core 1: [slot] */
 #define RPIO_BLK_RD_CRC		(RPIO_BLK_RD + 0x20)	/* core 1: [slot] */
 #define RPIO_BLK_RD_SLOT	0x3a00			/* 512 bytes each */

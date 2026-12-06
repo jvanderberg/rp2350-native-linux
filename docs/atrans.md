@@ -55,6 +55,20 @@ The kernel loads it once per binary and every process running that binary
 shares it, so a further process running the same binary costs only its
 data, and `fork` never copies text.
 
+### The SRAM text
+
+A v3 binary may also put read-only code at `RP2350_SRAM_UTEXT`
+(0x20058000, `asm/rp2350-sram.h`), up to the I/O area at 0x20068000 (64 KiB): a
+`PT_LOAD` of its own, which then runs from SRAM instead of through the XIP
+cache ([memory.md](memory.md#the-free-sram)). There is one such region, so
+one program at a time has it; it is loaded at the program's first exec,
+with its text window, and is free again when the last process running it
+has exited or exec'd. `busybox-atrans-sram` is the one that uses it: its
+hottest functions are there (`atrans/busybox-sram.lds.inc`, by
+`tools/hot-utext.py`), linked by `busybox-atrans.sh` with
+`atrans-v3.ld` plus a `.sram.text` section (`busybox-sram.ld`); calls between it and the text
+window go through the linker's long-branch veneers.
+
 ### Linking
 
 - `tests/atrans-v3.ld` places `.text`, `.rodata`, `.ARM.exidx` and
@@ -77,6 +91,10 @@ data, and `fork` never copies text.
 
 - `PT_LOAD`s in the text window must be read-only with
   `p_filesz == p_memsz` (no bss). Otherwise exec fails with `EINVAL`.
+- So must a `PT_LOAD` in the SRAM text, and it needs a text window too.
+  When the kernel has no SRAM for it (the HDMI display has that SRAM, or a
+  kernel without `CONFIG_RP2350_SRAM_UTEXT`), exec fails with `ENOEXEC`;
+  while another program's SRAM text is in use, with `ETXTBSY`.
 - Writable `PT_LOAD`s go in the data window. The stack region is
   [0x11000020, lowest data `p_vaddr`).
 - A program with no data segment gets a 64 KiB stack and its heap after it.
@@ -124,11 +142,13 @@ data, and `fork` never copies text.
   `MAP_FIXED` past the top. The block grows by half again plus 32 KiB of
   slack, up to the 4 MiB window. Window addresses never change.
   - **In place,** when the space right after the block is free (in the
-    pool, blocks next to it can be slid away to make it so). One cache flush
-    and a new SIZE follow. There is no copy and no second block.
-  - **Otherwise by moving:** a new block, a copy of what is in use from the
-    cached window to the new block's uncached alias, a flush, an ATRANS4
-    write, and the old block freed. The copy runs without sleeping, so no
+    pool, blocks next to it can be slid away to make it so). A new SIZE
+    follows, after a cache flush only if the new pages come from the page
+    allocator or the block moved. There is no copy and no second block.
+  - **Otherwise by moving:** a new block, a flush, a copy of what is in use
+    from the old block's uncached alias to the new one's (through a bounce
+    buffer, below), another flush, an ATRANS4 write, and the old block
+    freed. The copy runs without sleeping, so no
     other task (or thread of the process) can touch the window meanwhile.
 - **Shrinking:** after `munmap` or a `brk` shrink, the block gives back its
   top in place when at least 64 KiB and a quarter of it are unused.
@@ -170,8 +190,11 @@ allocator:
 - **The text cache:** `struct atrans_text`, keyed by inode, size and mtime.
   A running binary can't be written (`ETXTBSY`), so the key is stable while
   any process uses it.
-- The first exec allocates a contiguous block for the text, reads the file
-  into it through its kernel address, and flushes the cache. Later execs and
+- The first exec allocates a contiguous block for the text and reads the
+  file into it through a bounce page and the block's uncached alias, zeroing
+  only the gaps between segments; no flush is needed. An SRAM text
+  ([above](#the-sram-text)) is read straight into SRAM, which has no cache
+  in front of it, also zeroing only what its segments leave. Later execs and
   every `fork` take a reference. The last exit or exec frees the block.
 - **Switching:** ATRANS7 is rewritten in the same critical section as
   ATRANS4, after the same flush, and only when the next process runs a
@@ -199,9 +222,9 @@ has a 136 KiB data block (64 KiB stack, data and heap), against about
 ### fork copies only what is in use
 
 `dup_mmap` (nommu) calls the driver. The child gets a block of
-`used + 32 KiB` (at most the parent's size). The driver copies three things
-from the cached window (the parent is current) to the child's uncached
-alias:
+`used + 32 KiB` (at most the parent's size). The driver cleans the cache
+(the parent is current: its dirty lines go to PSRAM) and copies three things
+from the parent's uncached alias to the child's:
 
 - the stack from the user sp up to the image
 - image and heap up to `brk`
@@ -212,8 +235,37 @@ stack region, the whole stack region is copied instead. Memory the child is
 not given a copy of (below sp, past `brk`) is not zeroed. Programs never see
 it as fresh memory: `brk` growth and `mmap` zero their pages.
 
-Copying runs at about 19 MB/s, so the cost of `fork` grows with the memory
-in use: about 5 ms for a small process, and about 60 ms with 1 MiB of heap.
+Copying runs at about 24 MB/s, so the cost of `fork` grows with the memory
+in use: about 3 ms for a small process, and about 46 ms with 1 MiB of heap.
+
+### Writing blocks: the uncached alias, in bursts
+
+The QMI keeps chip select asserted for a while after a transfer (COOLDOWN)
+and continues the next one without a new command when it is sequential and
+in the same direction, up to a 1 KiB page (PAGEBREAK). Through the cached
+window, every write first reads its 8-byte line from PSRAM (write-allocate)
+and writes it back later, so reads and writes alternate and nothing
+streams. So the driver writes new memory through the uncached alias
+(measured, 256 KiB on the board):
+
+| Operation | Through the cache | Uncached |
+|---|---|---|
+| Zeroing (`brk`, `mmap`) | 14.7 MB/s | 54 MB/s |
+| PSRAM to PSRAM | 21.7 MB/s (cached source) | 24 MB/s through a bounce buffer |
+
+- **Zeroing** (`brk` growth, `mmap`): the window's lines for the range are
+  dropped first, unwritten (the whole range is overwritten): invalidated
+  by address, or, past 32 KiB, the whole cache cleaned and invalidated.
+  Room that growth in place has just added has no lines, so nothing is
+  dropped for it. Partial lines at either end go through the window.
+- **`mmap` of a file** reads through a bounce page into the uncached alias,
+  and zeroes only what lies past the file's end.
+- **Copies** (fork, growth by moving, pool moves) go in 1 KiB chunks through
+  a bounce buffer: a chunk is read in one sequential run and written out in
+  another. The buffer is kernel RAM, small enough to stay in the cache;
+  reading the source through the cache instead would evict it (16 MB/s).
+- **Shared text** is read the same way as a mapped file, and only the gaps
+  between its segments and the end of its last page are zeroed.
 
 ### Switching, cache rules, MPU
 
@@ -229,21 +281,28 @@ in use: about 5 ms for a small process, and about 60 ms with 1 MiB of heap.
   window) must still be undone, or the task returns to user mode through a
   stale or empty window and the kernel's store of the exception frame on the
   user stack faults with interrupts off.
-- **Cost:** about 130 µs of flush and ATRANS write per switch. Refilling the
-  16 KiB XIP cache, which serves the kernel's data and the kernel code
-  outside SRAM too, brings a whole switch to about 180 µs: a pipe round trip
-  between two ATRANS processes (two switches) takes about 0.35 ms, against
-  0.10 ms between two FDPIC processes.
+- **Cost:** about 58 µs of flush and ATRANS write per switch (the flush
+  loop is unrolled and kernel stacks live in SRAM; 29 µs with nothing dirty).
+  Refilling the 16 KiB XIP cache, which serves the kernel's data and the
+  kernel code outside SRAM too, brings a whole switch to about 130 µs: a pipe
+  round trip between two ATRANS processes (two switches) takes about 0.26 ms,
+  against 0.07 ms between two FDPIC processes.
 - **Cache invariant:** lines tagged with window addresses only ever belong to
   the loaded block. So an unloaded block can be read and written through the
   uncached untranslated alias (0x1d000000 + device offset).
-- **New blocks:** a newly allocated block, or in-place growth, may still have
-  dirty lines under its kernel address from earlier kernel use. The cache is
-  flushed before the block is written any other way.
+- **New blocks:** a block, or in-place growth, from the page allocator may
+  still have dirty lines under its kernel address from earlier kernel use.
+  The cache is flushed before the block is written any other way. Pool
+  memory has no dirty lines under its kernel address (the pool flushes when
+  it takes pages, and swap I/O, the only user of a block's kernel address,
+  flushes after it), so a block from the pool needs no flush, and a pool
+  block moved while no window shows it needs none either.
 - **MPU (PMSAv8) while an ATRANS process is current:**
   - Region 0 is [window + 32, block top), read-write.
   - Region 1 is the thread pointer granule, read-only.
   - Region 2 is the shared text, read-only and executable.
+  - Region 3 is the SRAM text, if the program has one, read-only and
+    executable.
   - The MPU runs with `PRIVDEFENA`, so the kernel keeps the default map.
     Other processes run with the MPU off.
   - PMSAv8 has no "kernel read-write, user read-only" encoding, so the

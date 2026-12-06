@@ -15,3 +15,4 @@ obj-$(CONFIG_RP2350_PWM) += rp2350-pwm.o
 obj-$(CONFIG_RP2350_ADC) += rp2350-adc.o
 obj-$(CONFIG_RP2350_PIO) += rp2350-pio.o
 obj-$(CONFIG_RP2350_TRNG) += rp2350-trng.o
+obj-$(CONFIG_RP2350_SRAM_STACKS) += rp2350-sram.o

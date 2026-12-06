@@ -103,6 +103,32 @@ config RP2350_HOT_TEXT
 	  /proc/pcsample profiles. The kernel runs from flash through the
 	  16 KiB XIP cache, and these few KiB are most of its time.
 
+config RP2350_SRAM_STACKS
+	bool "User tasks' kernel stacks in the free SRAM"
+	depends on ARCH_RP2350 && OF && !RP2350_SRAM_DATA && !VMAP_STACK
+	help
+	  Take the SRAM the sram-text node describes (what the kernel image
+	  leaves free below the I/O area; less the HDMI display's area when
+	  the display is on), but for its first 4 KiB, as 8 KiB slots for the
+	  kernel stacks of tasks that ATRANS processes fork, once "stacks on"
+	  is written to /proc/sram (S95sram does, at the end of the boot).
+	  Kernel threads, FDPIC processes' children, and tasks forked while
+	  every slot is taken get theirs from the page allocator. The stack is
+	  written on every syscall and interrupt; in SRAM it is never in the
+	  XIP cache that ATRANS switches flush. /proc/sram shows the slots.
+
+config RP2350_SRAM_UTEXT
+	bool "An ATRANS program's hottest code in the free SRAM"
+	depends on RP2350_SRAM_STACKS && RP2350_ATRANS
+	help
+	  Keep [RP2350_SRAM_UTEXT, 0x20068000) of that SRAM (asm/rp2350-sram.h)
+	  for the SRAM text of one ATRANS program at a time: a read-only
+	  PT_LOAD linked there (busybox-atrans-sram, atrans/busybox-atrans.sh), loaded at its first
+	  exec and run from SRAM by every process running the program, the
+	  MPU's region 3 letting user mode execute it. The stacks get the
+	  rest. Off while the HDMI display has that SRAM: such a program
+	  then fails to exec (ENOEXEC), and overlay-init doesn't use it.
+
 config RP2350_PCSAMPLE
 	bool "/proc/pcsample: a sampling profiler (NMI)"
 	depends on ARCH_RP2350

@@ -36,10 +36,15 @@
  * Cache rules (the XIP cache is virtually tagged, write-back): lines tagged
  * with window addresses only ever belong to the loaded block (every ATRANS4
  * change is preceded by a full clean + invalidate), so an unloaded block can
- * be read and written through the uncached alias. A newly allocated block
- * may still have dirty lines under its kernel address (kva) from its last
- * kernel use: the cache is flushed before the block is written any other
- * way. The kernel never touches a block through its kva.
+ * be read and written through the uncached alias. A block newly taken from
+ * the page allocator may still have dirty lines under its kernel address
+ * (kva) from its last kernel use: the cache is flushed before the block is
+ * written any other way. Pool memory has none (the pool flushes when it
+ * takes pages, swap I/O flushes after it), so pool blocks skip that flush.
+ * Apart from swap I/O, the kernel never touches a block through its kva:
+ * new memory (brk, mmap, text, fork and growth copies, pool moves) is
+ * written through the uncached alias, which streams sequential stores in
+ * QMI bursts where the cached window would read every line first.
  *
  * Kernel RAM is the same PSRAM through ATRANS5/6 at CONFIG_DRAM_BASE (boot
  * stub: device offset 0 there), so a block's device offset is
@@ -68,11 +73,24 @@
 #include <linux/workqueue.h>
 #include <asm/mmu_context.h>
 #include <asm/rp2350-atrans.h>
+#include <asm/rp2350-sram.h>
 #include <asm/thread_notify.h>
 #include "rp2350-atrans-internal.h"
 
 static LIST_HEAD(texts);
 static DEFINE_MUTEX(text_lock);
+
+/*
+ * SRAM text (rp2350-sram.c): a v3 program may also link read-only code at
+ * RP2350_SRAM_UTEXT, its hottest functions, which then run from SRAM
+ * instead of through the XIP cache. There is one such region, so one such
+ * text at a time: utext is the text whose code is there, under text_lock,
+ * and the region is free again once that text's last user is gone. An exec
+ * that fills it holds utext_mutex, so the same program exec'd twice at once
+ * fills it once.
+ */
+static struct atrans_text *utext;
+static DEFINE_MUTEX(utext_mutex);
 
 unsigned long loaded;			/* kva of the block ATRANS4 maps, 0: none */
 static unsigned long loaded_text;	/* kva of the text block ATRANS7 maps */
@@ -82,6 +100,14 @@ static inline unsigned long mm_tsize(struct mm_struct *mm)
 	struct rp2350_atrans_mm *a = mm ? mm->context.atrans : NULL;
 
 	return a && a->text ? a->text->size : 0;
+}
+
+/* the size of mm's SRAM text (from RP2350_SRAM_UTEXT), 0: none */
+static inline unsigned long mm_hsize(struct mm_struct *mm)
+{
+	struct rp2350_atrans_mm *a = mm ? mm->context.atrans : NULL;
+
+	return a && a->text && a->text->hot_end ? a->text->hot_end - RP2350_SRAM_UTEXT : 0;
 }
 
 static struct {
@@ -98,14 +124,23 @@ static inline u32 cycles(void)
 	return readl_relaxed(DWT_CYCCNT);
 }
 
-/* Clean (high address) and invalidate every set/way. Interrupts off. */
+/*
+ * Clean (high address) and invalidate every set/way. Interrupts off. On
+ * every switch between ATRANS processes: unrolled by 8 lines, the two
+ * bases in registers and the offsets immediates, so the loop is stores
+ * (clean, then invalidate, line by line, as before) and little else.
+ */
 void xip_flush_all(void)
 {
-	unsigned long o;
+	volatile u8 *hi = (volatile u8 *)(XIP_MAINT + XIP_SETWAY_HI + 1);
+	volatile u8 *lo = (volatile u8 *)XIP_MAINT;
+	volatile u8 *end = lo + XIP_CACHE;
 
-	for (o = 0; o < XIP_CACHE; o += XIP_LINE) {
-		writeb_relaxed(0, (void __iomem *)(XIP_MAINT + XIP_SETWAY_HI + o + 1));
-		writeb_relaxed(0, (void __iomem *)(XIP_MAINT + o));
+	BUILD_BUG_ON(XIP_CACHE % (8 * XIP_LINE));
+	for (; lo < end; lo += 8 * XIP_LINE, hi += 8 * XIP_LINE) {
+#define XF(i)	do { hi[(i) * XIP_LINE] = 0; lo[(i) * XIP_LINE] = 0; } while (0)
+		XF(0); XF(1); XF(2); XF(3); XF(4); XF(5); XF(6); XF(7);
+#undef XF
 	}
 	mb();
 }
@@ -118,6 +153,8 @@ void xip_flush_all(void)
  *   region 1: [window, window + 32), read-only: the thread pointer word
  *   region 2: [text window, + text block size), read-only and executable
  *             (v3 programs; disabled for v2 ones)
+ *   region 3: [RP2350_SRAM_UTEXT, + its size), read-only and executable:
+ *             the program's SRAM text, if it has one (disabled otherwise)
  * Everything else (kernel RAM, MMIO, SRAM, flash, the window past the
  * block) faults as MemManage -> SIGSEGV. Other processes run with the MPU
  * off, as stock nommu. The regions are non-shareable like the default
@@ -139,15 +176,17 @@ void xip_flush_all(void)
 
 static unsigned long mpu_size;		/* size of the window the MPU allows, 0: MPU off */
 static unsigned long mpu_tsize;		/* size of the text region allowed */
+static unsigned long mpu_hsize;		/* size of the SRAM text region allowed */
 
 /* MPU for mm (NULL or not ATRANS: off). Interrupts off. */
 void mpu_confine(struct mm_struct *mm)
 {
 	unsigned long size = mm && mm->context.atrans_kva ? mm->context.atrans_size : 0;
 	unsigned long tsize = size ? mm_tsize(mm) : 0;
+	unsigned long hsize = size ? mm_hsize(mm) : 0;
 
 	rp2350_atrans_dev_mpu(size ? mm : NULL);	/* device ranges, regions 5-7 */
-	if (size == mpu_size && tsize == mpu_tsize)
+	if (size == mpu_size && tsize == mpu_tsize && hsize == mpu_hsize)
 		return;
 	writel_relaxed(0, M33_MPU_CTRL);
 	if (size) {
@@ -157,12 +196,17 @@ void mpu_confine(struct mm_struct *mm)
 		writel_relaxed(2, M33_MPU_RNR);
 		writel_relaxed(ATRANS_TEXT | RBAR_AP_RO_ANY, M33_MPU_RBAR);
 		writel_relaxed(tsize ? ((ATRANS_TEXT + tsize - 1) & ~0x1fUL) | RLAR_EN : 0, M33_MPU_RLAR);
+		writel_relaxed(3, M33_MPU_RNR);
+		writel_relaxed(RP2350_SRAM_UTEXT | RBAR_AP_RO_ANY, M33_MPU_RBAR);
+		writel_relaxed(hsize ? ((RP2350_SRAM_UTEXT + hsize - 1) & ~0x1fUL) | RLAR_EN : 0,
+			       M33_MPU_RLAR);
 		writel_relaxed(M33_MPU_PRIVDEFENA | M33_MPU_ENABLE, M33_MPU_CTRL);
 	}
 	dsb(sy);
 	isb();
 	mpu_size = size;
 	mpu_tsize = tsize;
+	mpu_hsize = hsize;
 }
 
 /* Point ATRANS4 (and, for the current process, the MPU) at a block. The
@@ -322,9 +366,9 @@ void rp2350_atrans_fault_dump(void)
 	pr_emerg("fault: CFSR %08x HFSR %08x MMFAR %08x BFAR %08x\n",
 		 readl_relaxed((void __iomem *)0xe000ed28), readl_relaxed((void __iomem *)0xe000ed2c),
 		 readl_relaxed((void __iomem *)0xe000ed34), readl_relaxed((void __iomem *)0xe000ed38));
-	pr_emerg("atrans: ATRANS4 %08x ATRANS7 %08x loaded %08lx text %08lx mpu %lu/%lu KiB\n",
+	pr_emerg("atrans: ATRANS4 %08x ATRANS7 %08x loaded %08lx text %08lx mpu %lu/%lu/%lu KiB\n",
 		 readl_relaxed(QMI_ATRANS4), readl_relaxed(QMI_ATRANS7), loaded, loaded_text,
-		 mpu_size >> 10, mpu_tsize >> 10);
+		 mpu_size >> 10, mpu_tsize >> 10, mpu_hsize >> 10);
 	if (mm && mm->context.atrans)
 		pr_emerg("atrans: %s[%d] block %08lx %lu KiB, text %08lx, swap %s\n",
 			 current->comm, task_pid_nr(current), mm->context.atrans_kva,
@@ -372,11 +416,15 @@ bool rp2350_atrans_access_ok(unsigned long addr, unsigned long size)
 	if (addr >= ATRANS_WINDOW + ATRANS_TPSIZE && size <= win &&
 	    addr - ATRANS_WINDOW <= win - size)
 		return true;
-	/* the shared text, for reading: the write paths (put_user,
-	 * copy_to_user, clear_user, futex ops) refuse it, patched in
+	/* the shared text and SRAM text, for reading: the write paths (put_user,
+	 * copy_to_user, clear_user, futex ops) refuse them, patched in
 	 * asm/uaccess.h and asm/futex.h (rp2350_atrans_ro) */
 	win = mm_tsize(mm);
-	return win && addr >= ATRANS_TEXT && size <= win && addr - ATRANS_TEXT <= win - size;
+	if (win && addr >= ATRANS_TEXT && size <= win && addr - ATRANS_TEXT <= win - size)
+		return true;
+	win = mm_hsize(mm);
+	return win && addr >= RP2350_SRAM_UTEXT && size <= win &&
+	       addr - RP2350_SRAM_UTEXT <= win - size;
 }
 EXPORT_SYMBOL(rp2350_atrans_access_ok);
 
@@ -430,14 +478,16 @@ unsigned long rp2350_atrans_task_size_max(void)
 EXPORT_SYMBOL(rp2350_atrans_task_size_max);
 
 /* strnlen_user()/strncpy_from_user() (lib/, patched by apply.sh): the end
- * of the region holding the string, which may be in the text window */
+ * of the region holding the string, which may be in the text window or SRAM text */
 unsigned long rp2350_atrans_str_max(unsigned long addr)
 {
 	struct mm_struct *mm = current->mm;
-	unsigned long tsize = mm_tsize(mm);
+	unsigned long tsize = mm_tsize(mm), hsize = mm_hsize(mm);
 
 	if (tsize && addr >= ATRANS_TEXT && addr < ATRANS_TEXT + tsize)
 		return ATRANS_TEXT + tsize;
+	if (hsize && addr >= RP2350_SRAM_UTEXT && addr < RP2350_SRAM_UTEXT + hsize)
+		return RP2350_SRAM_UTEXT + hsize;
 	return rp2350_atrans_task_size_max();
 }
 EXPORT_SYMBOL(rp2350_atrans_str_max);
@@ -790,19 +840,40 @@ static void drop_caches_swapping(void)
 	queue_work(system_long_wq, &drop_work);
 }
 
-/* A new block with no stale cache lines for it (callers fill it next):
- * physically contiguous, exactly `size`. No OOM killer: the caller gets
- * ENOMEM. alloc_pages_exact is the fallback, as it may reclaim a little. */
+/*
+ * A new block with no dirty cache lines under its kernel address (callers
+ * fill it next, through the uncached alias, the window or, for swap I/O,
+ * the kva): physically contiguous, exactly `size`. No OOM killer: the
+ * caller gets ENOMEM. alloc_pages_exact is the fallback, as it may reclaim
+ * a little.
+ *
+ * Only memory from the page allocator needs the cache flushed: the kernel
+ * may have left dirty lines under its kva, which written back later would
+ * land on the block's contents. A pool block has none (the pool flushes
+ * when pages join it, rp2350-atrans-pool.c, and whoever writes a block
+ * through its kva flushes before letting go of it: swap I/O), nor any
+ * window lines (only the loaded block has them), so it skips the flush,
+ * and the 16 KiB cache keeps the kernel's and the current process's
+ * working sets.
+ */
 #define BLOCK_WAIT	(3 * HZ)
+
+/* the pool first (rp2350-atrans-pool.c), then a run of the page allocator */
+static void *block_try(unsigned long size, bool *pooled)
+{
+	void *p = (void *)atrans_pool_alloc(size);
+
+	*pooled = p;
+	return p ?: (void *)run_alloc(size >> PAGE_SHIFT);
+}
 
 unsigned long block_alloc(unsigned long size)
 {
 	unsigned long r0 = st.reserve, tries = 0;
-	void *p = (void *)atrans_pool_alloc(size);	/* the pool first (rp2350-atrans-pool.c) */
 	unsigned long flags, until;
+	bool pooled;
+	void *p = block_try(size, &pooled);
 
-	if (!p)
-		p = (void *)run_alloc(size >> PAGE_SHIFT);
 	if (!p)
 		p = alloc_pages_exact(size, GFP_KERNEL | __GFP_NORETRY | __GFP_NOWARN);
 	if (!p)
@@ -813,9 +884,7 @@ unsigned long block_alloc(unsigned long size)
 			drop_caches_swapping();
 		else
 			drop_caches();
-		p = (void *)atrans_pool_alloc(size);
-		if (!p)
-			p = (void *)run_alloc(size >> PAGE_SHIFT);
+		p = block_try(size, &pooled);
 	}
 	/* swap other processes out (may sleep; callers re-check that their
 	 * block is loaded after block_alloc). For BLOCK_WAIT at most: each
@@ -824,9 +893,7 @@ unsigned long block_alloc(unsigned long size)
 	 * growth fails with ENOMEM instead of waiting for ever. */
 	until = jiffies + BLOCK_WAIT;
 	while (!p && (++tries, rp2350_atrans_swap_reclaim(size))) {
-		p = (void *)atrans_pool_alloc(size);	/* swap-out may have freed pool space */
-		if (!p)
-			p = (void *)run_alloc(size >> PAGE_SHIFT);
+		p = block_try(size, &pooled);	/* swap-out may have freed pool space */
 		if (!p && (time_after(jiffies, until) || fatal_signal_pending(current))) {
 			st.gaveup++;
 			break;
@@ -837,9 +904,7 @@ unsigned long block_alloc(unsigned long size)
 		struct task_struct *prev = reserve_low;
 
 		reserve_low = current;
-		p = (void *)atrans_pool_alloc(size);
-		if (!p)
-			p = (void *)run_alloc(size >> PAGE_SHIFT);
+		p = block_try(size, &pooled);
 		reserve_low = prev;
 		if (p)
 			st.lowres++;
@@ -859,9 +924,11 @@ unsigned long block_alloc(unsigned long size)
 				    z ? high_wmark_pages(z) << 2 : 0, st.reserve - r0, tries, d);
 		return 0;
 	}
-	local_irq_save(flags);
-	xip_flush_all();
-	local_irq_restore(flags);
+	if (!pooled) {
+		local_irq_save(flags);
+		xip_flush_all();
+		local_irq_restore(flags);
+	}
 	st.live++;
 	st.live_bytes += size;
 	return (unsigned long)p;
@@ -958,14 +1025,66 @@ bool atrans_may_move(struct mm_struct *mm, struct atrans_text *t)
 }
 
 /*
+ * PSRAM to PSRAM through the uncached alias, in chunks through a bounce
+ * buffer. Uncached loads and stores alternating word by word cost the QMI
+ * a new command each (9.5 MB/s, docs/qmi-atrans.md); a chunk read in one
+ * sequential run and written out in another lets COOLDOWN keep each run in
+ * one burst (up to PAGEBREAK, 1 KiB: bigger chunks gain nothing). The
+ * buffer is kernel RAM, so cached, but small enough to stay in the cache
+ * while a copy runs: after the first chunk, going through it moves nothing
+ * over the QMI between the runs. Every switch empties the cache, so a copy
+ * starts with the buffer cold (a line fill per 8 bytes of it, then as much
+ * written back): 1 KiB keeps that from showing in a small fork.
+ * One buffer: the callers don't sleep (UP, not preemptible) and no
+ * interrupt handler copies blocks.
+ */
+#define BOUNCE		1024
+static u8 bounce[BOUNCE] __aligned(32);
+
+/* forward: dst below src, or apart */
+static void psram_copy(void *dst, const void *src, unsigned long n)
+{
+	unsigned long c;
+
+	for (; n; n -= c, dst += c, src += c) {
+		c = min(n, BOUNCE);
+		memcpy(bounce, src, c);
+		memcpy(dst, bounce, c);
+	}
+}
+
+/* any overlap: a chunk is all read before any of it is written, so a move
+ * up goes from the end */
+static void psram_move(void *dst, const void *src, unsigned long n)
+{
+	unsigned long c;
+
+	if (dst <= src || dst >= src + n) {
+		psram_copy(dst, src, n);
+		return;
+	}
+	while (n) {
+		c = min(n, BOUNCE);
+		n -= c;
+		memcpy(bounce, src + n, c);
+		memcpy(dst + n, bounce, c);
+	}
+}
+
+/*
  * Move a block that isn't in use from src to dst (the pool's compaction,
  * rp2350-atrans-pool.c): mm's data block, or the shared text t. Another
  * process's block only if its mmap lock is free (not growing, forking,
  * being swapped out or read through /proc); the current process's only
  * when it allows it (TIF_ATRANS_ALLOC), and then the windows are repointed at
  * once. Otherwise at the next switch to the process. Copied through the
- * uncached alias after a full cache flush. Nothing here sleeps, so no task
- * runs meanwhile (UP, not preemptible).
+ * uncached alias. Nothing here sleeps, so no task runs meanwhile (UP, not
+ * preemptible).
+ *
+ * The cache is flushed first only when a window shows the block, or the
+ * windows are repointed: a block no window shows has no lines (window
+ * lines belong to the loaded blocks, text lines are never dirty), and pool
+ * memory has no dirty lines under its kva (block_alloc), dst included.
  */
 bool atrans_block_move(struct mm_struct *mm, struct atrans_text *t, unsigned long src,
 		       unsigned long dst, unsigned long size)
@@ -1000,7 +1119,8 @@ bool atrans_block_move(struct mm_struct *mm, struct atrans_text *t, unsigned lon
 		self = cur && cur->context.atrans && cur->context.atrans->text == t;
 	}
 	local_irq_save(flags);
-	xip_flush_all();		/* its lines, window or kva, to PSRAM */
+	if (self || (mm && loaded == src) || (t && loaded_text == src))
+		xip_flush_all();	/* its window lines to PSRAM */
 	if (mm && loaded == src)
 		atrans_map(0, 0);
 	if (t && loaded_text == src) {
@@ -1011,8 +1131,8 @@ bool atrans_block_move(struct mm_struct *mm, struct atrans_text *t, unsigned lon
 		loaded_text = 0;
 	}
 	local_irq_restore(flags);
-	memmove(notrans(dst), notrans(src), size);
-	mb();
+	psram_move(notrans(dst), notrans(src), size);
+	dsb(sy);
 	local_irq_save(flags);
 	if (mm)
 		mm->context.atrans_kva = dst;
@@ -1088,23 +1208,35 @@ void atrans_for_each_used(struct mm_struct *mm, unsigned long sp,
 }
 
 struct copy_arg {
-	unsigned long dst, n;
+	unsigned long dst, src, n;
 };
 
+/* uncached to uncached, through the bounce buffer */
 static void copy_range(unsigned long off, unsigned long len, void *v)
 {
 	struct copy_arg *c = v;
 
-	memcpy(notrans(c->dst) + off, (void *)(ATRANS_WINDOW + off), len);
+	psram_copy(notrans(c->dst) + off, notrans(c->src) + off, len);
 	c->n += len;
 }
 
+/*
+ * The window's dirty lines are cleaned first, and the block read through
+ * its uncached alias: reading the window through the cache fills 8-byte
+ * lines (23 MB/s), and those fills evict the bounce buffer (16 MB/s for
+ * the copy, against 24 MB/s uncached; measured on the board, 256 KiB).
+ * mm is current and loaded; nothing here sleeps.
+ */
 static unsigned long copy_used(struct mm_struct *mm, unsigned long dst, unsigned long sp)
 {
-	struct copy_arg c = { dst, 0 };
+	struct copy_arg c = { dst, mm->context.atrans_kva, 0 };
+	unsigned long flags;
 
+	local_irq_save(flags);
+	xip_flush_all();
+	local_irq_restore(flags);
 	atrans_for_each_used(mm, sp, copy_range, &c);
-	mb();
+	dsb(sy);
 	return c.n;
 }
 
@@ -1145,8 +1277,15 @@ static unsigned long grow_target(unsigned long old, unsigned long need)
  * Grow current's block to cover at least `need` bytes of window: allocate,
  * copy what is in use, repoint ATRANS4 and the MPU, free the old block.
  * mm == current->mm, mmap lock held for writing.
+ *
+ * *clean: the window address from which up the cache holds no line of the
+ * block now (ATRANS_WEND: unknown), for the caller zeroing or filling the
+ * new room through the uncached alias right away (win_zero), before
+ * anything else can touch the window. Growth in place leaves no line past
+ * the old size (nothing reaches past SIZE, and every earlier shrink or move
+ * flushed); a flush leaves none at all.
  */
-static int atrans_grow(struct mm_struct *mm, unsigned long need)
+static int atrans_grow(struct mm_struct *mm, unsigned long need, unsigned long *clean)
 {
 	unsigned long old = mm->context.atrans_size, okva = mm->context.atrans_kva;
 	unsigned long size, kva, flags, n;
@@ -1154,6 +1293,7 @@ static int atrans_grow(struct mm_struct *mm, unsigned long need)
 	u32 c0, c;
 	int i;
 
+	*clean = ATRANS_WEND;
 	need = PAGE_ALIGN(need);
 	if (need <= old)
 		return 0;
@@ -1182,7 +1322,19 @@ static int atrans_grow(struct mm_struct *mm, unsigned long need)
 	if (n) {
 in_place:
 		local_irq_save(flags);
-		xip_flush_all();	/* stale lines under the new pages' kva */
+		/*
+		 * Pages from the page allocator may have stale lines under
+		 * their kva, and a different BASE needs a flush; a pool
+		 * block that stays where the window shows it only gets a
+		 * bigger SIZE: its lines stay valid, and the pool's new pages
+		 * have no kva lines (block_alloc).
+		 */
+		if (!atrans_pool_has(okva) || loaded != okva) {
+			xip_flush_all();
+			*clean = ATRANS_WINDOW;
+		} else {
+			*clean = ATRANS_WINDOW + old;
+		}
 		atrans_map(okva, size);
 		set_block(mm, okva, size);
 		mpu_confine(mm);
@@ -1218,15 +1370,16 @@ in_place:
 	okva = mm->context.atrans_kva;
 	ensure_loaded(mm);
 	c0 = cycles();
-	/* nothing below sleeps: no other task can touch the window meanwhile */
+	/* nothing below sleeps: no other task can touch the window meanwhile;
+	 * copy_used() already flushed the window lines of the old block */
 	n = copy_used(mm, kva, current_pt_regs()->ARM_sp);
 	local_irq_save(flags);
-	xip_flush_all();		/* window lines belong to the old block */
 	atrans_map(kva, size);
 	set_block(mm, kva, size);
 	mpu_confine(mm);
 	tp_store(current_thread_info()->tp_value[0]);	/* not copied */
 	local_irq_restore(flags);
+	*clean = ATRANS_WINDOW + ATRANS_TPSIZE;		/* (tp_store's line) */
 	block_free(okva, old);
 	c = cycles() - c0;
 	st.grows++;
@@ -1270,21 +1423,17 @@ static void atrans_maybe_shrink(struct mm_struct *mm)
 /* ---- shared text ------------------------------------------------------------- */
 
 /*
- * Read len bytes of file at *pos into the text block at kva, at offset off.
- * A block in the kernel's RAM directly; one in the high pool through a
- * bounce page and the uncached alias. Returns the bytes read or an error.
+ * Read len bytes of file at *pos into the text block at kva, at offset off,
+ * through the bounce page b and the uncached alias (any block: one in the
+ * high pool has no kernel address, and through the cached kva every line
+ * would be read from PSRAM first and written back later). Returns the
+ * bytes read or an error.
  */
-static ssize_t text_read(struct file *file, unsigned long kva, unsigned long off, size_t len,
-			 loff_t *pos)
+static ssize_t text_read(struct file *file, void *b, unsigned long kva, unsigned long off,
+			 size_t len, loff_t *pos)
 {
 	ssize_t r = 0, done = 0;
-	void *b;
 
-	if (block_direct(kva))
-		return kernel_read(file, (void *)(kva + off), len, pos);
-	b = (void *)__get_free_page(GFP_KERNEL);
-	if (!b)
-		return -ENOMEM;
 	while ((size_t)done < len) {
 		r = kernel_read(file, b, min_t(size_t, len - done, PAGE_SIZE), pos);
 		if (r <= 0)
@@ -1292,20 +1441,20 @@ static ssize_t text_read(struct file *file, unsigned long kva, unsigned long off
 		memcpy(notrans(kva) + off + done, b, r);
 		done += r;
 	}
-	free_page((unsigned long)b);
 	return done ?: r;
 }
 
 /* a text block already loaded for this file, with one more user; NULL if
  * none. text_lock held. */
 static struct atrans_text *text_find(struct inode *inode, struct timespec64 *mtime,
-				     unsigned long size)
+				     unsigned long size, unsigned long hot_end)
 {
 	struct atrans_text *t;
 
 	list_for_each_entry(t, &texts, list) {
 		if (t->inode == inode && t->isize == i_size_read(inode) &&
-		    timespec64_equal(&t->mtime, mtime) && t->size == size) {
+		    timespec64_equal(&t->mtime, mtime) && t->size == size &&
+		    t->hot_end == hot_end) {
 			t->users++;
 			st.text_hits++;
 			return t;
@@ -1317,9 +1466,13 @@ static struct atrans_text *text_find(struct inode *inode, struct timespec64 *mti
 /*
  * The text of the program being exec'd (its PT_LOADs in the text window,
  * all read-only, ending at thi): an existing block for the same file, or a
- * new one filled from it. Filled through the cached kernel alias and then
- * written back (no window maps the new block yet), or, in the high pool,
- * through the uncached alias.
+ * new one filled from it, through the uncached alias: no window maps the
+ * new block yet, and block_alloc left no dirty line under its kva, so the
+ * filled block needs no flush. Only what no segment covers is zeroed (the
+ * segments have no bss): the gaps between them and the end of the last
+ * page. A program with SRAM text (hhi, up to RP2350_SRAM_UTEXT_END) gets
+ * those segments read straight into SRAM, which no cache stands in front
+ * of, under utext_mutex.
  *
  * text_lock is not held across block_alloc() and the reads: block_alloc may
  * swap others out, and dropping the last reference to a victim's mm there
@@ -1329,53 +1482,129 @@ static struct atrans_text *text_find(struct inode *inode, struct timespec64 *mti
  * and this copy is freed.
  */
 static struct atrans_text *text_get(struct linux_binprm *bprm, struct elf32_phdr *ph, int n,
-				    unsigned long tlo, unsigned long thi)
+				    unsigned long tlo, unsigned long thi, unsigned long hhi)
 {
 	struct inode *inode = file_inode(bprm->file);
 	struct timespec64 mtime = inode_get_mtime(inode);
-	unsigned long size = PAGE_ALIGN(thi - ATRANS_TEXT), flags;
+	unsigned long size = PAGE_ALIGN(thi - ATRANS_TEXT), cur = 0, s;
 	struct atrans_text *t, *old;
+	int i, j, k, nt = 0, seg[16];
 	loff_t pos;
-	ssize_t r;
-	int i;
+	ssize_t r = 0;
+	void *b;
 
+	if (hhi)
+		mutex_lock(&utext_mutex);
 	mutex_lock(&text_lock);
-	t = text_find(inode, &mtime, size);
+	t = text_find(inode, &mtime, size, hhi);
+	if (!t && hhi && utext) {
+		mutex_unlock(&text_lock);
+		mutex_unlock(&utext_mutex);
+		pr_warn_ratelimited("%s: the SRAM text region is another program's\n", bprm->filename);
+		return ERR_PTR(-ETXTBSY);
+	}
 	mutex_unlock(&text_lock);
 	if (t)
-		return t;
+		goto out;
 	t = kzalloc(sizeof(*t), GFP_KERNEL);
-	if (!t)
-		return ERR_PTR(-ENOMEM);
+	if (!t) {
+		t = ERR_PTR(-ENOMEM);
+		goto out;
+	}
+	b = (void *)__get_free_page(GFP_KERNEL);
+	if (!b) {
+		kfree(t);
+		t = ERR_PTR(-ENOMEM);
+		goto out;
+	}
 	t->kva = block_alloc(size);
 	if (!t->kva) {
+		free_page((unsigned long)b);
 		kfree(t);
-		return ERR_PTR(-ENOMEM);
+		t = ERR_PTR(-ENOMEM);
+		goto out;
 	}
-	memset(block_direct(t->kva) ? (void *)t->kva : notrans(t->kva), 0, size);
-	for (i = 0; i < n; i++) {
-		if (ph[i].p_type != PT_LOAD || ph[i].p_vaddr < ATRANS_TEXT || !ph[i].p_filesz)
+	/* the text segments by address (n <= 16, load_atrans_binary) */
+	for (i = 0; i < n && nt < ARRAY_SIZE(seg); i++) {
+		if (ph[i].p_type != PT_LOAD || ph[i].p_vaddr < ATRANS_TEXT ||
+		    ph[i].p_vaddr >= ATRANS_TEND || !ph[i].p_filesz)
 			continue;
-		pos = ph[i].p_offset;
-		r = text_read(bprm->file, t->kva, ph[i].p_vaddr - ATRANS_TEXT, ph[i].p_filesz, &pos);
-		if (r != ph[i].p_filesz) {
-			block_free(t->kva, size);
-			kfree(t);
-			return ERR_PTR(r < 0 ? r : -EIO);
+		for (j = nt++; j > 0 && ph[seg[j - 1]].p_vaddr > ph[i].p_vaddr; j--)
+			seg[j] = seg[j - 1];
+		seg[j] = i;
+	}
+	for (j = 0; j < nt; j++) {
+		k = seg[j];
+		s = ph[k].p_vaddr - ATRANS_TEXT;
+		if (s > cur)
+			memset(notrans(t->kva) + cur, 0, s - cur);	/* the gap before it */
+		pos = ph[k].p_offset;
+		r = text_read(bprm->file, b, t->kva, s, ph[k].p_filesz, &pos);
+		if (r != ph[k].p_filesz)
+			break;
+		cur = max(cur, s + ph[k].p_filesz);
+	}
+	free_page((unsigned long)b);
+	/*
+	 * The SRAM text, read straight into SRAM (no XIP cache in the way,
+	 * so nothing to flush): no process runs from it (utext is NULL, and
+	 * only an exec holding utext_mutex sets it). load_atrans_binary
+	 * checked its segments lie in [RP2350_SRAM_UTEXT, hhi) and have no
+	 * bss; only what they leave uncovered is zeroed.
+	 */
+	if (hhi && j == nt) {
+		unsigned long hcur = RP2350_SRAM_UTEXT;
+
+		nt = 0;
+		for (i = 0; i < n && nt < ARRAY_SIZE(seg); i++) {
+			if (ph[i].p_type != PT_LOAD || ph[i].p_vaddr < RP2350_SRAM_UTEXT ||
+			    ph[i].p_vaddr >= hhi || !ph[i].p_filesz)
+				continue;
+			for (j = nt++; j > 0 && ph[seg[j - 1]].p_vaddr > ph[i].p_vaddr; j--)
+				seg[j] = seg[j - 1];
+			seg[j] = i;
+		}
+		for (j = 0; j < nt; j++) {
+			k = seg[j];
+			if (ph[k].p_vaddr > hcur)
+				memset((void *)hcur, 0, ph[k].p_vaddr - hcur);
+			pos = ph[k].p_offset;
+			r = kernel_read(bprm->file, (void *)ph[k].p_vaddr, ph[k].p_filesz, &pos);
+			if (r != ph[k].p_filesz)
+				break;
+			hcur = max(hcur, (unsigned long)ph[k].p_vaddr + ph[k].p_filesz);
+		}
+		if (j == nt) {
+			unsigned long hend = min_t(unsigned long, ALIGN(hhi, 32), RP2350_SRAM_UTEXT_END);
+
+			if (hcur < hend)
+				memset((void *)hcur, 0, hend - hcur);
 		}
 	}
-	local_irq_save(flags);
-	xip_flush_all();		/* to PSRAM; no lines left under the kva */
-	local_irq_restore(flags);
+	if (j < nt) {
+		block_free(t->kva, size);
+		kfree(t);
+		t = ERR_PTR(r < 0 ? r : -EIO);
+		goto out;
+	}
+	if (cur < size)
+		memset(notrans(t->kva) + cur, 0, size - cur);		/* the last page's end */
+	dsb(sy);
+	if (hhi)
+		isb();			/* the SRAM text is fetched as written */
 	mutex_lock(&text_lock);
-	old = text_find(inode, &mtime, size);
+	old = text_find(inode, &mtime, size, hhi);
 	if (old) {
 		mutex_unlock(&text_lock);
 		block_free(t->kva, size);
 		kfree(t);
-		return old;
+		t = old;
+		goto out;
 	}
 	t->size = size;
+	t->hot_end = hhi;
+	if (hhi)
+		utext = t;
 	t->start = tlo;
 	t->end = thi;
 	t->inode = inode;
@@ -1390,6 +1619,9 @@ static struct atrans_text *text_get(struct linux_binprm *bprm, struct elf32_phdr
 	st.text_bytes += size;
 	st.text_loads++;
 	mutex_unlock(&text_lock);
+out:
+	if (hhi)
+		mutex_unlock(&utext_mutex);
 	return t;
 }
 
@@ -1410,6 +1642,8 @@ static void text_put(struct atrans_text *t)
 		return;
 	}
 	list_del(&t->list);
+	if (utext == t)
+		utext = NULL;		/* nobody runs its SRAM text any more */
 	mutex_unlock(&text_lock);
 	local_irq_save(flags);
 	if (loaded_text == t->kva) {
@@ -1428,9 +1662,119 @@ static void text_put(struct atrans_text *t)
 
 /* ---- brk, mmap, munmap (hooks in mm/nommu.c) ------------------------------------ */
 
+/*
+ * New memory for current's process (brk growth, mmap) is written through
+ * the block's uncached alias rather than the window. Through the window,
+ * every 8-byte line is first read from PSRAM (write-allocate) and written
+ * back later, reads and writes alternating on the QMI (~14 MB/s); uncached
+ * stores to sequential addresses go out as one burst (COOLDOWN, up to
+ * PAGEBREAK). The window's lines for the range must go first, unwritten
+ * (the range is overwritten whole), or a dirty one would land on the new
+ * contents later and a clean one would hide them.
+ */
+#define WIN_DROP_MAX	(32 * 1024UL)	/* more: flush the cache instead */
+
+/*
+ * Drop the lines of window [a, b) (8-byte aligned; the block loaded).
+ * Invalidate by address costs a maintenance write per 8 bytes, the same
+ * as one line of a full set/way pass: past twice the cache, flushing it
+ * all (writing back what is dirty) is cheaper.
+ */
+static void win_drop(unsigned long a, unsigned long b)
+{
+	volatile u8 *m, *end;
+	unsigned long flags;
+
+	if (a >= b)
+		return;
+	if (b - a > WIN_DROP_MAX) {
+		local_irq_save(flags);
+		xip_flush_all();
+		local_irq_restore(flags);
+		return;
+	}
+	m = (volatile u8 *)(XIP_MAINT + (a - XIP_CACHED) + XIP_OP_INVAL_ADDR);
+	end = m + (b - a);
+	for (; m + 8 * XIP_LINE <= end; m += 8 * XIP_LINE) {
+		m[0 * XIP_LINE] = 0; m[1 * XIP_LINE] = 0; m[2 * XIP_LINE] = 0; m[3 * XIP_LINE] = 0;
+		m[4 * XIP_LINE] = 0; m[5 * XIP_LINE] = 0; m[6 * XIP_LINE] = 0; m[7 * XIP_LINE] = 0;
+	}
+	for (; m < end; m += XIP_LINE)
+		*m = 0;
+	dsb(sy);
+}
+
+/* the uncached alias of window address addr of mm's block */
+static inline void *win_nc(struct mm_struct *mm, unsigned long addr)
+{
+	return notrans(mm->context.atrans_kva) + (addr - ATRANS_WINDOW);
+}
+
+/*
+ * Zero [addr, addr + len) of current's window, through the uncached alias;
+ * the partial lines at either end (unaligned brk) through the window. No
+ * line of the block lies at or above `clean` (atrans_grow), so only what
+ * is below it is dropped. mmap lock held, nothing sleeps.
+ */
+static void win_zero(struct mm_struct *mm, unsigned long addr, unsigned long len,
+		     unsigned long clean)
+{
+	unsigned long end = addr + len, a = ALIGN(addr, XIP_LINE), b = end & ~(XIP_LINE - 1UL);
+
+	if (!len)
+		return;
+	ensure_loaded(mm);	/* (it is: the edges go through the window) */
+	if (a >= b) {
+		memset((void *)addr, 0, len);
+		return;
+	}
+	memset((void *)addr, 0, a - addr);
+	memset((void *)b, 0, end - b);
+	win_drop(a, min(b, max(a, clean)));
+	memset(win_nc(mm, a), 0, b - a);
+	dsb(sy);		/* in PSRAM before the window reads it */
+}
+
+/*
+ * mmap of a file: read len bytes from pos into window addr (page aligned),
+ * through a bounce page and the uncached alias; lines at or above `clean`
+ * need no dropping while no sibling thread shares mm. Drops lines only
+ * after each read succeeds, so a failed first read leaves MAP_FIXED's
+ * existing pages intact and a sibling thread running during kernel_read's
+ * sleep can't leave stale lines behind. Returns the bytes read, or an
+ * error. kernel_read sleeps, but the block stays put: its mmap lock is
+ * held, so the pool doesn't move it and swap leaves it.
+ */
+static ssize_t win_read(struct mm_struct *mm, struct file *file, unsigned long addr,
+			unsigned long len, loff_t pos, unsigned long clean)
+{
+	ssize_t r = 0, done = 0;
+	void *b = (void *)__get_free_page(GFP_KERNEL);
+
+	if (!b)
+		return -ENOMEM;
+	while ((unsigned long)done < len) {
+		unsigned long a, e, c;
+
+		r = kernel_read(file, b, min_t(unsigned long, len - done, PAGE_SIZE), &pos);
+		if (r <= 0)
+			break;
+		ensure_loaded(mm);
+		a = (addr + done) & ~(XIP_LINE - 1UL);
+		e = ALIGN(addr + done + r, XIP_LINE);
+		c = atomic_read(&mm->mm_users) == 1 ? clean : ATRANS_WEND;
+		win_drop(a, min(e, max(a, c)));
+		memcpy(win_nc(mm, addr + done), b, r);
+		done += r;
+	}
+	dsb(sy);
+	free_page((unsigned long)b);
+	return r < 0 ? r : done;
+}
+
 unsigned long rp2350_atrans_brk(struct mm_struct *mm, unsigned long brk)
 {
-	unsigned long ret;
+	unsigned long ret, clean = ATRANS_WEND;
 
 	if (mmap_write_lock_killable(mm))
 		return mm->brk;
@@ -1440,10 +1784,10 @@ unsigned long rp2350_atrans_brk(struct mm_struct *mm, unsigned long brk)
 	if (brk < mm->start_brk || brk > mm->context.end_brk)
 		goto out;
 	if (brk > ATRANS_WINDOW + mm->context.atrans_size &&
-	    atrans_grow(mm, brk - ATRANS_WINDOW))
+	    atrans_grow(mm, brk - ATRANS_WINDOW, &clean))
 		goto out;
 	if (brk > mm->brk)
-		memset((void *)mm->brk, 0, brk - mm->brk);	/* may reuse unmapped pages */
+		win_zero(mm, mm->brk, brk - mm->brk, clean);	/* may reuse unmapped pages */
 	ret = mm->brk;
 	mm->brk = brk;
 	if (brk < ret)
@@ -1514,9 +1858,9 @@ unsigned long rp2350_atrans_mmap(struct file *file, unsigned long addr, unsigned
 	struct mm_struct *mm = current->mm;
 	struct rp2350_atrans_mm *a = mm->context.atrans;
 	unsigned long lo = (PAGE_ALIGN(mm->brk) - ATRANS_WINDOW) >> PAGE_SHIFT, n, t;
+	unsigned long clean = ATRANS_WEND;
 	long first;
-	loff_t pos;
-	ssize_t got;
+	ssize_t got = 0;
 	unsigned long dev;
 
 	/* a device that maps directly (/dev/pioN): rp2350-atrans-dev.c */
@@ -1541,7 +1885,7 @@ unsigned long rp2350_atrans_mmap(struct file *file, unsigned long addr, unsigned
 			return -ENOMEM;
 		first = (addr - ATRANS_WINDOW) >> PAGE_SHIFT;
 		if (addr + len > ATRANS_WINDOW + mm->context.atrans_size &&
-		    atrans_grow(mm, addr + len - ATRANS_WINDOW))
+		    atrans_grow(mm, addr + len - ATRANS_WINDOW, &clean))
 			return -ENOMEM;
 	} else if (mmap_low) {
 		unsigned long lo2 = lo + (ATRANS_BRKROOM >> PAGE_SHIFT);
@@ -1552,7 +1896,7 @@ unsigned long rp2350_atrans_mmap(struct file *file, unsigned long addr, unsigned
 			t = max(lo2, mm->context.atrans_size >> PAGE_SHIFT);
 			while (t > lo2 && !test_bit(t - 1, a->map))
 				t--;
-			if (t + n > ATRANS_PAGES || atrans_grow(mm, (t + n) << PAGE_SHIFT))
+			if (t + n > ATRANS_PAGES || atrans_grow(mm, (t + n) << PAGE_SHIFT, &clean))
 				return -ENOMEM;
 			first = find_run_low(a->map, lo2, mm->context.atrans_size >> PAGE_SHIFT, n);
 			if (first < 0)
@@ -1565,7 +1909,7 @@ unsigned long rp2350_atrans_mmap(struct file *file, unsigned long addr, unsigned
 			t = max(lo, mm->context.atrans_size >> PAGE_SHIFT);
 			while (t > lo && !test_bit(t - 1, a->map))
 				t--;
-			if (t + n > ATRANS_PAGES || atrans_grow(mm, (t + n) << PAGE_SHIFT))
+			if (t + n > ATRANS_PAGES || atrans_grow(mm, (t + n) << PAGE_SHIFT, &clean))
 				return -ENOMEM;
 			first = find_run(a->map, lo, mm->context.atrans_size >> PAGE_SHIFT, n);
 			if (first < 0)
@@ -1573,13 +1917,14 @@ unsigned long rp2350_atrans_mmap(struct file *file, unsigned long addr, unsigned
 		}
 	}
 	addr = ATRANS_WINDOW + ((unsigned long)first << PAGE_SHIFT);
-	memset((void *)addr, 0, len);
 	if (file) {
-		pos = (loff_t)pgoff << PAGE_SHIFT;
-		got = kernel_read(file, (void *)addr, len, &pos);
+		got = win_read(mm, file, addr, len, (loff_t)pgoff << PAGE_SHIFT, clean);
 		if (got < 0)
 			return got;
+		if (atomic_read(&mm->mm_users) != 1)
+			clean = ATRANS_WEND;	/* a sibling thread may have cached lines */
 	}
+	win_zero(mm, addr + got, len - got, clean);	/* past the file's end */
 	bitmap_set(a->map, first, n);
 	set_end_brk(mm);
 	st.mmaps++;
@@ -1737,7 +2082,11 @@ int rp2350_atrans_access(struct mm_struct *mm, unsigned long addr, void *buf, in
 		return 0;
 	kva = mm->context.atrans_kva;
 	size = mm->context.atrans_size;
-	if (!kva && mm->context.atrans && !(mm_tsize(mm) && addr >= ATRANS_TEXT)) {
+	if (len > 0 && !write && mm_hsize(mm) && addr >= RP2350_SRAM_UTEXT &&
+	    addr < RP2350_SRAM_UTEXT + mm_hsize(mm)) {
+		len = min_t(unsigned long, len, RP2350_SRAM_UTEXT + mm_hsize(mm) - addr);
+		memcpy(buf, (const void *)addr, len);
+	} else if (!kva && mm->context.atrans && !(mm_tsize(mm) && addr >= ATRANS_TEXT)) {
 		len = rp2350_atrans_swap_access(mm, addr, buf, len, write);	/* swapped out */
 	} else if (len > 0 && !write && mm_tsize(mm) && addr >= ATRANS_TEXT &&
 	    addr < ATRANS_TEXT + mm_tsize(mm)) {
@@ -1809,6 +2158,16 @@ int rp2350_atrans_show_maps(struct seq_file *m, struct mm_struct *mm)
 		seq_pad(m, ' ');
 		seq_printf(m, "[text %#lx, %lu KiB, %d users]\n", a->text->kva - CONFIG_DRAM_BASE,
 			   a->text->size >> 10, a->text->users);
+		if (a->text->hot_end) {
+			/* the SRAM text (from the file, like the text window),
+			 * then the rest of its region, as for the text window */
+			map_line(m, RP2350_SRAM_UTEXT, a->text->hot_end, "r-xs", exe, NULL);
+			seq_printf(m, "%08lx-%08lx ---p 00000000 00:00 0", a->text->hot_end,
+				   RP2350_SRAM_UTEXT_END);
+			seq_pad(m, ' ');
+			seq_printf(m, "[sram text, %lu KiB]\n",
+				   (a->text->hot_end - RP2350_SRAM_UTEXT + 1023) >> 10);
+		}
 	}
 	rp2350_atrans_dev_show(m, mm);
 	if (exe)
@@ -1948,7 +2307,8 @@ static int load_atrans_binary(struct linux_binprm *bprm)
 {
 	struct elf32_hdr *eh = (struct elf32_hdr *)bprm->buf;
 	struct elf32_phdr *ph = NULL;
-	unsigned long lo = ATRANS_WEND, hi = 0, tlo = ATRANS_TEND, thi = 0, phdr_va = 0, size, kva;
+	unsigned long lo = ATRANS_WEND, hi = 0, tlo = ATRANS_TEND, thi = 0, hhi = 0, phdr_va = 0;
+	unsigned long size, kva;
 	struct rp2350_atrans_mm *a;
 	struct atrans_text *t;
 	struct mm_struct *mm;
@@ -1977,6 +2337,8 @@ static int load_atrans_binary(struct linux_binprm *bprm)
 			continue;
 		if (ph[i].p_filesz > ph[i].p_memsz)
 			goto out;
+		if (!ph[i].p_memsz)
+			continue;
 		if (ph[i].p_vaddr >= ATRANS_WINDOW && ph[i].p_vaddr < ATRANS_WEND &&
 		    ph[i].p_memsz <= ATRANS_WEND - ph[i].p_vaddr) {
 			lo = min_t(unsigned long, lo, ph[i].p_vaddr);
@@ -1992,6 +2354,22 @@ static int load_atrans_binary(struct linux_binprm *bprm)
 			}
 			tlo = min_t(unsigned long, tlo, ph[i].p_vaddr);
 			thi = max_t(unsigned long, thi, ph[i].p_vaddr + ph[i].p_memsz);
+		} else if (ph[i].p_vaddr >= RP2350_SRAM_UTEXT && ph[i].p_vaddr < RP2350_SRAM_UTEXT_END &&
+			   ph[i].p_memsz <= RP2350_SRAM_UTEXT_END - ph[i].p_vaddr) {
+			/* SRAM text: read-only, no bss, only with SRAM for it */
+			if ((ph[i].p_flags & PF_W) || ph[i].p_filesz != ph[i].p_memsz) {
+				pr_warn_ratelimited("%s: writable or bss segment at %#x in the SRAM text\n",
+						    bprm->filename, ph[i].p_vaddr);
+				ret = -EINVAL;
+				goto out;
+			}
+			if (!rp2350_sram_utext_ok()) {
+				pr_warn_ratelimited("%s: no SRAM for its SRAM text (the HDMI display has it?)\n",
+						    bprm->filename);
+				goto out;
+			}
+			hhi = max_t(unsigned long, hhi, ph[i].p_vaddr + ph[i].p_memsz);
+			continue;
 		} else {
 			goto out;		/* not ours (FDPIC binaries link at 0) */
 		}
@@ -1999,8 +2377,8 @@ static int load_atrans_binary(struct linux_binprm *bprm)
 		    eh->e_phoff + eh->e_phnum * sizeof(*ph) <= ph[i].p_offset + ph[i].p_filesz)
 			phdr_va = ph[i].p_vaddr + eh->e_phoff - ph[i].p_offset;
 	}
-	if (!hi && !thi)
-		goto out;
+	if ((!hi && !thi) || (hhi && !thi))
+		goto out;		/* SRAM text only with a text window */
 	if (!hi)			/* text only: default 64 KiB stack */
 		lo = hi = ATRANS_WINDOW + 0x10000;
 	if (lo < ATRANS_WINDOW + ATRANS_MINSTACK) {
@@ -2018,7 +2396,7 @@ static int load_atrans_binary(struct linux_binprm *bprm)
 	a->stack_top = lo;
 	bprm->mm->context.atrans = a;		/* freed with bprm->mm on failure */
 	if (thi) {
-		t = text_get(bprm, ph, eh->e_phnum, tlo, thi);
+		t = text_get(bprm, ph, eh->e_phnum, tlo, thi, hhi);
 		if (IS_ERR(t)) {
 			ret = PTR_ERR(t);
 			goto out;
@@ -2147,8 +2525,8 @@ static int __init rp2350_atrans_init(void)
 	writel_relaxed(readl_relaxed((void __iomem *)0xe0001000) | 1, (void __iomem *)0xe0001000);
 	atrans_map(0, 0);	/* nothing in the window until an ATRANS process runs */
 	writel_relaxed(0, QMI_ATRANS7);	/* nor in the text window (reset: 4 MiB of PSRAM) */
-	if ((readl_relaxed((void __iomem *)0xe000ed90) >> 8 & 0xff) < 3)
-		panic("rp2350-atrans: needs 3 MPU regions");
+	if ((readl_relaxed((void __iomem *)0xe000ed90) >> 8 & 0xff) < 4)
+		panic("rp2350-atrans: needs 4 MPU regions");
 	writel_relaxed(0, M33_MPU_CTRL);
 	writel_relaxed(MAIR_NORMAL_WT, M33_MPU_MAIR0);	/* AttrIndx 0 */
 	/* region 1: the thread pointer word, read-only (region 0 is set per process) */

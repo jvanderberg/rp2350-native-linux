@@ -67,6 +67,11 @@ kernel() {
     end=$(awk '$3 == "__sram_text_end" {print $1}' System.map)
   fi
   [[ -z $end ]] || sram=$(printf '0x%x' $(( (0x$end + 0xfff) & ~0xfff )))
+  # the HDMI display's area (boot/glass/src/area.rs: 0x2003D000 up) needs
+  # sram-text to keep 4 KiB below it (boot/src/fdt.rs), or the stub leaves
+  # the display off
+  (( sram <= 0x2003c000 )) ||
+    echo "build.sh: warning: the kernel's SRAM ends at $sram, past 0x2003c000: no room for the HDMI display" >&2
   ${CROSS}cpp -nostdinc -I include -undef -x assembler-with-cpp \
     -DSRAM_TEXT_BASE=$sram -DSRAM_TEXT_SIZE=$(printf '0x%x' $((0x20068000 - sram))) \
     ${PINS_TESTFS:+-DPINS_TESTFS} \
