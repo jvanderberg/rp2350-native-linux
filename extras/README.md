@@ -2,7 +2,8 @@
 
 Programs for the board: terminal games and demos, X11 programs, a telnet
 BBS, a Midnight Commander lookalike, a terminal multiplexer, a terminal in
-an X11 window, Wolfenstein 3D, a WS2812 LED driver, and ZIP archive tools.
+an X11 window, Wolfenstein 3D, a WS2812 LED driver, ZIP archive tools, and
+MMBasic.
 
 The extras are available in the separate release bundle. You can also
 copy most programs' sources to the board and build them there with `cc`
@@ -26,6 +27,7 @@ those programs build with the cross tcc.
 | [`bbs/`](bbs/) | A telnet BBS with a MUD | `./bbsctl start` |
 | [`wolf3d/`](wolf3d/README.md) | Wolfenstein 3D in an X11 window | see its README |
 | [`ws2812/`](ws2812/) | WS2812 LEDs driven by PIO | `./build.sh`, see below |
+| [`mmbasic/`](mmbasic/README.md) | MMBasic, the PicoMite's BASIC, with graphics in an X11 window, and sample programs | Prebuilt in the release bundle: `./mmbasic` |
 | `zip/` | Create, list, test and extract ZIP archives | Prebuilt in the release bundle |
 | [`lib/`](lib/) | Code the others share (below) | |
 
@@ -38,8 +40,11 @@ To build on the board, copy the sources there. `/home` holds only 1 MB, so
 use the SD card. With the card mounted at `/mnt/sd`:
 
 ```
-$ tar cf - -C extras . | ssh root@ADDRESS 'mkdir -p /mnt/sd/extras && tar xf - -C /mnt/sd/extras'
+$ COPYFILE_DISABLE=1 tar cf - -C extras . | ssh root@ADDRESS 'mkdir -p /mnt/sd/extras && tar xf - -C /mnt/sd/extras'
 ```
+
+`COPYFILE_DISABLE=1` stops a Mac's `tar` adding a `._` file of metadata for
+every file; elsewhere it does nothing.
 
 Keep the layout: most programs include headers from `lib/` by a relative
 path (`#include "../lib/x11.h"`), so `lib/` has to be next to them.
@@ -164,3 +169,7 @@ Everything here is under the repository's MIT license, except:
   Raspberry Pi (Trading) Ltd., BSD-3-Clause).
 - `vim/` includes upstream Vim under the Vim license and an ncurses header
   under its own license. See [the Vim README](vim/README.md).
+- `mmbasic/` in the release bundle is MMBasic, built from MMBasic Anywhere
+  (the `mmbasic-anywhere` submodule), under the terms in its
+  `core/mmbasic/Version.h`, and its sample programs come from that
+  repository's demos.

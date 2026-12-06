@@ -8,7 +8,8 @@
 #   rp2350-extras-VERSION.zip         extras/ with its programs built by
 #       the ATRANS gcc (tools/extras-gcc.sh), and tinyrust's board tree in
 #       extras/tinyrust/ (tinyrust-board/pack-board.sh), the compiler
-#       extras/rust's build.sh scripts use, and those Rust ports prebuilt
+#       extras/rust's build.sh scripts use, and those Rust ports prebuilt;
+#       and MMBasic (the mmbasic-anywhere submodule) in extras/mmbasic
 #   SHA256SUMS
 # VERSION defaults to `git describe --tags --always --dirty`.
 # The GitHub workflow (.github/workflows/release.yml) runs this.
@@ -22,6 +23,7 @@ for f in $STUB out/xip.romfs out/rp2350.dtb out/rootfs.squashfs out/xipImage; do
 done
 need_tool python3 'Install Python 3.'
 need_file tinyrust/build.sh 'Run: git submodule update --init tinyrust'
+need_file mmbasic-anywhere/ports/linux_rp2350/Makefile 'Run: git submodule update --init mmbasic-anywhere'
 R=out/release
 rm -rf $R
 mkdir -p $R

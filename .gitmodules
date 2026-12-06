@@ -1,3 +1,6 @@
 [submodule "tinyrust"]
 	path = tinyrust
 	url = https://github.com/jvanderberg/tinyrust
+[submodule "mmbasic-anywhere"]
+	path = mmbasic-anywhere
+	url = https://github.com/jvanderberg/PicoMiteAllVersions.git
