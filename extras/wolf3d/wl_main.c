@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: GPL-2.0-only
 // From Wolf4SDL (see PROVENANCE), changed for the X11 port:
-//   no SDL_syswm include; the sign-on screen shows its background only
-//   (signon.c is left out); grsegs[] reads go through CA_GrSeg.
+//   no SDL_syswm include; the sign-on picture is read from signon.EXT
+//   beside the data (signon.c is left out), its background alone if that
+//   isn't there; grsegs[] reads go through CA_GrSeg.
 // WL_MAIN.C
 
 #ifdef _WIN32
@@ -846,8 +847,21 @@ void SignonScreen (void)                        // VGA version
 
 #ifdef XWOLF
     // The sign-on picture is a 64000-byte initializer in signon.c, more
-    // than tcc can compile in the board's memory: show its background only.
-    VL_Bar (0,0,320,200,0x29);
+    // than tcc can compile in the board's memory, so it is a file beside
+    // the data (fetch-shareware.sh makes it): without it, its background.
+    char name[16];
+    byte *pic = (byte *) malloc (320*200);
+    FILE *f;
+
+    snprintf (name,sizeof(name),"signon.%s",extension);
+    f = fopen (name,"rb");
+    if (pic && f && fread (pic,1,320*200,f) == 320*200)
+        VL_MemToScreen (pic,320,200,0,0);
+    else
+        VL_Bar (0,0,320,200,0x29);
+    if (f)
+        fclose (f);
+    free (pic);
 #else
     VL_MemToScreen (signon,320,200,0,0);
 #endif
