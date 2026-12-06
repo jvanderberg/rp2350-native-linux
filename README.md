@@ -26,8 +26,9 @@ an idle process to SD and restore it to a different spot in RAM.
   Linux device interfaces. Load PIO programs from C with libpio or from
   MicroPython with the `machine` and `rp2` modules. [Pin interfaces and examples](pins/README.md)
 - **Applications with source.** The optional SD card bundle includes a file
-  manager, an X terminal, a web server, `zip` and `unzip`, and games including
-  Wolfenstein 3D.
+  manager, an X terminal, a web server, `zip` and `unzip`, games including
+  Wolfenstein 3D, and MMBasic, the PicoMite's BASIC, with graphics in an X
+  window.
   [Extras catalogue](extras/README.md)
 
 ### Rust on the board
@@ -240,5 +241,7 @@ The project's own code is MIT ([LICENSE](LICENSE)), with these exceptions:
     pico-examples and MicroPython parts (their `LICENSE*` files).
   - `extras/`: Wolf4SDL (GPL-2.0) in `wolf3d/`, and the pico-examples'
     `ws2812.pio` ([extras/README.md](extras/README.md), "Licenses").
+  - `mmbasic-anywhere/`: a submodule, MMBasic Anywhere, under the terms in
+    its `core/mmbasic/Version.h`; the extras bundle carries its build.
   - `tcc/patches`: changes to TinyCC (LGPL-2.1-or-later), which is
     downloaded at build time.

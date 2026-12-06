@@ -8,8 +8,9 @@
 # compiler. RUST_OBJ: a directory of PORT.o, extras/rust/PORT compiled by the
 # host tinyrust (-c), each linked here into extras/rust/PORT/PORT with that
 # tree's std and runtime, as the board's tinyrust links them with its cc.
-# Needs the ATRANS toolchain (atrans/run-build.sh) and, for ws2812, the
-# pins build's pioasm and ATRANS libpio (pins/run-build.sh).
+# Needs the ATRANS toolchain (atrans/run-build.sh), for ws2812 the pins
+# build's pioasm and ATRANS libpio (pins/run-build.sh), and for MMBasic the
+# mmbasic-anywhere submodule.
 # bbs isn't built: bbsctl builds it on the board, for the directory it is
 # in (BBSDIR).
 set -euo pipefail
@@ -38,6 +39,15 @@ rm -f vim/vim.bin
 # wolf3d defines its own bool and false, which C23 (gcc 15's default) has
 CC="atrans-gcc -O2 -std=gnu17" sh wolf3d/build.sh
 CC="atrans-gcc -O2 -Wall -I$PIO/include -L$PIO/lib" sh ws2812/build.sh
+# MMBasic, from a copy of the submodule (its build writes beside its
+# sources, and /native is read-only), with its sample programs
+[ -f /native/mmbasic-anywhere/ports/linux_rp2350/Makefile ] ||
+	{ echo "extras-gcc: no mmbasic-anywhere; git submodule update --init mmbasic-anywhere" >&2; exit 1; }
+rm -rf /work/mmbasic-src
+mkdir -p /work/mmbasic-src
+tar -C /native/mmbasic-anywhere --exclude=.git --exclude=./ports/linux_rp2350/build -cf - . |
+	tar -C /work/mmbasic-src -xf -
+sh mmbasic/package.sh /work/mmbasic-src --unstripped
 
 # Reuse the pinned Buildroot recipes and patches for Info-ZIP. The build
 # targets stop before installing the tools into Buildroot's rootfs tree.
