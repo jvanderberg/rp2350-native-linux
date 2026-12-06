@@ -13,8 +13,9 @@
  * compacted: in the stretch between unmovable blocks that needs the least
  * copying, the movable blocks slide down to close the gaps, which leaves
  * one free run at its top. Unmovable: the current process's block and
- * text (the caller may be using them), except while it grows or forks
- * (then its windows are repointed at once), a block whose mmap lock is
+ * text (the caller may be using them), except when it allows compaction
+ * (growth, fork, exec, swap-in/swapoff, or pool shrink; then its windows
+ * are repointed at once), a block whose mmap lock is
  * held (growth, fork, swap-out, /proc readers), and a block not yet owned
  * (being filled: exec, fork, swap-in). Nothing here sleeps while blocks move, and
  * the kernel is uniprocessor and not preemptible, so no task runs in a
@@ -259,12 +260,16 @@ static unsigned long pool_grow(struct pool *p, unsigned long want)
 static unsigned long pool_lend_locked(unsigned long pages)
 {
 	unsigned long want = pages << PAGE_SHIFT, top, rel, flags;
+	unsigned int prev;
 
 	if (!want || lo.end - lo.base <= pool_min)
 		return 0;
 	want = min(want, lo.end - lo.base - pool_min);
-	if (lo.end - top_start(&lo) < want && lo.end - lo.base - lo.used > lo.end - top_start(&lo))
+	if (lo.end - top_start(&lo) < want && lo.end - lo.base - lo.used > lo.end - top_start(&lo)) {
+		prev = atrans_alloc_begin(false);
 		compact_top(&lo);
+		atrans_alloc_end(prev);
+	}
 	top = max(top_start(&lo), lo.base + pool_min);
 	if (top >= lo.end)
 		return 0;
