@@ -37,6 +37,18 @@ host_rust() {
     --target-dir ../out/atrans-cargo)
   # the board's X server (xserver/, Rust with std), installed by build-extras.sh
   ../xserver/build.sh board
+  # the browser crystalX WASM client (crystalx/ submodule), installed by install-root.sh
+  [ -f ../crystalx/wasm/Cargo.toml ] || {
+    echo "atrans/run-build: no crystalx submodule; run: git submodule update --init crystalx" >&2
+    exit 1
+  }
+  rustup target list --installed | grep -qx wasm32-unknown-unknown || rustup target add wasm32-unknown-unknown
+  (cd ../crystalx && cargo build -p crystalx-wasm --target wasm32-unknown-unknown --profile wasm-release --locked \
+    --target-dir ../out/crystalx-wasm-cargo)
+  mkdir -p ../out/crystalx-web
+  cp ../crystalx/web/index.html ../crystalx/web/app.js ../out/crystalx-web/
+  gzip -9 -c ../out/crystalx-wasm-cargo/wasm32-unknown-unknown/wasm-release/crystalx_wasm.wasm \
+    > ../out/crystalx-web/crystalx.wasm.gz
 }
 mkdir -p ../out
 docker build -q -t $BUILD_IMAGE ../docker >/dev/null

@@ -50,6 +50,41 @@ cp -a "$EX/usr" "$ROOT/"
 # claude-remote: the script and claude-guest-mcp (Rust, built on the host)
 install -m 755 /native/claude-remote/claude-remote "$ROOT/usr/bin/claude-remote"
 install -m 755 /out/atrans-cargo/thumbv7m-none-eabi/release/claude-guest-mcp "$ROOT/usr/bin/claude-guest-mcp"
+# crystalx-web: WASM client assets built on the host (atrans/run-build.sh)
+# and init script starting the server on port 8080 at boot
+if [ -f /out/crystalx-web/crystalx.wasm.gz ]; then
+  mkdir -p "$ROOT/usr/share/crystalx"
+  install -m 644 /out/crystalx-web/index.html /out/crystalx-web/app.js /out/crystalx-web/crystalx.wasm.gz "$ROOT/usr/share/crystalx/"
+  cat > "$ROOT/etc/init.d/S55crystalx" <<'S'
+#!/bin/sh
+PID=/var/run/crystalx-web.pid
+PORT=8080
+DIR=/usr/share/crystalx
+[ -r /etc/default/crystalx ] && . /etc/default/crystalx
+case "$1" in
+start)
+  [ -x /usr/sbin/crystalx-web ] && [ -f "$DIR/index.html" ] || exit 0
+  if [ -f "$PID" ] && kill -0 "$(cat "$PID")" 2>/dev/null; then
+    exit 0
+  fi
+  HOME=/root /usr/sbin/crystalx-web -d "$DIR" -p "$PORT" </dev/null >/dev/null 2>&1 &
+  echo $! > "$PID"
+  echo "crystalx-web: http://$(hostname).local:$PORT/"
+  ;;
+stop)
+  [ -f "$PID" ] && kill "$(cat "$PID")" 2>/dev/null
+  rm -f "$PID"
+  ;;
+restart)
+  "$0" stop; sleep 1; "$0" start
+  ;;
+esac
+S
+  chmod 755 "$ROOT/etc/init.d/S55crystalx"
+else
+  echo "install-root: no /out/crystalx-web/crystalx.wasm.gz (atrans/run-build.sh)" >&2
+  exit 1
+fi
 
 # the builder's umask shows through (terminfo 0600, some programs 0700):
 # everything readable by all, directories and executables searchable

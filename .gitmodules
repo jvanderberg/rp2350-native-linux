@@ -4,3 +4,6 @@
 [submodule "mmbasic-anywhere"]
 	path = mmbasic-anywhere
 	url = https://github.com/jvanderberg/PicoMiteAllVersions.git
+[submodule "crystalx"]
+	path = crystalx
+	url = https://github.com/jvanderberg/crystalx
