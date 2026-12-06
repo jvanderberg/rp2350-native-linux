@@ -1376,6 +1376,39 @@ in_place:
 	return 0;
 }
 
+/*
+ * Highest user stack pointer of any task sharing mm that lies inside its
+ * current block (0 if none). On ARMv7-M every return to user mode writes an
+ * exception frame below ARM_sp with privileged stores, so shrinking a block
+ * must never cut off a live SP — for example when musl's __unmapself() calls
+ * munmap() on its own thread stack just before exit().
+ */
+static unsigned long sp_top(struct mm_struct *mm)
+{
+	unsigned long lim = ATRANS_WINDOW + mm->context.atrans_size;
+	unsigned long hi = 0;
+	struct task_struct *g, *t;
+
+	if (mm == current->mm && atomic_read(&mm->mm_users) == 1) {
+		unsigned long sp = current_pt_regs()->ARM_sp;
+
+		return sp > ATRANS_WINDOW && sp <= lim ? sp : 0;
+	}
+	rcu_read_lock();
+	for_each_process_thread(g, t) {
+		unsigned long sp;
+
+		if (READ_ONCE(t->mm) != mm || !try_get_task_stack(t))
+			continue;
+		sp = task_pt_regs(t)->ARM_sp;
+		put_task_stack(t);
+		if (sp > ATRANS_WINDOW && sp <= lim && sp > hi)
+			hi = sp;
+	}
+	rcu_read_unlock();
+	return hi;
+}
+
 /* Give back the top of current's block in place when much of it is unused
  * (after munmap or a brk shrink). mmap lock held for writing. */
 static void atrans_maybe_shrink(struct mm_struct *mm)
@@ -1385,7 +1418,7 @@ static void atrans_maybe_shrink(struct mm_struct *mm)
 
 	if (mm != current->mm)
 		return;
-	used = used_top(mm) - ATRANS_WINDOW;
+	used = max(used_top(mm), PAGE_ALIGN(sp_top(mm))) - ATRANS_WINDOW;
 	if (size - used < max(ATRANS_SHRINK, size / 4))
 		return;
 	nsize = PAGE_ALIGN(used + ATRANS_SLACK);
@@ -1996,7 +2029,14 @@ int rp2350_atrans_dup(struct mm_struct *oldmm, struct mm_struct *mm)
 		text_hold(a->text);		/* shared, not copied */
 	rp2350_atrans_dev_dup(a);		/* the same device ranges */
 	mm->context.atrans = a;			/* exit_mmap frees it on failure */
-	used = used_top(oldmm) - ATRANS_WINDOW;
+	used = used_top(oldmm);
+	{
+		unsigned long sp = current_pt_regs()->ARM_sp;
+
+		if (sp > used && sp <= ATRANS_WINDOW + oldmm->context.atrans_size)
+			used = PAGE_ALIGN(sp);
+	}
+	used -= ATRANS_WINDOW;
 	size = min(oldmm->context.atrans_size, PAGE_ALIGN(used + ATRANS_SLACK));
 	kva = block_alloc(size);
 	if (!kva && size > used)

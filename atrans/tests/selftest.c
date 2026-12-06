@@ -267,6 +267,24 @@ static void *thr(void *arg)
 	return (void *)(intptr_t)(ok && atoi(tls_buf + 20) == id ? id + 1 : -1);
 }
 
+static pthread_mutex_t det_mtx = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t det_cond = PTHREAD_COND_INITIALIZER;
+static int det_done;
+
+static void *det_thr(void *arg)
+{
+	volatile char touch[4096];
+
+	(void)arg;
+	touch[0] = 1;
+	touch[sizeof(touch) - 1] = 2;
+	pthread_mutex_lock(&det_mtx);
+	det_done = 1;
+	pthread_cond_signal(&det_cond);
+	pthread_mutex_unlock(&det_mtx);
+	return NULL;
+}
+
 static void t_threads(void)
 {
 	pthread_t t[4];
@@ -296,6 +314,38 @@ static void t_threads(void)
 	       "counter %d tls %d", counter, tls_var);
 	result(pthread_self() != 0 && (uintptr_t)pthread_self() >= WINDOW_LO ? 1 : -1,
 	       "thread pointer in the window", "%p", (void *)pthread_self());
+
+	/* Detached thread with a stack large enough that musl's __unmapself()
+	 * triggers an ATRANS block shrink while returning from munmap() on that
+	 * stack. Must not cut off the exiting thread's live SP. */
+	{
+		pthread_attr_t attr;
+		pthread_t dt;
+
+		pthread_attr_init(&attr);
+		pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+		pthread_attr_setstacksize(&attr, 256 * 1024);
+		det_done = 0;
+		r = pthread_create(&dt, &attr, det_thr, NULL);
+		pthread_attr_destroy(&attr);
+		if (r) {
+			result(0, "detached thread self-unmap shrink", "%s", strerror(r));
+		} else {
+			struct timespec ts = { 0, 50 * 1000 * 1000 };
+			void *p;
+
+			pthread_mutex_lock(&det_mtx);
+			while (!det_done)
+				pthread_cond_wait(&det_cond, &det_mtx);
+			pthread_mutex_unlock(&det_mtx);
+			nanosleep(&ts, NULL);
+			p = mmap(NULL, 4096, PROT_READ | PROT_WRITE,
+				 MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+			if (p != MAP_FAILED)
+				munmap(p, 4096);
+			result(1, "detached thread self-unmap shrink", NULL);
+		}
+	}
 }
 
 /* ---- signals and setjmp ---- */
