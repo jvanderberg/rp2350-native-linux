@@ -592,7 +592,12 @@ impl App {
     }
 
     fn error_page(&mut self, u: &Url, msg: &str) {
-        let esc = |s: &str| s.replace('&', "&amp;").replace('<', "&lt;");
+        let esc = |s: &str| {
+            s.replace('&', "&amp;")
+                .replace('<', "&lt;")
+                .replace('>', "&gt;")
+                .replace('"', "&quot;")
+        };
         let html = format!(
             "<html><head><title>Can't open {}</title></head><body><h2>Can't open this page</h2>\
              <p><b>{}</b></p><p>{}</p><p><a href=\"{}\">Try again</a></p></body></html>",
@@ -685,11 +690,12 @@ impl App {
 
     /// A page arrived: follow a redirect, or show it.
     fn page_loaded(&mut self, r: Response, restore: Option<i32>) {
+        let prev = self.loading.take();
         let redirect = matches!(r.status, 301 | 302 | 303 | 307 | 308);
         if redirect {
             if let Some(to) = r.header("location").and_then(|l| r.url.join(l)) {
-                let (redirects, post) = match &self.loading {
-                    Some(l) => (l.redirects, l.post.clone()),
+                let (redirects, post) = match prev {
+                    Some(l) => (l.redirects, l.post),
                     None => (0, None),
                 };
                 if redirects >= 10 {
@@ -707,7 +713,6 @@ impl App {
                     h.post = post.clone();
                 }
                 self.set_url_text(&to);
-                self.loading = None;
                 if !to.is_http() {
                     self.error_page(&to, "The page moved somewhere xweb can't go.");
                     return;
@@ -737,7 +742,6 @@ impl App {
                 return;
             }
         }
-        self.loading = None;
         let mut u = r.url.clone();
         if let Some(h) = self.hist.get(self.hpos) {
             if h.url.without_fragment() == u.without_fragment() {

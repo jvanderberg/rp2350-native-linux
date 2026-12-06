@@ -189,4 +189,4 @@ the board's clock avoids both.
 | `src/layout.rs` | word wrapping and positions |
 | `src/image.rs` | PNG, JPEG and GIF decoding, shrinking and dithering to RGB565 |
 | `src/x11.rs` | the X11 client (from the x11-direct library), with a 16-bit image upload added |
-| `build.sh`, `atrans.ld`, `thumbv7em-atrans-linux-musleabi.json` | the board build |
+| `build.sh` | the board build (uses `atrans/atrans-v3-lld.ld` and `atrans/thumbv7em-atrans-linux-musleabi.json`) |
