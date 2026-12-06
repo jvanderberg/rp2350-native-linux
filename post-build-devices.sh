@@ -288,6 +288,7 @@ start)
   [ -x /usr/sbin/mdnsd ] || exit 0
   s=_telnet._tcp:23
   [ -x /usr/sbin/dropbear ] && s="_ssh._tcp:22 $s"
+  [ -x /usr/sbin/crystalx-web ] && s="$s _http._tcp:8080"
   mdnsd -i eth0 $s </dev/null >/dev/null 2>&1 &
   echo $! > $PID
   echo "mdnsd: $(hostname).local"
@@ -409,7 +410,7 @@ cat > "$T/etc/init.d/S99oomadj" <<'S'
 for d in watchd syslogd klogd udhcpc mdnsd; do
   for p in $(pidof $d); do echo -1000 > /proc/$p/oom_score_adj; done
 done
-for d in dropbear telnetd crond inetd getty; do
+for d in dropbear crystalx-web telnetd crond inetd getty; do
   for p in $(pidof $d); do echo -999 > /proc/$p/oom_score_adj; done
 done
 exit 0

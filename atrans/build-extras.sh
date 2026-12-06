@@ -13,7 +13,7 @@ CFLAGS="-Os -Wall -Wno-unused-result -ffunction-sections -fdata-sections"
 LDFLAGS="-Wl,--gc-sections"
 B=$OUT/build
 rm -rf "$OUT"
-mkdir -p "$B" "$OUT/usr/bin" "$OUT/usr/libexec/atrans-tests"
+mkdir -p "$B" "$OUT/usr/bin" "$OUT/usr/sbin" "$OUT/usr/libexec/atrans-tests"
 
 cc() { echo "  CC $*" | cut -c1-120; $CC $CFLAGS "$@" $LDFLAGS; }
 
@@ -24,6 +24,12 @@ cc -o "$OUT/usr/bin/xauth" /native/atrans/xauth.c
 # 32 KiB of stack (it runs all the time: the default 128 KiB is most of it)
 V=/native/extras/lib/vt
 cc -D_GNU_SOURCE -Wl,--defsym=__atrans_stack=0x8000 -o "$OUT/usr/bin/glassterm" /native/extras/glassterm/glassterm.c $V/vt.c $V/sb.c $V/lz.c $V/vtutil.c
+
+# crystalx-web (extras/crystalx): serves the browser crystalX WASM client and
+# bridges its terminal PTYs and X11 sockets; 32 KiB stack (runs all the time)
+CW=/native/extras/crystalx
+cc -D_GNU_SOURCE -Wl,--defsym=__atrans_stack=0x8000 -o "$OUT/usr/sbin/crystalx-web" \
+  "$CW/main.c" "$CW/util.c" "$CW/auth.c" "$CW/http.c" "$CW/ws.c"
 
 # crystalx (xserver/): the glass display's X server, which x11.h programs
 # start on a console; built on the host (run-build.sh), Rust with std
