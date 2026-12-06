@@ -992,26 +992,6 @@ void set_block(struct mm_struct *mm, unsigned long kva, unsigned long size)
 		atrans_pool_own(kva, mm, NULL);		/* movable from now on */
 }
 
-/*
- * A task allocating for its own process (atrans_grow, fork, exec) sets
- * TIF_ATRANS_ALLOC around block_alloc(): the pool may move its own block and
- * text meanwhile (atrans_grow and fork hold its mmap lock and touch the window
- * only through ensure_loaded() afterwards; exec does not hold its mmap lock,
- * so atrans_block_move() trylocks it), and swap-out leaves its process alone
- * (mm_idle), or the block it is about to copy from would be gone when it
- * wakes. Per task: two tasks allocating at once each keep their own.
- */
-static inline bool alloc_begin(void)
-{
-	return test_and_set_thread_flag(TIF_ATRANS_ALLOC);
-}
-
-static inline void alloc_end(bool was)
-{
-	if (!was)
-		clear_thread_flag(TIF_ATRANS_ALLOC);
-}
-
 /* May the pool move this block now? (rp2350-atrans-pool.c) */
 bool atrans_may_move(struct mm_struct *mm, struct atrans_text *t)
 {
@@ -1098,8 +1078,12 @@ bool atrans_block_move(struct mm_struct *mm, struct atrans_text *t, unsigned lon
 		return false;
 	if (mm) {
 		self = mm == cur;
-		/* atrans_grow and fork already hold cur->mmap_lock; exec does not */
-		if (!self || current->in_execve) {
+		/*
+		 * atrans_grow and fork already hold cur->mmap_lock (TIF_ATRANS_LOCKED).
+		 * Self swap-in (atrans_kva == 0) moves its own compressed image under
+		 * swap_lock, even when entered with cur->mmap_lock held (SWIN_LOCKED).
+		 */
+		if (!self || (!test_thread_flag(TIF_ATRANS_LOCKED) && mm->context.atrans_kva)) {
 			if (!down_write_trylock(&mm->mmap_lock))
 				return false;
 			locked = true;
@@ -1291,7 +1275,7 @@ static int atrans_grow(struct mm_struct *mm, unsigned long need, unsigned long *
 {
 	unsigned long old = mm->context.atrans_size, okva = mm->context.atrans_kva;
 	unsigned long size, kva, flags, n;
-	bool prev;
+	unsigned int prev;
 	u32 c0, c;
 	int i;
 
@@ -1305,7 +1289,7 @@ static int atrans_grow(struct mm_struct *mm, unsigned long need, unsigned long *
 	/* in place, when the pages after the block are free (in the pool: can
 	 * be made free, moving this block too): no copy, and no second block
 	 * while the first is still held */
-	prev = alloc_begin();
+	prev = atrans_alloc_begin(true);
 	n = run_extend(okva, old, size);
 	if (!n && size > need) {
 		okva = mm->context.atrans_kva;
@@ -1319,7 +1303,7 @@ static int atrans_grow(struct mm_struct *mm, unsigned long need, unsigned long *
 	 */
 	for (i = 0; !n && i < 3 && rp2350_atrans_swap_reclaim(need - old); i++)
 		n = run_extend(mm->context.atrans_kva, old, size = need);
-	alloc_end(prev);
+	atrans_alloc_end(prev);
 	okva = mm->context.atrans_kva;		/* the pool may have moved it */
 	if (n) {
 in_place:
@@ -1346,20 +1330,20 @@ in_place:
 		return 0;
 	}
 	size = grow_target(old, need);
-	prev = alloc_begin();		/* the pool may move this block meanwhile */
+	prev = atrans_alloc_begin(true);		/* the pool may move this block meanwhile */
 	kva = block_alloc(size);
 	if (!kva && size > need)
 		kva = block_alloc(size = need);
-	alloc_end(prev);
+	atrans_alloc_end(prev);
 	if (!kva) {
 		/* no second block: in place, at the low watermark */
 		struct task_struct *rprev = reserve_low;
 
-		prev = alloc_begin();
+		prev = atrans_alloc_begin(true);
 		reserve_low = current;
 		n = run_extend(mm->context.atrans_kva, old, size = need);
 		reserve_low = rprev;
-		alloc_end(prev);
+		atrans_alloc_end(prev);
 		okva = mm->context.atrans_kva;
 		if (n) {
 			st.lowres++;
@@ -1969,7 +1953,7 @@ int rp2350_atrans_dup(struct mm_struct *oldmm, struct mm_struct *mm)
 {
 	struct rp2350_atrans_mm *a;
 	unsigned long kva, used, size, n;
-	bool prev;
+	unsigned int prev;
 	u32 c0, c;
 
 	/* dup_mm copied the parent's mm, context and counters included */
@@ -1992,10 +1976,10 @@ int rp2350_atrans_dup(struct mm_struct *oldmm, struct mm_struct *mm)
 	 * would read an empty window. So not a victim until the copy is made
 	 * (the pool may move its block meanwhile: that repoints the window).
 	 */
-	prev = alloc_begin();
+	prev = atrans_alloc_begin(true);
 	a = kmemdup(oldmm->context.atrans, sizeof(*a), GFP_KERNEL);
 	if (!a) {
-		alloc_end(prev);
+		atrans_alloc_end(prev);
 		return -ENOMEM;
 	}
 	/*
@@ -2018,7 +2002,7 @@ int rp2350_atrans_dup(struct mm_struct *oldmm, struct mm_struct *mm)
 	if (!kva && size > used)
 		kva = block_alloc(size = used);
 	if (!kva) {
-		alloc_end(prev);
+		atrans_alloc_end(prev);
 		pr_info_ratelimited("rp2350-atrans: %s[%d] fork: no %lu KiB block\n",
 				    current->comm, task_pid_nr(current), size >> 10);
 		return -ENOMEM;
@@ -2026,7 +2010,7 @@ int rp2350_atrans_dup(struct mm_struct *oldmm, struct mm_struct *mm)
 	ensure_loaded(oldmm);
 	c0 = cycles();
 	n = copy_used(oldmm, kva, current_pt_regs()->ARM_sp);
-	alloc_end(prev);
+	atrans_alloc_end(prev);
 	set_block(mm, kva, size);
 	c = cycles() - c0;
 	st.forks++;
@@ -2315,7 +2299,7 @@ static int load_atrans_binary(struct linux_binprm *bprm)
 	struct atrans_text *t;
 	struct mm_struct *mm;
 	loff_t pos;
-	bool prev;
+	unsigned int prev;
 	int i, ret;
 
 	if (memcmp(eh->e_ident, ELFMAG, SELFMAG) || eh->e_ident[EI_CLASS] != ELFCLASS32 ||
@@ -2398,18 +2382,18 @@ static int load_atrans_binary(struct linux_binprm *bprm)
 		goto out;
 	a->stack_top = lo;
 	bprm->mm->context.atrans = a;		/* freed with bprm->mm on failure */
-	prev = alloc_begin();
+	prev = atrans_alloc_begin(false);
 	if (thi) {
 		t = text_get(bprm, ph, eh->e_phnum, tlo, thi, hhi);
 		if (IS_ERR(t)) {
-			alloc_end(prev);
+			atrans_alloc_end(prev);
 			ret = PTR_ERR(t);
 			goto out;
 		}
 		a->text = t;			/* put with bprm->mm on failure */
 	}
 	kva = block_alloc(size);
-	alloc_end(prev);
+	atrans_alloc_end(prev);
 	if (!kva)
 		goto out;
 	set_block(bprm->mm, kva, size);

@@ -1865,6 +1865,7 @@ static int swap_in(struct mm_struct *mm)
 	struct rp2350_atrans_swap *s = a ? a->swap : NULL;
 	bool self = mm == current->mm;
 	unsigned long kva, flags, size;
+	unsigned int prev;
 	u64 t0, dt;
 	int err;
 
@@ -1873,7 +1874,9 @@ static int swap_in(struct mm_struct *mm)
 	/* what it uses plus slack, as a fork child gets: a block grown
 	 * for a peak long past comes back at the size it needs now */
 	size = swap_in_size(s);
+	prev = atrans_alloc_begin(false);
 	kva = block_alloc(size);	/* may swap others out */
+	atrans_alloc_end(prev);
 	if (!kva)
 		return -ENOMEM;
 	t0 = ktime_get_ns();

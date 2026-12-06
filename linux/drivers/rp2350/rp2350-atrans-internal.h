@@ -9,6 +9,7 @@
 #include <linux/list.h>
 #include <linux/mm.h>
 #include <linux/mm_types.h>
+#include <linux/thread_info.h>
 #include <linux/time64.h>
 
 /*
@@ -57,9 +58,37 @@
  * any lock it slept with). ARM uses TIF bits 0-4 and 17-23.
  */
 #define TIF_ATRANS_SWAP	12
-/* A task allocating for its own mmap hooks or exec (rp2350-atrans.c, alloc_begin):
- * its block may move, its process is never a swap victim. */
+/* A task allowing pool compaction to move its own block and text
+ * (atrans_alloc_begin): its process is also never a swap victim. */
 #define TIF_ATRANS_ALLOC	13
+/* The caller of atrans_alloc_begin() already holds current->mm->mmap_lock for
+ * write (atrans_grow, fork), so atrans_block_move() need not trylock it. */
+#define TIF_ATRANS_LOCKED	14
+
+/*
+ * Allow pool compaction to move current's own block and text, and keep
+ * swap-out off current's process (mm_idle). Pass locked=true only when the
+ * caller already holds current->mm->mmap_lock for write (atrans_grow, fork);
+ * otherwise atrans_block_move() trylocks current->mm->mmap_lock so callers
+ * holding mmap_lock without opting in (win_read, glass DMA) stay pinned.
+ */
+static inline unsigned int atrans_alloc_begin(bool locked)
+{
+	unsigned int prev = (test_and_set_thread_flag(TIF_ATRANS_ALLOC) ? 1 : 0) |
+			    (test_thread_flag(TIF_ATRANS_LOCKED) ? 2 : 0);
+
+	if (locked)
+		set_thread_flag(TIF_ATRANS_LOCKED);
+	return prev;
+}
+
+static inline void atrans_alloc_end(unsigned int prev)
+{
+	if (!(prev & 2))
+		clear_thread_flag(TIF_ATRANS_LOCKED);
+	if (!(prev & 1))
+		clear_thread_flag(TIF_ATRANS_ALLOC);
+}
 
 /*
  * Shared text (ATRANS v3): the read-only PT_LOADs a program links in the

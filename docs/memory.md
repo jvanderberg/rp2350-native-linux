@@ -146,7 +146,7 @@ pool is either free or part of an ATRANS block.
   When no gap fits a request but the pool has enough free space, the
   stretch between unmovable blocks that needs the least copying slides
   down, leaving one free run at its top. Unmovable: the current process's
-  block and text (except while it grows, forks or execs), a block whose mmap lock
+  block and text (except while it grows, forks, execs, swaps in, or lends pool pages), a block whose mmap lock
   is held, and a block still being filled. Nothing sleeps while blocks
   move, and the kernel is uniprocessor and not preemptible, so no task runs
   in a block while it moves.
