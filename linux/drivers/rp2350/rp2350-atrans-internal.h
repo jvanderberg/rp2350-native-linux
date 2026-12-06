@@ -57,7 +57,7 @@
  * any lock it slept with). ARM uses TIF bits 0-4 and 17-23.
  */
 #define TIF_ATRANS_SWAP	12
-/* A task allocating in its own mmap hooks (rp2350-atrans.c, alloc_begin):
+/* A task allocating for its own mmap hooks or exec (rp2350-atrans.c, alloc_begin):
  * its block may move, its process is never a swap victim. */
 #define TIF_ATRANS_ALLOC	13
 

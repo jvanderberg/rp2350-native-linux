@@ -993,12 +993,13 @@ void set_block(struct mm_struct *mm, unsigned long kva, unsigned long size)
 }
 
 /*
- * A task allocating in its own process's mmap hooks (atrans_grow, fork)
- * sets TIF_ATRANS_ALLOC around block_alloc(): the pool may move its own
- * block and text meanwhile (it holds its mmap lock and touches its window
- * only through ensure_loaded() afterwards), and swap-out leaves its process
- * alone (mm_idle), or the block it is about to copy from would be gone when
- * it wakes. Per task: two tasks allocating at once each keep their own.
+ * A task allocating for its own process (atrans_grow, fork, exec) sets
+ * TIF_ATRANS_ALLOC around block_alloc(): the pool may move its own block and
+ * text meanwhile (atrans_grow and fork hold its mmap lock and touch the window
+ * only through ensure_loaded() afterwards; exec does not hold its mmap lock,
+ * so atrans_block_move() trylocks it), and swap-out leaves its process alone
+ * (mm_idle), or the block it is about to copy from would be gone when it
+ * wakes. Per task: two tasks allocating at once each keep their own.
  */
 static inline bool alloc_begin(void)
 {
@@ -1097,7 +1098,8 @@ bool atrans_block_move(struct mm_struct *mm, struct atrans_text *t, unsigned lon
 		return false;
 	if (mm) {
 		self = mm == cur;
-		if (!self) {
+		/* atrans_grow and fork already hold cur->mmap_lock; exec does not */
+		if (!self || current->in_execve) {
 			if (!down_write_trylock(&mm->mmap_lock))
 				return false;
 			locked = true;
@@ -2313,6 +2315,7 @@ static int load_atrans_binary(struct linux_binprm *bprm)
 	struct atrans_text *t;
 	struct mm_struct *mm;
 	loff_t pos;
+	bool prev;
 	int i, ret;
 
 	if (memcmp(eh->e_ident, ELFMAG, SELFMAG) || eh->e_ident[EI_CLASS] != ELFCLASS32 ||
@@ -2395,15 +2398,18 @@ static int load_atrans_binary(struct linux_binprm *bprm)
 		goto out;
 	a->stack_top = lo;
 	bprm->mm->context.atrans = a;		/* freed with bprm->mm on failure */
+	prev = alloc_begin();
 	if (thi) {
 		t = text_get(bprm, ph, eh->e_phnum, tlo, thi, hhi);
 		if (IS_ERR(t)) {
+			alloc_end(prev);
 			ret = PTR_ERR(t);
 			goto out;
 		}
 		a->text = t;			/* put with bprm->mm on failure */
 	}
 	kva = block_alloc(size);
+	alloc_end(prev);
 	if (!kva)
 		goto out;
 	set_block(bprm->mm, kva, size);

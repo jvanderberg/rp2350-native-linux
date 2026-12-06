@@ -13,7 +13,7 @@
  * compacted: in the stretch between unmovable blocks that needs the least
  * copying, the movable blocks slide down to close the gaps, which leaves
  * one free run at its top. Unmovable: the current process's block and
- * text (the caller may be using them), except while it grows or forks
+ * text (the caller may be using them), except while it grows, forks or execs
  * (then its windows are repointed at once), a block whose mmap lock is
  * held (growth, fork, swap-out, /proc readers), and a block not yet owned
  * (being filled: exec, fork, swap-in). Nothing here sleeps while blocks move, and
