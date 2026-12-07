@@ -3,7 +3,8 @@
 //!
 //! - **Formats.** 640x480 or 320x200 pixels, of 4 bits (16 colours) or 2
 //!   (4), from a palette of 16 RGB565 colours (`area::PALETTE_OFF`; 2-bit
-//!   pixels use its first four). Rows are `Format::stride` bytes, from
+//!   pixels use its first four); or 320x200 of 8 bits, from a palette of
+//!   256 (`area::PALETTE8`). Rows are `Format::stride` bytes, from
 //!   `area::FB`; a byte's leftmost pixel is in its top bits.
 //! - **On the screen.** 640 pixels wide, in the middle of the mode's
 //!   width; 320x200 is doubled both ways, to 640x400. Lines above and below
@@ -48,7 +49,7 @@ pub const BLACK_WORDS: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Format {
-    /// Bits a pixel: 2 or 4.
+    /// Bits a pixel: 2, 4 or 8 (8 only at 320x200).
     pub depth: u8,
     /// 320x200, doubled; else 640x480.
     pub small: bool,
@@ -59,7 +60,7 @@ impl Format {
     #[inline(always)]
     pub const fn from_word(w: u32) -> Option<Format> {
         let depth = (w & 0xff) as u8;
-        if w & !0x1ff != 0 || (depth != 2 && depth != 4) {
+        if w & !0x1ff != 0 || !matches!((depth, w & 0x100 != 0), (2 | 4, _) | (8, true)) {
             return None;
         }
         Some(Format {
@@ -102,9 +103,29 @@ impl Format {
         // (8 / depth) * scale / 2, without a division (core 1's handler
         // can't reach a panic)
         match (self.depth, self.small) {
-            (4, false) => 1,
+            (8, _) | (4, false) => 1,
             (4, true) | (_, false) => 2,
             (_, true) => 4,
+        }
+    }
+    /// Where its palette is in the area: `PALETTE_OFF`'s 16 colours, or
+    /// for 8-bit pixels `PALETTE8`'s 256; RGB565 u16s, two to a word.
+    #[inline(always)]
+    pub const fn palette(self) -> usize {
+        if self.depth == 8 {
+            area::PALETTE8
+        } else {
+            area::PALETTE_OFF
+        }
+    }
+    /// The framebuffers' room in the area: all of `FB_MAX`, or with 8-bit
+    /// pixels up to their palette.
+    #[inline(always)]
+    pub const fn room(self) -> usize {
+        if self.depth == 8 {
+            area::FB_MAX8
+        } else {
+            area::FB_MAX
         }
     }
     /// Whether mode `m` can show it: wide and tall enough, and the list
@@ -258,7 +279,14 @@ pub const fn line_frame(m: &Mode) -> ([u32; PIXELS_AT], [u32; 2]) {
 #[inline(always)]
 pub unsafe fn lut(f: Format, pal: impl Fn(usize) -> u32, out: *mut u32) {
     // shifts, not divisions: core 1's handler can't reach a panic
-    let (d, s) = (if f.depth == 2 { 2 } else { 4 }, f.small as usize);
+    let (d, s) = (
+        match f.depth {
+            2 => 2,
+            4 => 4,
+            _ => 8,
+        },
+        f.small as usize,
+    );
     let k = f.words_per_byte();
     let mask = (1 << d) - 1;
     let mut o = out;
@@ -305,12 +333,12 @@ pub unsafe fn pixels<const K: usize>(
 }
 
 /// The framebuffer to show: `at` bytes on from the first (`area::SHOW_AT_OFF`),
-/// if that is a multiple of 4 that leaves all of it in the area; else the
-/// first (0).
+/// if that is a multiple of 4 that leaves all of it in its room
+/// (`Format::room`); else the first (0).
 #[inline(always)]
 pub const fn show_at(f: Format, at: u32) -> usize {
     let at = at as usize;
-    if at.is_multiple_of(4) && at <= area::FB_MAX - f.bytes() {
+    if at.is_multiple_of(4) && at <= f.room() - f.bytes() {
         at
     } else {
         0
@@ -426,7 +454,7 @@ mod tests {
     use std::vec;
     use std::vec::Vec;
 
-    const FORMATS: [Format; 4] = [
+    const FORMATS: [Format; 5] = [
         Format {
             depth: 4,
             small: false,
@@ -441,6 +469,10 @@ mod tests {
         },
         Format {
             depth: 2,
+            small: true,
+        },
+        Format {
+            depth: 8,
             small: true,
         },
     ];
@@ -449,7 +481,7 @@ mod tests {
     fn formats() {
         for f in FORMATS {
             assert_eq!(Format::from_word(f.word()), Some(f));
-            assert!(f.bytes() <= area::FB_MAX);
+            assert!(f.bytes() <= f.room() && f.room() <= area::FB_MAX);
             assert_eq!(f.stride() * f.words_per_byte(), PIXEL_WORDS);
             assert_eq!(f.shown_height() % BLOCK_LINES, 0);
             assert!(f.words_per_byte() * 256 <= area::LUT_WORDS);
@@ -457,6 +489,8 @@ mod tests {
         assert_eq!(Format::from_word(0), None);
         assert_eq!(Format::from_word(8), None);
         assert_eq!(Format::from_word(0x204), None);
+        assert_eq!(Format::from_word(0x108).map(|f| f.bytes()), Some(64_000));
+        assert_eq!(Format::from_word(0x110), None);
         assert_eq!(FORMATS[0].bytes(), 153_600);
         assert_eq!(FORMATS[3].bytes(), 16_000);
     }
@@ -515,7 +549,7 @@ mod tests {
     }
 
     /// What the screen should show: pixel (x, y) of mode `m`.
-    fn reference(m: &Mode, f: Format, fb: &[u8], pal: &[u32; 16], x: usize, y: usize) -> u32 {
+    fn reference(m: &Mode, f: Format, fb: &[u8], pal: &[u32; 256], x: usize, y: usize) -> u32 {
         let (top, _) = borders(m, f);
         let left = (m.width() - SHOWN_WIDTH) / 2;
         if y < top || y >= top + f.shown_height() || x < left || x >= left + SHOWN_WIDTH {
@@ -538,7 +572,7 @@ mod tests {
             seed ^= seed << 5;
             seed
         };
-        let pal: [u32; 16] = core::array::from_fn(|i| 0x0841 * i as u32 + 3);
+        let pal: [u32; 256] = core::array::from_fn(|i| (0x0841 * i as u32 + 3) & 0xffff);
         for m in &MODES {
             for f in FORMATS {
                 let mut words = vec![0u32; area::SIZE as usize / 4];
@@ -643,6 +677,11 @@ mod tests {
         let two = FORMATS[1];
         assert_eq!(show_at(two, two.bytes() as u32), two.bytes());
         assert_eq!(show_at(two, two.bytes() as u32 + 4), 0);
+        // two 320x200x8 fit before their palette, and no further
+        let deep = FORMATS[4];
+        assert_eq!(show_at(deep, deep.bytes() as u32), deep.bytes());
+        let past = (area::FB_MAX8 - deep.bytes() + 4) as u32;
+        assert_eq!(show_at(deep, past), 0, "over the palette");
         assert_eq!(show_at(FORMATS[2], 6), 0, "a multiple of 4");
         assert_eq!(
             show_at(FORMATS[2], FORMATS[2].bytes() as u32),
@@ -722,6 +761,21 @@ mod tests {
             )
         };
         assert_eq!(t[0x3a], 0x103 | 0x10a << 16);
+        // 8 bits: each byte's colour, twice
+        let pal8: [u32; 256] = core::array::from_fn(|i| 0x8000 | i as u32);
+        // SAFETY: as above.
+        unsafe {
+            lut(
+                Format {
+                    depth: 8,
+                    small: true,
+                },
+                |i| pal8[i],
+                t.as_mut_ptr(),
+            )
+        };
+        assert_eq!(t[0xc5], 0x80c5 | 0x80c5 << 16);
+        assert_eq!(t[0xff], 0x80ff | 0x80ff << 16);
         // SAFETY: as above.
         unsafe {
             lut(

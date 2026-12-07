@@ -50,7 +50,7 @@ void buf_compact(struct buf *b)
         return;
     if (b->off >= b->len) {
         b->off = b->len = 0;
-        if (b->cap > BUF_SHRINK_AT) {
+        if (b->cap > BUF_SHRINK_AT && !b->keep) {
             free(b->data);
             b->data = NULL;
             b->cap = 0;
@@ -93,6 +93,15 @@ static int buf_reserve(struct buf *b, size_t extra)
         return -1;
     b->data = p;
     b->cap = ncap;
+    return 0;
+}
+
+/* Make b's room for cap bytes now, and keep it while b lives. */
+int buf_keep(struct buf *b, size_t cap)
+{
+    if (buf_reserve(b, cap) < 0)
+        return -1;
+    b->keep = 1;
     return 0;
 }
 

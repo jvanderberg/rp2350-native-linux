@@ -204,7 +204,10 @@ glassterm draws, and the board's X server (`xserver/`).
 **The framebuffer** (`boot/glass/src/fb.rs`): 640x480 or 320x200 pixels
 of 4 bits (16 colours) or 2 (4), from a palette of 16 RGB565 colours, at
 0x100 in the area (over the text), shown 640 wide in the middle of the mode (320x200
-doubled to 640x400, black above and below). Only the console on view
+doubled to 640x400, black above and below). 320x200 can also have 8-bit
+pixels (256 colours, `FEATURE_DEPTH8`), from a palette of 256 RGB565
+colours at 0x25700, just under the pointer's picture; two such
+framebuffers fit, so it flips too (Doom uses it, `extras/doom/`). Only the console on view
 has the display, so text and a framebuffer never need the SRAM at once:
 the driver keeps the console's font and puts it back when a console
 takes the display back. A program shows its framebuffer by writing the

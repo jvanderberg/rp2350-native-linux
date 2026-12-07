@@ -134,7 +134,8 @@ static void upgrade_to_ws(struct http_conn *h, const char *ws_key, size_t hdr_en
     }
 
     s = (struct ws_session *)calloc(1, sizeof *s);
-    if (!s) {
+    if (!s || buf_keep(&s->out, WS_OUT_KEEP) < 0) {
+        free(s);
         http_send_error(h, 500, "Out of Memory");
         return;
     }

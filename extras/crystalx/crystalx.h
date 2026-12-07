@@ -34,6 +34,14 @@
 #define IO_CHUNK      4096
 #define WS_MAX_FRAME  (1024 * 1024)
 #define WS_MAX_OUT    (1024 * 1024)
+/* Above this much waiting for the browser, a session's terminals and X
+ * clients aren't read: they wait in write() for the link to catch up,
+ * instead of the board buffering what the link can't carry. What is
+ * waiting goes in a buffer of WS_OUT_KEEP, made when the session opens
+ * and kept, so a busy session never asks for memory: when a game holds
+ * nearly all of it, the buffer couldn't grow, and the session would close. */
+#define WS_HIGH_WATER (32 * 1024)
+#define WS_OUT_KEEP   (64 * 1024)
 #define BUF_SHRINK_AT 32768
 #define AUTH_TOKEN_HEX 32
 
@@ -42,6 +50,7 @@ struct buf {
     size_t len;
     size_t off;
     size_t cap;
+    int keep;           /* not freed when empty (buf_keep) */
 };
 
 enum http_state {
@@ -108,6 +117,7 @@ uint32_t get_u32_le(const uint8_t *p);
 void put_u32_le(uint8_t *p, uint32_t v);
 void buf_free(struct buf *b);
 void buf_compact(struct buf *b);
+int buf_keep(struct buf *b, size_t cap);
 int buf_append(struct buf *b, const void *src, size_t n);
 size_t buf_avail(const struct buf *b);
 int flush_buf(int fd, struct buf *b);

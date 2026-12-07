@@ -47,6 +47,12 @@
  *   images    x_image(x, y, w, h, pixels, stride): 32-bit pixels made by
  *             x_rgb, stride in pixels. Costly over a slow link: 256 KB for
  *             a 320x200 frame, where shapes cost a few bytes each.
+ *             x_palette(pixels, n) makes a palette of up to 256 pixel
+ *             values, x_set_palette changes one, and x_image8(pal, x, y, w,
+ *             h, indices, stride) draws an image of a byte per pixel
+ *             through it: a quarter of the bytes, where the server has the
+ *             INDEXED-IMAGE extension (crystalX); elsewhere x_image8 makes
+ *             the pixels itself and sends them as x_image does.
  *   canvases  x_canvas(w, h) makes an off-screen image; x_target(c) sends
  *             the drawing calls there (0: back to the frame); x_blit(c, ...)
  *             copies part of it into the frame. Draw something once, then
@@ -90,6 +96,9 @@
  *             and motion, resize (draw again) and close. e.key is ASCII
  *             for printable keys, else an X_KEY_* code; e.mods says which
  *             of Shift, Ctrl and Alt were held (X_MOD_*).
+ *             When the window loses the keyboard focus, every key still
+ *             held comes up (XE_KEY_UP), since its release would go to
+ *             another window.
  *             x_pointer() asks where the mouse is, even outside the window.
  *             x_wait_fds(fds, n, ms) sleeps until an event, or one of
  *             the program's own file descriptors can be read.
@@ -108,6 +117,14 @@
  *
  * Define X11_TIMING before including this to count the time spent sending
  * in x_write_us (microseconds).
+ *
+ * Define X11_LZ4 to compress what is sent with LZ4 where the server offers
+ * the COMPRESS-REQUESTS extension (crystalX, to a client on another
+ * machine): the requests are gathered and sent compressed at each
+ * x_flush(), and by every call that sends (x_present, x_sync, x_wait...).
+ * It needs lz4.c next to this file, and 48 KB of memory. With other servers
+ * nothing changes. X11_LZ4=0 in the environment turns it off, to compare.
+ * x_sent counts the bytes sent, x_unpacked what they would have been.
  *
  * Needs a TrueColor display (any current server, XQuartz included), or a
  * StaticGray or StaticColor one of 8 bits or fewer (crystalX at depth 2 or
@@ -252,7 +269,8 @@ static unsigned long long xi_us(void)
 }
 #endif
 
-static void xi_write(const void *buf, size_t n)
+/* Send n bytes as they are. */
+static void xi_send(const void *buf, size_t n)
 {
     const unsigned char *p = buf;
 
@@ -278,10 +296,165 @@ static void xi_write(const void *buf, size_t n)
     }
 }
 
-static inline void x_flush(void)
+static unsigned long long x_unpacked;   /* x_sent, had nothing been compressed */
+
+#ifdef X11_LZ4
+/*
+ * COMPRESS-REQUESTS (see crystalX's xext.rs). The bytes for the server are
+ * read here request by request, from each one's length, and whole requests
+ * are gathered until x_flush, or until the next doesn't fit; then they go
+ * as one Compressed request, an LZ4 block of them, or as they are if that
+ * would not be smaller. A request too big to gather goes as it is.
+ */
+#include "lz4.c"
+
+#define XI_Z_MAX 16384                  /* the most gathered for one block */
+
+static int xi_z_op;                     /* the extension's opcode while in use */
+static unsigned char xi_z_in[XI_Z_MAX];
+static size_t xi_z_fill;                /* bytes gathered, */
+static size_t xi_z_whole;               /* of which whole requests */
+static size_t xi_z_left;                /* what is still to come of a request */
+static int xi_z_pass;                   /* ... which goes as it is */
+static unsigned char xi_z_head[4];
+static int xi_z_nhead;
+static LZ4_stream_t xi_z_state;
+static char xi_z_buf[16 + LZ4_COMPRESSBOUND(XI_Z_MAX) + 3];
+
+static void xi_z_start(void);
+
+/* Send the whole requests gathered so far. */
+static void xi_z_send(void)
+{
+    size_t n = xi_z_whole;
+    int c = 0;
+
+    if (n == 0)
+        return;
+    if (n >= 64)                        /* less hardly shrinks */
+        c = LZ4_compress_fast_extState(&xi_z_state, (const char *)xi_z_in, xi_z_buf + 16,
+                                       (int)n, LZ4_COMPRESSBOUND(XI_Z_MAX), 1);
+    if (c > 0) {
+        size_t total = 16 + (((size_t)c + 3) & ~(size_t)3);
+        unsigned char *h = (unsigned char *)xi_z_buf;
+
+        if (total < n && total <= (size_t)xi_max_req * 4) {
+            h[0] = (unsigned char)xi_z_op;
+            h[1] = 1;                   /* Compressed */
+            h[2] = (unsigned char)(total / 4 & 255);
+            h[3] = (unsigned char)(total / 4 >> 8);
+            h[4] = 1;                   /* LZ4 */
+            h[5] = h[6] = h[7] = 0;
+            for (int i = 0; i < 4; i++) {
+                h[8 + i] = (unsigned char)(n >> 8 * i);
+                h[12 + i] = (unsigned char)((unsigned int)c >> 8 * i);
+            }
+            memset(h + 16 + c, 0, total - 16 - (size_t)c);
+            xi_send(h, total);
+        } else {
+            c = 0;
+        }
+    }
+    if (c == 0)
+        xi_send(xi_z_in, n);
+    memmove(xi_z_in, xi_z_in + n, xi_z_fill - n);
+    xi_z_fill -= n;
+    xi_z_whole = 0;
+}
+
+static void xi_write(const void *buf, size_t n)
+{
+    const unsigned char *p = buf;
+
+    x_unpacked += n;
+    if (xi_z_op == 0) {
+        xi_send(p, n);
+        return;
+    }
+    while (n > 0 && !xi_dead) {
+        size_t k;
+
+        if (xi_z_left == 0) {           /* a request starts */
+            size_t len;
+
+            while (xi_z_nhead < 4 && n > 0) {
+                xi_z_head[xi_z_nhead++] = *p++;
+                n--;
+            }
+            if (xi_z_nhead < 4)
+                return;
+            xi_z_nhead = 0;
+            len = (size_t)xi_get16(xi_z_head + 2) * 4;
+            if (len == 0) {
+                /* BIG-REQUESTS, which isn't used here: stop reading
+                 * the requests and send all as it is from now on */
+                xi_z_send();
+                xi_z_op = 0;
+                xi_send(xi_z_head, 4);
+                xi_send(p, n);
+                return;
+            }
+            xi_z_pass = len > XI_Z_MAX;
+            if (xi_z_pass || xi_z_fill + len > XI_Z_MAX)
+                xi_z_send();
+            if (xi_z_pass) {
+                xi_send(xi_z_head, 4);
+            } else {
+                memcpy(xi_z_in + xi_z_fill, xi_z_head, 4);
+                xi_z_fill += 4;
+            }
+            xi_z_left = len - 4;
+        } else {
+            k = n < xi_z_left ? n : xi_z_left;
+            if (xi_z_pass) {
+                xi_send(p, k);
+            } else {
+                memcpy(xi_z_in + xi_z_fill, p, k);
+                xi_z_fill += k;
+            }
+            p += k;
+            n -= k;
+            xi_z_left -= k;
+        }
+        if (xi_z_left == 0 && !xi_z_pass)
+            xi_z_whole = xi_z_fill;
+    }
+}
+
+#else
+static void xi_write(const void *buf, size_t n)
+{
+    x_unpacked += n;
+    xi_send(buf, n);
+}
+#endif
+
+/* Pass on what is buffered, to make room; with X11_LZ4 it may wait to be
+ * compressed with what follows. */
+static void xi_spill(void)
 {
     xi_write(xi_out, xi_out_len);
     xi_out_len = 0;
+}
+
+/* Send everything now. */
+static inline void x_flush(void)
+{
+    xi_spill();
+#ifdef X11_LZ4
+    xi_z_send();
+#endif
+}
+
+/* The most bytes one request should hold: what the server takes, and with
+ * X11_LZ4 what fits to be compressed. */
+static size_t xi_req_max(void)
+{
+#ifdef X11_LZ4
+    if (xi_z_op != 0 && XI_Z_MAX < (size_t)xi_max_req * 4)
+        return XI_Z_MAX;
+#endif
+    return (size_t)xi_max_req * 4;
 }
 
 static void xi_put8(unsigned int v) { xi_out[xi_out_len++] = (unsigned char)v; }
@@ -292,7 +465,7 @@ static void xi_put32(unsigned int v) { xi_put16(v & 0xffff); xi_put16(v >> 16); 
 static void xi_req(int opcode, int data, unsigned int len)
 {
     if (xi_out_len + len * 4 > sizeof xi_out)
-        x_flush();
+        xi_spill();
     xi_put8((unsigned int)opcode);
     xi_put8((unsigned int)data);
     xi_put16(len);
@@ -417,6 +590,8 @@ static int xi_fence_on;                 /* a fence's reply is still to come */
 static unsigned int xi_quiet_from, xi_quiet_to;
 static int xi_quiet;
 
+static unsigned char xi_held[32];       /* the keycodes down, a bit each */
+
 static void xi_handle(const unsigned char *b)
 {
     int x = (short)xi_get16(b + 24), y = (short)xi_get16(b + 26);
@@ -432,10 +607,20 @@ static void xi_handle(const unsigned char *b)
             fprintf(stderr, "x11: error %d from request %d\n", b[1], b[10]);
         break;
     case 2:
+        xi_held[b[1] / 8] |= (unsigned char)(1 << b[1] % 8);
         xi_push(XE_KEY_DOWN, xi_keysym(b[1], (int)xi_get16(b + 28)), 0, x, y, (int)xi_get16(b + 28));
         break;
     case 3:
+        xi_held[b[1] / 8] &= (unsigned char)~(1 << b[1] % 8);
         xi_push(XE_KEY_UP, xi_keysym(b[1], (int)xi_get16(b + 28)), 0, x, y, (int)xi_get16(b + 28));
+        break;
+    case 10:                            /* FocusOut: the keys' releases go */
+        if (b[1] == 2)                  /* elsewhere, so let go of them here */
+            break;                      /* (not for Inferior: still ours) */
+        for (int k = 8; k < 256; k++)
+            if (xi_held[k / 8] & 1 << k % 8)
+                xi_push(XE_KEY_UP, xi_keysym(k, 0), 0, 0, 0, 0);
+        memset(xi_held, 0, sizeof xi_held);
         break;
     case 4:
         xi_push(XE_BUTTON_DOWN, 0, b[1], x, y, (int)xi_get16(b + 28));
@@ -962,6 +1147,9 @@ connected:
                             (xi_get16(c + 8 * i + 2) >> 8) << 8 | xi_get16(c + 8 * i + 4) >> 8;
         free(c);
     }
+#ifdef X11_LZ4
+    xi_z_start();
+#endif
     return xi_dead ? -1 : 0;
 }
 
@@ -1044,7 +1232,7 @@ static inline unsigned int x_window(const char *title, int w, int h)
     xi_put32(0x2 | 0x10 | 0x800);       /* background-pixel, bit-gravity, event-mask */
     xi_put32(xi_bg);
     xi_put32(1);                        /* NorthWest: a resize keeps the picture */
-    xi_put32(0x1 | 0x2 | 0x4 | 0x8 | 0x40 | 0x8000 | 0x20000);
+    xi_put32(0x1 | 0x2 | 0x4 | 0x8 | 0x40 | 0x8000 | 0x20000 | 0x200000);  /* + FocusChange */
     /* keys, buttons, motion, exposure, structure */
 
     xi_req(18, 0, 6 + (n + 3) / 4);     /* ChangeProperty WM_NAME */
@@ -1637,6 +1825,28 @@ static int xi_ext_reply(unsigned int seq)
 
     return xi_reply(seq, b, NULL) == 0 && b[8] ? b[9] : 0;
 }
+
+#ifdef X11_LZ4
+/* Start compressing, if the server offers it: one round trip. */
+static void xi_z_start(void)
+{
+    unsigned char b[32];
+    const char *env = getenv("X11_LZ4");
+    unsigned int s;
+    int op;
+
+    if (env != NULL && strcmp(env, "0") == 0)
+        return;
+    s = xi_ext_ask("COMPRESS-REQUESTS");
+    if ((op = xi_ext_reply(s)) == 0)
+        return;
+    xi_req(op, 0, 2);                   /* QueryVersion 1.0 */
+    xi_put16(1);
+    xi_put16(0);
+    if (xi_roundtrip(b, NULL) == 0 && xi_get16(b + 8) == 1 && (xi_get32(b + 12) & 1u << 1))
+        xi_z_op = op;
+}
+#endif
 
 /*
  * Find RENDER (0.10 or later, for solid fills) and the picture formats for
@@ -3229,7 +3439,7 @@ static void xi_change_property(unsigned int win, unsigned int prop, unsigned int
     xi_put32((unsigned int)(bytes / (format / 8)));
     for (size_t i = 0; i < bytes; i++) {
         if (xi_out_len == sizeof xi_out)
-            x_flush();                  /* a big one: it goes out in pieces */
+            xi_spill();                 /* a big one: it goes out in pieces */
         xi_put8(data[i]);
     }
     for (size_t i = bytes; i & 3; i++)
@@ -3545,9 +3755,32 @@ static inline int x_text_width_utf8(int f, const char *s)
     return x_text_width16(f, b, xi_utf8(s, b, 512));
 }
 
-/* Copy w x h pixels (from x_rgb) to (x, y); stride is the row length in pixels.
- * Large images go in several requests, rows at a time. */
-static inline void x_image(int x, int y, int w, int h, const unsigned int *pixels, int stride)
+/* Put pixel v in the buffer, as the server's images want it. */
+static void xi_put_pixel(unsigned int v)
+{
+    if (xi_ncolors != 0) {
+        if (xi_out_len + 1 > sizeof xi_out)
+            xi_spill();
+        xi_put8(v);
+        return;
+    }
+    if (xi_out_len + 4 > sizeof xi_out)
+        xi_spill();
+    if (xi_image_msb) {
+        xi_put8(v >> 24);
+        xi_put8(v >> 16 & 255);
+        xi_put8(v >> 8 & 255);
+        xi_put8(v & 255);
+    } else {
+        xi_put32(v);
+    }
+}
+
+/* A ZPixmap PutImage of w x h pixels at (x, y), in requests of as many rows
+ * as fit: pixels from x_rgb (stride in pixels), or, when pixels is NULL,
+ * bytes idx (stride in bytes) that pick from pal. */
+static void xi_image(int x, int y, int w, int h, const unsigned int *pixels,
+                     const unsigned char *idx, const unsigned int *pal, int stride)
 {
     unsigned int one = 1;
     int native = (*(unsigned char *)&one == 1) != xi_image_msb;
@@ -3557,7 +3790,7 @@ static inline void x_image(int x, int y, int w, int h, const unsigned int *pixel
 
     if (w <= 0 || h <= 0)
         return;
-    rows_max = (int)((xi_max_req * 4 - 24) / row_bytes);
+    rows_max = (int)((xi_req_max() - 24) / row_bytes);
     if (rows_max < 1)
         return;                         /* wider than one request can hold */
     while (h > 0 && !xi_dead) {
@@ -3573,32 +3806,142 @@ static inline void x_image(int x, int y, int w, int h, const unsigned int *pixel
         xi_put8(0);                     /* left pad */
         xi_put8(xi_depth);
         xi_put16(0);
-        x_flush();
         for (int r = 0; r < rows; r++) {
-            const unsigned int *row = pixels + (size_t)r * (size_t)stride;
+            size_t at = (size_t)r * (size_t)stride;
 
-            if (xi_ncolors != 0) {
-                for (unsigned int i = 0; i < row_bytes; i++) {
-                    if (xi_out_len + 1 > sizeof xi_out)
-                        x_flush();
-                    xi_put8(i < (unsigned int)w ? row[i] : 0);
-                }
-            } else if (native) {
-                xi_write(row, (size_t)w * 4);
-            } else {
-                for (int i = 0; i < w; i++) {
-                    unsigned int v = row[i];
-
-                    if (xi_out_len + 4 > sizeof xi_out)
-                        x_flush();
-                    xi_put8(v >> 24);
-                    xi_put8(v >> 16 & 255);
-                    xi_put8(v >> 8 & 255);
-                    xi_put8(v & 255);
-                }
+            if (pixels != NULL && native && xi_ncolors == 0) {
+                xi_spill();
+                xi_write(pixels + at, (size_t)w * 4);
+                continue;
             }
+            for (int i = 0; i < w; i++)
+                xi_put_pixel(pixels != NULL ? pixels[at + (size_t)i] : pal[idx[at + (size_t)i]]);
+            for (unsigned int i = (unsigned int)w; i < row_bytes && xi_ncolors != 0; i++)
+                xi_put_pixel(0);
         }
-        pixels += (size_t)rows * (size_t)stride;
+        if (pixels != NULL)
+            pixels += (size_t)rows * (size_t)stride;
+        else
+            idx += (size_t)rows * (size_t)stride;
+        y += rows;
+        h -= rows;
+    }
+}
+
+/* Copy w x h pixels (from x_rgb) to (x, y); stride is the row length in pixels.
+ * Large images go in several requests, rows at a time. */
+static inline void x_image(int x, int y, int w, int h, const unsigned int *pixels, int stride)
+{
+    xi_image(x, y, w, h, pixels, NULL, NULL, stride);
+}
+
+/*
+ * Palettes and images of a byte per pixel. With INDEXED-IMAGE (crystalX's;
+ * see its xext.rs) the server keeps the palette and the bytes are sent;
+ * without, x_image8 looks up each pixel here and sends those. Either way
+ * a copy of each palette is kept here.
+ */
+#define X_PALETTES 4
+
+static struct {
+    unsigned int id;                    /* the server's, with INDEXED-IMAGE */
+    unsigned int px[256];
+} xi_pals[X_PALETTES];
+static int xi_npals;
+static int xi_ix_state;                 /* 0: not asked yet, 1: there, -1: not */
+static int xi_ix_op;
+
+/* Whether the server has INDEXED-IMAGE: two round trips the first time. */
+static inline int x_has_indexed(void)
+{
+    if (xi_ix_state == 0) {
+        unsigned char b[32];
+        const char *env = getenv("X11_INDEXED");
+        int op = 0;
+
+        if (xi_fd >= 0 && !xi_dead && (env == NULL || strcmp(env, "0") != 0))
+            op = xi_ext_reply(xi_ext_ask("INDEXED-IMAGE"));
+        if (op != 0) {
+            xi_req(op, 0, 2);           /* QueryVersion 1.0 */
+            xi_put16(1);
+            xi_put16(0);
+            if (xi_roundtrip(b, NULL) == 0 && xi_get16(b + 8) == 1)
+                xi_ix_op = op;
+        }
+        xi_ix_state = xi_ix_op != 0 ? 1 : -1;
+    }
+    return xi_ix_state > 0;
+}
+
+/* Give palette p (from x_palette) pixel values pixels[0..n), n up to 256;
+ * the entries after them are 0. Images drawn later use the new colours. */
+static inline void x_set_palette(int p, const unsigned int *pixels, int n)
+{
+    if (p < 1 || p > xi_npals)
+        return;
+    if (n > 256)
+        n = 256;
+    if (n < 0)
+        n = 0;
+    p--;
+    memset(xi_pals[p].px, 0, sizeof xi_pals[p].px);
+    memcpy(xi_pals[p].px, pixels, (size_t)n * sizeof *pixels);
+    if (xi_pals[p].id != 0) {
+        xi_req(xi_ix_op, 1, 2 + (unsigned int)n);   /* SetPalette */
+        xi_put32(xi_pals[p].id);
+        for (int i = 0; i < n; i++)
+            xi_put32(pixels[i]);
+    }
+}
+
+/* A palette of pixel values (from x_rgb) pixels[0..n), up to 256: a number
+ * for x_image8 and x_set_palette, or 0 if there are X_PALETTES already. */
+static inline int x_palette(const unsigned int *pixels, int n)
+{
+    if (xi_npals == X_PALETTES)
+        return 0;
+    xi_pals[xi_npals].id = x_has_indexed() ? xi_new_id() : 0;
+    x_set_palette(++xi_npals, pixels, n);
+    return xi_npals;
+}
+
+/* Copy w x h pixels to (x, y), a byte each from indices, which pick from
+ * palette p; stride is the row length in bytes. */
+static inline void x_image8(int p, int x, int y, int w, int h, const unsigned char *indices,
+                            int stride)
+{
+    unsigned int row_bytes = ((unsigned int)w + 3) & ~3u;
+    int rows_max;
+
+    if (p < 1 || p > xi_npals || w <= 0 || h <= 0)
+        return;
+    p--;
+    if (xi_pals[p].id == 0) {
+        xi_image(x, y, w, h, NULL, indices, xi_pals[p].px, stride);
+        return;
+    }
+    rows_max = (int)((xi_req_max() - 24) / row_bytes);
+    if (rows_max < 1)
+        return;                         /* wider than one request can hold */
+    while (h > 0 && !xi_dead) {
+        int rows = h < rows_max ? h : rows_max;
+
+        xi_req(xi_ix_op, 3, 6 + row_bytes / 4 * (unsigned int)rows);  /* PutImage */
+        xi_put32(xi_dst());
+        xi_put32(xi_gc);
+        xi_put32(xi_pals[p].id);
+        xi_put16((unsigned int)x);
+        xi_put16((unsigned int)y);
+        xi_put16((unsigned int)w);
+        xi_put16((unsigned int)rows);
+        for (int r = 0; r < rows; r++) {
+            if (xi_out_len + row_bytes > sizeof xi_out)
+                xi_spill();
+            memcpy(xi_out + xi_out_len, indices + (size_t)r * (size_t)stride, (size_t)w);
+            memset(xi_out + xi_out_len + w, 0, row_bytes - (unsigned int)w);
+            xi_out_len += row_bytes;
+        }
+        indices += (size_t)rows * (size_t)stride;
         y += rows;
         h -= rows;
     }

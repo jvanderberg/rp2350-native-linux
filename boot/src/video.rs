@@ -257,7 +257,7 @@ pub fn start(m: &'static Mode, display: u8, pins: [u8; 4], sys_hz: u32) -> bool 
     fence(Ordering::SeqCst);
     wr(
         BASE + area::FEATURES_OFF,
-        area::FEATURE_FLIP | area::FEATURE_POINTER | area::FEATURE_COPY,
+        area::FEATURE_FLIP | area::FEATURE_POINTER | area::FEATURE_COPY | area::FEATURE_DEPTH8,
     );
     wr(BASE + area::MAGIC_OFF, area::MAGIC);
     true
@@ -589,8 +589,9 @@ fn frame_start(m: &'static Mode) {
         }
         // the table from the palette, when it or the format changed (a
         // change shows from the next frame; the text path's ring, over the
-        // table, runs in between formats)
-        let mut changed = remade;
+        // table, runs in between formats). 256 colours are made every
+        // frame: a word a colour, cheaper than comparing them.
+        let mut changed = remade || f.depth == 8;
         // SAFETY: core 1's own static; 8 words, read and written by pointer
         // (no bounds checks: nothing here may call into flash).
         unsafe {
@@ -604,11 +605,12 @@ fn frame_start(m: &'static Mode) {
             }
         }
         if changed {
+            let pal = BASE + f.palette();
             // SAFETY: the table's room in the area (LUT_WORDS, for every format).
             unsafe {
                 fb::lut(
                     f,
-                    |i| rd(BASE + area::PALETTE_OFF + 4 * (i >> 1)) >> (16 * (i & 1)),
+                    |i| rd(pal + 4 * (i >> 1)) >> (16 * (i & 1)),
                     (BASE + area::LUT) as *mut u32,
                 )
             };
