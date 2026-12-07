@@ -96,6 +96,9 @@
  *             and motion, resize (draw again) and close. e.key is ASCII
  *             for printable keys, else an X_KEY_* code; e.mods says which
  *             of Shift, Ctrl and Alt were held (X_MOD_*).
+ *             When the window loses the keyboard focus, every key still
+ *             held comes up (XE_KEY_UP), since its release would go to
+ *             another window.
  *             x_pointer() asks where the mouse is, even outside the window.
  *             x_wait_fds(fds, n, ms) sleeps until an event, or one of
  *             the program's own file descriptors can be read.
@@ -587,6 +590,8 @@ static int xi_fence_on;                 /* a fence's reply is still to come */
 static unsigned int xi_quiet_from, xi_quiet_to;
 static int xi_quiet;
 
+static unsigned char xi_held[32];       /* the keycodes down, a bit each */
+
 static void xi_handle(const unsigned char *b)
 {
     int x = (short)xi_get16(b + 24), y = (short)xi_get16(b + 26);
@@ -602,10 +607,20 @@ static void xi_handle(const unsigned char *b)
             fprintf(stderr, "x11: error %d from request %d\n", b[1], b[10]);
         break;
     case 2:
+        xi_held[b[1] / 8] |= (unsigned char)(1 << b[1] % 8);
         xi_push(XE_KEY_DOWN, xi_keysym(b[1], (int)xi_get16(b + 28)), 0, x, y, (int)xi_get16(b + 28));
         break;
     case 3:
+        xi_held[b[1] / 8] &= (unsigned char)~(1 << b[1] % 8);
         xi_push(XE_KEY_UP, xi_keysym(b[1], (int)xi_get16(b + 28)), 0, x, y, (int)xi_get16(b + 28));
+        break;
+    case 10:                            /* FocusOut: the keys' releases go */
+        if (b[1] == 2)                  /* elsewhere, so let go of them here */
+            break;                      /* (not for Inferior: still ours) */
+        for (int k = 8; k < 256; k++)
+            if (xi_held[k / 8] & 1 << k % 8)
+                xi_push(XE_KEY_UP, xi_keysym(k, 0), 0, 0, 0, 0);
+        memset(xi_held, 0, sizeof xi_held);
         break;
     case 4:
         xi_push(XE_BUTTON_DOWN, 0, b[1], x, y, (int)xi_get16(b + 28));
@@ -1217,7 +1232,7 @@ static inline unsigned int x_window(const char *title, int w, int h)
     xi_put32(0x2 | 0x10 | 0x800);       /* background-pixel, bit-gravity, event-mask */
     xi_put32(xi_bg);
     xi_put32(1);                        /* NorthWest: a resize keeps the picture */
-    xi_put32(0x1 | 0x2 | 0x4 | 0x8 | 0x40 | 0x8000 | 0x20000);
+    xi_put32(0x1 | 0x2 | 0x4 | 0x8 | 0x40 | 0x8000 | 0x20000 | 0x200000);  /* + FocusChange */
     /* keys, buttons, motion, exposure, structure */
 
     xi_req(18, 0, 6 + (n + 3) / 4);     /* ChangeProperty WM_NAME */

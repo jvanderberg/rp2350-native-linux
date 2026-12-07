@@ -207,8 +207,8 @@ static void Pitch(struct song *s, int k)
         f <<= 1;
         block--;
     }
-    if (f > 1023)
-        f = 1023;
+    while (f > 1023)
+        f >>= 1;                /* past OPL2's top: the same note an octave down */
     Write(s, 0xa0 + k, f & 0xff);
     Write(s, 0xb0 + k, (v->keyed ? 0x20 : 0) | block << 2 | f >> 8);
 }

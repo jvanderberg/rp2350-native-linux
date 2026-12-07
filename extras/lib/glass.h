@@ -101,6 +101,7 @@ struct glass {
     uint32_t pal[128];          /* the palette as the area has it */
     int in[GLASS_INPUTS_], nin;
     int alt;                    /* the Alt keys held (bits 0, 1) */
+    int pal_new;                /* pal changed: for the next glass_present */
 };
 
 /* An input event (linux/input.h's, without its time). */
@@ -216,6 +217,8 @@ static void glass_take_(struct glass *g)
     glass_wr_(g, GLASS_OWNER_OFF_, GLASS_OWNER_FB_);
     g->back = 1;
     g->active = 1;
+    g->pal_new = 0;
+    g->alt = 0;                         /* held when we left, perhaps */
 }
 
 /* Switched away from: the picture kept, the console let go. */
@@ -250,29 +253,40 @@ static uint8_t *glass_canvas(struct glass *g)
 }
 
 /*
- * What was drawn in the canvas shown, from core 1's next frame: then
- * copied to the other framebuffer, which is the next canvas (returned).
- * Waits for that frame, at most 1/60 s, so the picture never tears. Also
- * where the console's switches are done.
+ * What was drawn in the canvas shown, from core 1's next frame, with the
+ * palette last given: then copied to the other framebuffer, which is the
+ * next canvas (returned). Waits for that frame (1/60 s at most, normally),
+ * so the picture never tears; if core 1 hasn't shown it within 100 ms the
+ * canvas stays the same, not copied over a picture that may be on the
+ * screen. Also where the console's switches are done.
  */
 static uint8_t *glass_present(struct glass *g)
 {
     if (g->active) {
         unsigned at = g->back * GLASS_BYTES;
+        int i;
 
         glass_barrier_();
+        if (g->pal_new) {
+            /* with the picture it was given for, not before */
+            for (i = 0; i < 128; i++)
+                glass_wr_(g, GLASS_PALETTE8_ + 4 * i, g->pal[i]);
+            g->pal_new = 0;
+        }
         glass_wr_(g, GLASS_SHOW_AT_OFF_, at);
-        for (int i = 0; i < 100 && glass_rd_(g, GLASS_SHOWN_AT_OFF_) != at; i++)
+        for (i = 0; i < 100 && glass_rd_(g, GLASS_SHOWN_AT_OFF_) != at; i++)
             glass_sleep_ms_(1);
-        memcpy(glass_fb_(g, !g->back), glass_fb_(g, g->back), GLASS_BYTES);
-        g->back = !g->back;
+        if (i < 100) {
+            memcpy(glass_fb_(g, !g->back), glass_fb_(g, g->back), GLASS_BYTES);
+            g->back = !g->back;
+        }
     }
     glass_switches_(g);
     return glass_canvas(g);
 }
 
 /* The palette: r, g, b for each of the 256 colours, 0-255 each. Shown
- * from core 1's next frame. */
+ * with the next glass_present's picture. */
 static void glass_palette(struct glass *g, const uint8_t *rgb)
 {
     for (int i = 0; i < 256; i++) {
@@ -284,9 +298,7 @@ static void glass_palette(struct glass *g, const uint8_t *rgb)
         else
             g->pal[i / 2] = (g->pal[i / 2] & 0xffff0000u) | v;
     }
-    if (g->active)
-        for (int i = 0; i < 128; i++)
-            glass_wr_(g, GLASS_PALETTE8_ + 4 * i, g->pal[i]);
+    g->pal_new = 1;
 }
 
 /*
@@ -304,13 +316,15 @@ static int glass_event(struct glass *g, struct glass_event *ev)
             memcpy(&ev->type, b + 8, 2);
             memcpy(&ev->code, b + 10, 2);
             memcpy(&ev->value, b + 12, 4);
-            if (!g->active)
-                continue;
+            /* Alt is followed on other consoles too, or one let go
+             * there would still be held here */
             if (ev->type == 1 && (ev->code == 56 || ev->code == 100)) {
                 int bit = ev->code == 56 ? 1 : 2;
 
                 g->alt = ev->value ? g->alt | bit : g->alt & ~bit;
             }
+            if (!g->active)
+                continue;
             if (ev->type == 1 && ev->value == 1 && g->alt &&
                 ((ev->code >= 59 && ev->code <= 68) || ev->code == 87 || ev->code == 88)) {
                 int n = ev->code <= 68 ? ev->code - 58 : ev->code - 76;
@@ -325,9 +339,9 @@ static int glass_event(struct glass *g, struct glass_event *ev)
     return 0;
 }
 
-/* The console back as it was, and to its glassterm. Idempotent; also
- * run at exit. */
-static void glass_close(struct glass *g)
+/* The console back as it was, and to its glassterm, with calls safe in
+ * a signal handler only. */
+static void glass_restore_(struct glass *g)
 {
     struct glass_vtmode_ m;
 
@@ -349,6 +363,15 @@ static void glass_close(struct glass *g)
     close(g->tty);
     if (g->glassterm > 0)
         kill(g->glassterm, SIGUSR2);
+}
+
+/* The console back as it was, and to its glassterm. Idempotent; also
+ * run at exit. */
+static void glass_close(struct glass *g)
+{
+    if (g == NULL)
+        return;
+    glass_restore_(g);
     free(g->away);
     g->away = NULL;
 }
@@ -361,7 +384,8 @@ static void glass_atexit_(void)
 static void glass_on_end_(int sig)
 {
     (void)sig;
-    exit(1);                            /* glass_close at exit */
+    glass_restore_(glass_open_);        /* not exit(): it may be mid-malloc */
+    _exit(1);
 }
 
 /* The display and the console, the picture black. 0, or -1 having said
