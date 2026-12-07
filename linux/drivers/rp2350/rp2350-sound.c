@@ -17,6 +17,7 @@
 #include <linux/fs.h>
 #include <linux/io.h>
 #include <linux/jiffies.h>
+#include <linux/log2.h>
 #include <linux/miscdevice.h>
 #include <linux/module.h>
 #include <linux/mutex.h>
@@ -38,11 +39,15 @@
 #define CMD_PCSPK_SEQ		5
 #define CMD_PCM_PLAY		6
 #define CMD_PCM_CTL		7
+#define CMD_PCM_STREAM		8
 
 #define MAX_MUSIC_LEN		(64 * 1024)
 #define MAX_SFX_LEN		(16 * 1024)
 #define MAX_SAMPLE_LEN		(64 * 1024)
 #define MAX_SAMPLE_POOL		(512 * 1024)
+#define MIN_STREAM_FRAMES	256u
+#define DEFAULT_STREAM_FRAMES	8192u
+#define MAX_STREAM_FRAMES	16384u
 
 struct rpsnd_sample {
 	void *data;
@@ -66,6 +71,10 @@ struct rpsnd {
 	void *music_buf;
 	void *sfx_buf;
 	void *pcspk_buf;
+
+	void *stream_buf;
+	u32 stream_cap;			/* power-of-2 stereo frames */
+	u32 stream_wr;			/* free-running stereo frames written */
 
 	/* Track sustained voices so close() silences stuck notes without
 	 * cutting off finite shell `echo "tone 440 250" > /dev/sound` beeps. */
@@ -136,6 +145,48 @@ static int rpsnd_free_slot(struct rpsnd *s, u32 id)
 	return 0;
 }
 
+static int rpsnd_stream_stop(struct rpsnd *s)
+{
+	int ret;
+
+	ret = rpsnd_send(s, CMD_PCM_STREAM, 0, 0, 0);
+	if (!ret && s->stream_buf)
+		ret = rpsnd_sync(s);
+	if (ret)
+		return ret;
+	kfree(s->stream_buf);
+	s->stream_buf = NULL;
+	s->stream_cap = 0;
+	s->stream_wr = 0;
+	writel(0, s->io + RPIO_SND_STREAM_WR);
+	return 0;
+}
+
+static void rpsnd_stream_query(struct rpsnd *s, u32 *space, u32 *queued, u8 *active)
+{
+	u32 rd, used, act;
+
+	act = readl(s->io + RPIO_SND_ACTIVE);
+	if (active)
+		*active = (act & RP_SND_ACT_STREAM) ? 1 : 0;
+	if (!s->stream_buf || !s->stream_cap) {
+		if (space)
+			*space = 0;
+		if (queued)
+			*queued = 0;
+		return;
+	}
+	rd = readl(s->io + RPIO_SND_STREAM_RD);
+	rmb();
+	used = s->stream_wr - rd;
+	if (used > s->stream_cap)
+		used = s->stream_cap;
+	if (queued)
+		*queued = used;
+	if (space)
+		*space = s->stream_cap - used;
+}
+
 static void rpsnd_free_all(struct rpsnd *s)
 {
 	u32 i;
@@ -143,6 +194,7 @@ static void rpsnd_free_all(struct rpsnd *s)
 
 	/* Stop all buffered playback, OPL, and sustained voices on core 1 */
 	ret |= rpsnd_send(s, CMD_PCM_CTL | (0xffu << 8), 0, 0, 0);
+	ret |= rpsnd_send(s, CMD_PCM_STREAM, 0, 0, 0);
 	ret |= rpsnd_send(s, CMD_OPL_MUSIC, 0, 0, 0);
 	ret |= rpsnd_send(s, CMD_OPL_SFX, 0, 0, 0);
 	ret |= rpsnd_send(s, CMD_PCSPK_SEQ, 0, 0, 0);
@@ -167,6 +219,11 @@ static void rpsnd_free_all(struct rpsnd *s)
 	s->sfx_buf = NULL;
 	kfree(s->pcspk_buf);
 	s->pcspk_buf = NULL;
+	kfree(s->stream_buf);
+	s->stream_buf = NULL;
+	s->stream_cap = 0;
+	s->stream_wr = 0;
+	writel(0, s->io + RPIO_SND_STREAM_WR);
 	for (i = 0; i < RP_SND_MAX_SAMPLES; i++) {
 		kfree(s->samples[i].data);
 		s->samples[i].data = NULL;
@@ -235,6 +292,16 @@ static long rpsnd_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			for (i = 0; i < RP_SND_NUM_PCM; i++)
 				s->chan_slot[i] = -1;
 			s->sustained_voices = 0;
+			if (s->stream_buf) {
+				ret = rpsnd_sync(s);
+				if (!ret) {
+					kfree(s->stream_buf);
+					s->stream_buf = NULL;
+					s->stream_cap = 0;
+					s->stream_wr = 0;
+					writel(0, s->io + RPIO_SND_STREAM_WR);
+				}
+			}
 		}
 		break;
 
@@ -627,6 +694,136 @@ static long rpsnd_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		break;
 	}
 
+	case RP_SND_STREAM_START: {
+		struct rp_snd_stream_start st;
+		void *buf;
+		u32 cap;
+
+		if (copy_from_user(&st, uarg, sizeof(st))) {
+			ret = -EFAULT;
+			break;
+		}
+		if (st.rate_hz == 0) {
+			ret = -EINVAL;
+			break;
+		}
+		cap = st.buf_frames ? clamp_t(u32, st.buf_frames, MIN_STREAM_FRAMES, MAX_STREAM_FRAMES)
+				    : DEFAULT_STREAM_FRAMES;
+		cap = rounddown_pow_of_two(cap);
+
+		ret = rpsnd_stream_stop(s);
+		if (ret)
+			break;
+		buf = kmalloc(cap * 4, GFP_KERNEL);
+		if (!buf) {
+			ret = -ENOMEM;
+			break;
+		}
+		writel(0, s->io + RPIO_SND_STREAM_WR);
+		wmb();
+		ret = rpsnd_send(s,
+			CMD_PCM_STREAM | (1u << 8),
+			(u32)(unsigned long)buf,
+			cap,
+			(u32)st.rate_hz | ((u32)st.vol_l << 16) | ((u32)st.vol_r << 24));
+		if (!ret)
+			ret = rpsnd_sync(s);
+		if (ret) {
+			kfree(buf);
+			break;
+		}
+		s->stream_buf = buf;
+		s->stream_cap = cap;
+		s->stream_wr = 0;
+		st.buf_frames = cap;
+		if (copy_to_user(uarg, &st, sizeof(st)))
+			ret = -EFAULT;
+		break;
+	}
+
+	case RP_SND_STREAM_WRITE: {
+		struct rp_snd_stream_write w;
+		u32 space, queued, to_copy;
+
+		if (copy_from_user(&w, uarg, sizeof(w))) {
+			ret = -EFAULT;
+			break;
+		}
+		if (!s->stream_buf || !s->stream_cap) {
+			ret = -EINVAL;
+			break;
+		}
+		rpsnd_stream_query(s, &space, &queued, NULL);
+		to_copy = min(w.frames, space);
+		if (to_copy > 0) {
+			u32 mask = s->stream_cap - 1;
+			u32 idx = s->stream_wr & mask;
+			u32 first = min(to_copy, s->stream_cap - idx);
+			u32 second = to_copy - first;
+			const u8 __user *src = (const u8 __user *)(unsigned long)w.data_ptr;
+
+			if (copy_from_user((u8 *)s->stream_buf + idx * 4, src, first * 4)) {
+				ret = -EFAULT;
+				break;
+			}
+			if (second > 0 &&
+			    copy_from_user(s->stream_buf, src + first * 4, second * 4)) {
+				ret = -EFAULT;
+				break;
+			}
+			wmb();
+			s->stream_wr += to_copy;
+			writel(s->stream_wr, s->io + RPIO_SND_STREAM_WR);
+			rpio_ring_core1(RPIO_BELL1_SND);
+		}
+		w.frames = to_copy;
+		w.space = space - to_copy;
+		w.queued = queued + to_copy;
+		if (copy_to_user(uarg, &w, sizeof(w)))
+			ret = -EFAULT;
+		break;
+	}
+
+	case RP_SND_STREAM_CTL: {
+		struct rp_snd_stream_ctl c;
+
+		if (copy_from_user(&c, uarg, sizeof(c))) {
+			ret = -EFAULT;
+			break;
+		}
+		switch (c.op) {
+		case RP_SND_STREAM_STOP:
+			ret = rpsnd_stream_stop(s);
+			break;
+		case RP_SND_STREAM_PAUSE:
+			ret = rpsnd_send(s, CMD_PCM_STREAM | (2u << 8), 0, 0, 0);
+			break;
+		case RP_SND_STREAM_RESUME:
+			ret = rpsnd_send(s, CMD_PCM_STREAM | (3u << 8), 0, 0, 0);
+			break;
+		case RP_SND_STREAM_VOL:
+			ret = rpsnd_send(s, CMD_PCM_STREAM | (4u << 8),
+					 (u32)c.vol_l | ((u32)c.vol_r << 8), 0, 0);
+			break;
+		case RP_SND_STREAM_EOF:
+			ret = rpsnd_send(s, CMD_PCM_STREAM | (5u << 8), 0, 0, 0);
+			if (!ret)
+				ret = rpsnd_sync(s);
+			break;
+		case RP_SND_STREAM_STATUS:
+			break;
+		default:
+			ret = -EINVAL;
+			break;
+		}
+		if (!ret) {
+			rpsnd_stream_query(s, &c.space, &c.queued, &c.active);
+			if (copy_to_user(uarg, &c, sizeof(c)))
+				ret = -EFAULT;
+		}
+		break;
+	}
+
 	default:
 		ret = -ENOTTY;
 		break;
@@ -667,8 +864,19 @@ static ssize_t rpsnd_write(struct file *file, const char __user *ubuf,
 		p = skip_spaces(p);
 	if (!strcmp(tok, "stop")) {
 		ret = rpsnd_send(s, CMD_RESET, 0, 0, 0);
-		if (!ret)
+		if (!ret) {
 			s->sustained_voices = 0;
+			if (s->stream_buf) {
+				ret = rpsnd_sync(s);
+				if (!ret) {
+					kfree(s->stream_buf);
+					s->stream_buf = NULL;
+					s->stream_cap = 0;
+					s->stream_wr = 0;
+					writel(0, s->io + RPIO_SND_STREAM_WR);
+				}
+			}
+		}
 	} else if (!strcmp(tok, "vol")) {
 		unsigned int vol = 64;
 

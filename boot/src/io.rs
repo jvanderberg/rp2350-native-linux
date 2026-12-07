@@ -123,7 +123,9 @@ pub const SND_UNDERRUNS: usize = SND + 0x1c; // core 1: DMA half-buffer slips
 pub const SND_RING: usize = SND + 0x20; // 8 slots x 16 bytes (0x320..0x3a0)
 pub const SND_SLOTS: u32 = 8;
 pub const SND_SLOT: usize = 16;
-const _: () = assert!(SND_RING + SND_SLOTS as usize * SND_SLOT <= IO + 0x400);
+pub const SND_STREAM_RD: usize = SND + 0xa0; // core 1: stream frames consumed
+pub const SND_STREAM_WR: usize = SND + 0xa4; // Linux: stream frames written
+const _: () = assert!(SND_STREAM_WR + 4 <= IO + 0x400);
 
 pub const FL_STACK_TOP: usize = IO + 0x800;
 

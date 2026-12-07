@@ -184,3 +184,213 @@ impl PcmChan {
         (out_l, out_r)
     }
 }
+
+/// Number of silent 32 kHz samples drained after stream EOF (~16 ms = 2 DMA
+/// half-buffers) so the final audio frames play out the I2S pins before
+/// `active` clears.
+const STREAM_DRAIN_SAMPLES: u16 = 512;
+
+/// Continuous 16-bit LE stereo PCM ring-buffer stream resampled to 32 kHz.
+///
+/// Linux writes stereo S16 LE frames into a power-of-2 ring buffer in kernel
+/// PSRAM and advances `wr_frames`; core 1 reads and resamples frames here and
+/// advances `rd_frames`.
+#[derive(Clone, Copy)]
+pub struct PcmStream {
+    active: bool,
+    paused: bool,
+    eof: bool,
+    ever_played: bool,
+    addr: u32,
+    cap_frames: u32,
+    mask: u32,
+    rd_frames: u32,
+    wr_frames: u32,
+    frac_fp: u32, // 0.16 fractional position within current frame
+    step_fp: u32, // 16.16 source frames per 32 kHz output sample
+    vol_l: u8,
+    vol_r: u8,
+    drain_samples: u16,
+}
+
+impl Default for PcmStream {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PcmStream {
+    pub const fn new() -> Self {
+        Self {
+            active: false,
+            paused: false,
+            eof: false,
+            ever_played: false,
+            addr: 0,
+            cap_frames: 0,
+            mask: 0,
+            rd_frames: 0,
+            wr_frames: 0,
+            frac_fp: 0,
+            step_fp: 0,
+            vol_l: 0,
+            vol_r: 0,
+            drain_samples: 0,
+        }
+    }
+
+    #[inline]
+    pub fn is_active(&self) -> bool {
+        self.active
+    }
+
+    #[inline]
+    pub fn rd_frames(&self) -> u32 {
+        self.rd_frames
+    }
+
+    #[inline]
+    fn avail(&self) -> u32 {
+        let n = self.wr_frames.wrapping_sub(self.rd_frames);
+        if n <= self.cap_frames { n } else { 0 }
+    }
+
+    #[inline]
+    pub fn is_audible(&self) -> bool {
+        self.active && !self.paused && (self.avail() > 0 || (self.eof && self.drain_samples > 0))
+    }
+
+    pub fn stop(&mut self) {
+        self.active = false;
+        self.paused = false;
+        self.eof = false;
+        self.ever_played = false;
+        self.addr = 0;
+        self.cap_frames = 0;
+        self.mask = 0;
+        self.rd_frames = 0;
+        self.wr_frames = 0;
+        self.frac_fp = 0;
+        self.step_fp = 0;
+        self.drain_samples = 0;
+    }
+
+    pub fn start(&mut self, addr: u32, cap_frames: u32, rate_hz: u16, vol_l: u8, vol_r: u8) {
+        let Some(byte_len) = cap_frames.checked_mul(4) else {
+            self.stop();
+            return;
+        };
+        if addr == 0
+            || !(2..=65536).contains(&cap_frames)
+            || !cap_frames.is_power_of_two()
+            || rate_hz == 0
+            || addr.checked_add(byte_len).is_none()
+        {
+            self.stop();
+            return;
+        }
+        self.addr = addr;
+        self.cap_frames = cap_frames;
+        self.mask = cap_frames - 1;
+        self.rd_frames = 0;
+        self.wr_frames = 0;
+        self.frac_fp = 0;
+        self.step_fp = (((rate_hz as u64) << 16) / SAMPLE_HZ as u64).max(1) as u32;
+        self.vol_l = vol_l;
+        self.vol_r = vol_r;
+        self.paused = false;
+        self.eof = false;
+        self.ever_played = false;
+        self.drain_samples = 0;
+        self.active = true;
+    }
+
+    pub fn set_wr(&mut self, wr_frames: u32) {
+        if self.active {
+            self.wr_frames = wr_frames;
+        }
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        if self.active {
+            self.paused = paused;
+        }
+    }
+
+    pub fn set_vol(&mut self, vol_l: u8, vol_r: u8) {
+        self.vol_l = vol_l;
+        self.vol_r = vol_r;
+    }
+
+    pub fn set_eof(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.eof = true;
+        if self.avail() == 0 && (!self.ever_played || self.drain_samples == 0) {
+            self.active = false;
+        }
+    }
+
+    #[inline]
+    fn read_frame(&self, idx: u32, read_u8: &impl Fn(u32) -> u8) -> (i32, i32) {
+        let base = self.addr + ((idx & self.mask) << 2);
+        let l0 = read_u8(base) as u16;
+        let l1 = read_u8(base + 1) as u16;
+        let r0 = read_u8(base + 2) as u16;
+        let r1 = read_u8(base + 3) as u16;
+        (
+            (l0 | (l1 << 8)) as i16 as i32,
+            (r0 | (r1 << 8)) as i16 as i32,
+        )
+    }
+
+    /// Render one interpolated stereo sample from the ring and advance `rd_frames`.
+    #[inline]
+    pub fn sample(&mut self, read_u8: &impl Fn(u32) -> u8) -> (i32, i32) {
+        if !self.active || self.paused {
+            return (0, 0);
+        }
+        let avail = self.avail();
+        if avail == 0 {
+            if self.eof {
+                if !self.ever_played || self.drain_samples <= 1 {
+                    self.drain_samples = 0;
+                    self.active = false;
+                } else {
+                    self.drain_samples -= 1;
+                }
+            }
+            return (0, 0);
+        }
+
+        self.ever_played = true;
+        self.drain_samples = STREAM_DRAIN_SAMPLES;
+
+        let (l0, r0) = self.read_frame(self.rd_frames, read_u8);
+        let frac = ((self.frac_fp >> 8) & 0xff) as i32;
+        let (l, r) = if avail >= 2 && frac != 0 {
+            let (l1, r1) = self.read_frame(self.rd_frames.wrapping_add(1), read_u8);
+            (
+                l0 + (((l1 - l0) * frac) >> 8),
+                r0 + (((r1 - r0) * frac) >> 8),
+            )
+        } else {
+            (l0, r0)
+        };
+
+        let next_fp = self.frac_fp + self.step_fp;
+        let adv = next_fp >> 16;
+        if adv <= avail {
+            self.rd_frames = self.rd_frames.wrapping_add(adv);
+            self.frac_fp = next_fp & 0xffff;
+        } else {
+            self.rd_frames = self.rd_frames.wrapping_add(avail);
+            self.frac_fp = 0;
+        }
+
+        let out_l = ((l >> 1) * self.vol_l as i32) >> 8;
+        let out_r = ((r >> 1) * self.vol_r as i32) >> 8;
+        (out_l, out_r)
+    }
+}

@@ -13,7 +13,7 @@ mod tables;
 pub mod voices;
 
 use opl2::Opl2;
-use pcm::{PcmChan, PcmFmt};
+use pcm::{PcmChan, PcmFmt, PcmStream};
 use voices::{Voice, Wave};
 
 /// Output sample rate (Hz): exact PIO clock divisor at every RP2350 CPU preset.
@@ -32,6 +32,7 @@ pub const CMD_OPL_SFX: u8 = 4;
 pub const CMD_PCSPK_SEQ: u8 = 5;
 pub const CMD_PCM_PLAY: u8 = 6;
 pub const CMD_PCM_CTL: u8 = 7;
+pub const CMD_PCM_STREAM: u8 = 8;
 
 /// Wolf3D AdLib SFX channel 0 register map for the 11 instrument bytes.
 const ADLIB_SFX_REGS: [u8; 11] = [
@@ -345,6 +346,7 @@ pub struct Synth {
     pub opl: Opl2,
     pub voices: [Voice; NUM_VOICES],
     pub pcm: [PcmChan; NUM_PCM],
+    pub stream: PcmStream,
     imf: ImfSeq,
     adlib_sfx: AdlibSfxSeq,
     pcspk: PcSpkSeq,
@@ -368,6 +370,7 @@ impl Synth {
             opl: Opl2::new(),
             voices: [Voice::new(); NUM_VOICES],
             pcm: [PcmChan::new(); NUM_PCM],
+            stream: PcmStream::new(),
             imf: ImfSeq::new(),
             adlib_sfx: AdlibSfxSeq::new(),
             pcspk: PcSpkSeq::new(),
@@ -390,6 +393,7 @@ impl Synth {
         for p in &mut self.pcm {
             p.stop();
         }
+        self.stream.stop();
         self.dc_x_l = 0;
         self.dc_x_r = 0;
         self.dc_y_l = 0;
@@ -403,6 +407,7 @@ impl Synth {
     pub fn is_audible(&self) -> bool {
         self.voices.iter().any(|v| v.is_active())
             || self.pcm.iter().any(|p| p.is_active())
+            || self.stream.is_audible()
             || self.opl.is_active()
             || self.imf.active
             || self.adlib_sfx.active
@@ -416,6 +421,7 @@ impl Synth {
     /// - bit 8: OPL2 IMF music playing
     /// - bit 9: OPL2 AdLib SFX playing
     /// - bit 10: PC Speaker sequence playing
+    /// - bit 11: continuous PCM stream active
     /// - bits 16..23: active tone voices
     pub fn active_mask(&self) -> u32 {
         let mut m = 0u32;
@@ -433,12 +439,25 @@ impl Synth {
         if self.pcspk.active {
             m |= 1 << 10;
         }
+        if self.stream.is_active() {
+            m |= 1 << 11;
+        }
         for (i, v) in self.voices.iter().enumerate() {
             if v.is_active() {
                 m |= 1 << (16 + i);
             }
         }
         m
+    }
+
+    /// Current stream read frame counter (published to `SND_STREAM_RD`).
+    pub fn stream_rd(&self) -> u32 {
+        self.stream.rd_frames()
+    }
+
+    /// Update the stream write frame counter from `SND_STREAM_WR`.
+    pub fn set_stream_wr(&mut self, wr_frames: u32) {
+        self.stream.set_wr(wr_frames);
     }
 
     /// Current IMF music byte offset (for Wolf3D `SD_MusicOff` / `SD_ContinueMusic`).
@@ -540,6 +559,25 @@ impl Synth {
                     _ => {}
                 }
             }
+            CMD_PCM_STREAM => {
+                let sub = ((w0 >> 8) & 0xff) as u8;
+                match sub {
+                    0 => self.stream.stop(),
+                    1 => {
+                        let rate_hz = (w3 & 0xffff) as u16;
+                        let vol_l = ((w3 >> 16) & 0xff) as u8;
+                        let vol_r = ((w3 >> 24) & 0xff) as u8;
+                        self.stream.start(w1, w2, rate_hz, vol_l, vol_r);
+                    }
+                    2 => self.stream.set_paused(true),
+                    3 => self.stream.set_paused(false),
+                    4 => self
+                        .stream
+                        .set_vol((w1 & 0xff) as u8, ((w1 >> 8) & 0xff) as u8),
+                    5 => self.stream.set_eof(),
+                    _ => {}
+                }
+            }
             _ => {}
         }
     }
@@ -548,11 +586,12 @@ impl Synth {
     pub fn render(&mut self, out: &mut [u32], read_u8: &impl Fn(u32) -> u8) {
         let any_voice = self.voices.iter().any(|v| v.is_active());
         let any_pcm = self.pcm.iter().any(|p| p.is_active());
+        let any_stream = self.stream.is_audible();
         let any_opl = self.opl.is_active() || self.imf.active || self.adlib_sfx.active;
         let any_pcspk = self.pcspk.active;
         let dc_tail = self.dc_y_l.abs() > 255 || self.dc_y_r.abs() > 255;
 
-        if !any_voice && !any_pcm && !any_opl && !any_pcspk && !dc_tail {
+        if !any_voice && !any_pcm && !any_stream && !any_opl && !any_pcspk && !dc_tail {
             self.dc_x_l = 0;
             self.dc_x_r = 0;
             self.dc_y_l = 0;
@@ -595,6 +634,11 @@ impl Synth {
                         r += sr;
                     }
                 }
+            }
+            if any_stream {
+                let (sl, sr) = self.stream.sample(read_u8);
+                l += sl;
+                r += sr;
             }
 
             // 1-pole DC-blocking HPF (~20 Hz at 32 kHz): y[n] = x[n] - x[n-1] + (255/256)*y[n-1]
@@ -1010,5 +1054,123 @@ mod tests {
             !opl.is_active(),
             "percussive DR=0 SL=0 operator should release to Off"
         );
+    }
+
+    #[test]
+    fn pcm_stream_ring_wrap_pause_and_eof_drain() {
+        let mut s = Synth::new();
+        s.master_vol = 255;
+        let base = 0x1140_8000u32;
+        // 16-frame S16 stereo ring (64 bytes), distinct L/R values
+        let mut ring = [0u8; 64];
+        for i in 0..16u32 {
+            let l: i16 = if (i & 1) == 0 { 16000 } else { -16000 };
+            let r: i16 = if (i & 1) == 0 { -8000 } else { 8000 };
+            let off = (i * 4) as usize;
+            ring[off..off + 2].copy_from_slice(&l.to_le_bytes());
+            ring[off + 2..off + 4].copy_from_slice(&r.to_le_bytes());
+        }
+        let reader = |addr: u32| -> u8 {
+            if addr >= base && (addr - base) < ring.len() as u32 {
+                ring[(addr - base) as usize]
+            } else {
+                0
+            }
+        };
+
+        // Start stream at 32 kHz, vol L=255 R=255
+        s.exec(
+            CMD_PCM_STREAM as u32 | (1 << 8),
+            base,
+            16,
+            32000 | (255 << 16) | (255 << 24),
+            &reader,
+        );
+        assert_ne!(s.active_mask() & (1 << 11), 0);
+        assert!(!s.is_audible()); // nothing written yet
+
+        // Write 12 frames and render 8 -> rd advances to 8
+        s.set_stream_wr(12);
+        assert!(s.is_audible());
+        let mut out = [0u32; 8];
+        s.render(&mut out, &reader);
+        assert_eq!(s.stream_rd(), 8);
+        let (l0, r0) = unpack(out[0]);
+        assert!(l0 > 4000, "left should be loud positive, got {l0}");
+        assert!(r0 < -2000, "right should be loud negative, got {r0}");
+
+        // Pause: rd freezes and output goes silent (after DC tail)
+        s.exec(CMD_PCM_STREAM as u32 | (2 << 8), 0, 0, 0, &reader);
+        assert!(!s.stream.is_audible());
+        s.render(&mut out, &reader);
+        assert_eq!(s.stream_rd(), 8);
+
+        // Resume and push 12 more frames across ring wrap (wr = 24)
+        s.exec(CMD_PCM_STREAM as u32 | (3 << 8), 0, 0, 0, &reader);
+        s.set_stream_wr(24);
+        let mut out16 = [0u32; 16];
+        s.render(&mut out16, &reader);
+        assert_eq!(s.stream_rd(), 24);
+        assert_ne!(s.active_mask() & (1 << 11), 0);
+
+        // Signal EOF: drains 512 samples then clears active bit
+        s.exec(CMD_PCM_STREAM as u32 | (5 << 8), 0, 0, 0, &reader);
+        assert_ne!(s.active_mask() & (1 << 11), 0);
+        let mut drain = [0u32; 256];
+        s.render(&mut drain, &reader);
+        assert_ne!(s.active_mask() & (1 << 11), 0);
+        s.render(&mut drain, &reader);
+        assert_eq!(s.active_mask() & (1 << 11), 0);
+    }
+
+    #[test]
+    fn pcm_stream_resampling_and_validation() {
+        let mut s = Synth::new();
+        let base = 0x1140_9000u32;
+        let reader = |_addr: u32| -> u8 { 0 };
+
+        // Reject non-power-of-2 capacity and overflowing address
+        s.exec(
+            CMD_PCM_STREAM as u32 | (1 << 8),
+            base,
+            100,
+            44100 | (255 << 16) | (255 << 24),
+            &reader,
+        );
+        assert_eq!(s.active_mask() & (1 << 11), 0);
+
+        s.exec(
+            CMD_PCM_STREAM as u32 | (1 << 8),
+            u32::MAX - 8,
+            16,
+            44100 | (255 << 16) | (255 << 24),
+            &reader,
+        );
+        assert_eq!(s.active_mask() & (1 << 11), 0);
+
+        // Empty stream EOF completes immediately
+        s.exec(
+            CMD_PCM_STREAM as u32 | (1 << 8),
+            base,
+            64,
+            44100 | (255 << 16) | (255 << 24),
+            &reader,
+        );
+        assert_ne!(s.active_mask() & (1 << 11), 0);
+        s.exec(CMD_PCM_STREAM as u32 | (5 << 8), 0, 0, 0, &reader);
+        assert_eq!(s.active_mask() & (1 << 11), 0);
+
+        // 44.1 kHz resampling advances > 32 frames per 32 output samples without overshooting wr
+        s.exec(
+            CMD_PCM_STREAM as u32 | (1 << 8),
+            base,
+            64,
+            44100 | (255 << 16) | (255 << 24),
+            &reader,
+        );
+        s.set_stream_wr(40);
+        let mut out = [0u32; 32];
+        s.render(&mut out, &reader);
+        assert_eq!(s.stream_rd(), 40);
     }
 }

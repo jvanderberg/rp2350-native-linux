@@ -55,6 +55,7 @@ typedef uint32_t __u32;
 #define RP_SND_ACT_MUSIC	(1u << 8)	/* OPL2 IMF music playing */
 #define RP_SND_ACT_OPL_SFX	(1u << 9)	/* OPL2 AdLib SFX playing */
 #define RP_SND_ACT_PCSPK	(1u << 10)	/* PC Speaker sequence playing */
+#define RP_SND_ACT_STREAM	(1u << 11)	/* continuous PCM stream active */
 #define RP_SND_ACT_VOICE_SHIFT	16		/* bits 16..23: tone voices */
 
 struct rp_snd_info {
@@ -151,6 +152,38 @@ struct rp_snd_pcm_ctl {
 	__u8  vol_r;
 };
 
+/* Continuous 16-bit LE stereo PCM stream ring buffer */
+struct rp_snd_stream_start {
+	__u16 rate_hz;		/* input sample rate (e.g. 22050, 44100) */
+	__u8  vol_l;		/* 0..255 */
+	__u8  vol_r;		/* 0..255 */
+	__u32 buf_frames;	/* requested power-of-2 frames (0 -> 8192;
+				 * updated on return with actual capacity) */
+};
+
+struct rp_snd_stream_write {
+	__u32 data_ptr;		/* user pointer to S16 LE interleaved stereo */
+	__u32 frames;		/* in: frames to write; out: frames accepted */
+	__u32 space;		/* out: remaining free stereo frames */
+	__u32 queued;		/* out: stereo frames currently queued */
+};
+
+#define RP_SND_STREAM_STOP	0
+#define RP_SND_STREAM_PAUSE	1
+#define RP_SND_STREAM_RESUME	2
+#define RP_SND_STREAM_VOL	3	/* set vol_l / vol_r */
+#define RP_SND_STREAM_EOF	4	/* end of input; drain remaining frames */
+#define RP_SND_STREAM_STATUS	5	/* query space / queued / active */
+
+struct rp_snd_stream_ctl {
+	__u8  op;
+	__u8  vol_l;
+	__u8  vol_r;
+	__u8  active;		/* out: 1 while stream is active / draining */
+	__u32 space;		/* out: free stereo frames in ring */
+	__u32 queued;		/* out: queued stereo frames in ring */
+};
+
 #define RP_SND_INFO		_IOR('S', 0x01, struct rp_snd_info)
 #define RP_SND_RESET		_IO('S',  0x02)
 #define RP_SND_SET_MASTER	_IOW('S', 0x03, __u32)
@@ -166,5 +199,8 @@ struct rp_snd_pcm_ctl {
 #define RP_SND_SAMPLE_FREE	_IOW('S', 0x0d, __u32)
 #define RP_SND_PCM_PLAY		_IOWR('S', 0x0e, struct rp_snd_pcm_play)
 #define RP_SND_PCM_CTL		_IOW('S', 0x0f, struct rp_snd_pcm_ctl)
+#define RP_SND_STREAM_START	_IOWR('S', 0x10, struct rp_snd_stream_start)
+#define RP_SND_STREAM_WRITE	_IOWR('S', 0x11, struct rp_snd_stream_write)
+#define RP_SND_STREAM_CTL	_IOWR('S', 0x12, struct rp_snd_stream_ctl)
 
 #endif

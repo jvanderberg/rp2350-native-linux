@@ -116,6 +116,8 @@
 #define RPIO_SND_RING		0x320	/* 8 slots x 16 bytes (0x320..0x3a0) */
 #define RPIO_SND_SLOTS		8
 #define RPIO_SND_SLOT		16
+#define RPIO_SND_STREAM_RD	0x3a0	/* core 1: stream frames consumed */
+#define RPIO_SND_STREAM_WR	0x3a4	/* Linux: stream frames written */
 
 /* core 1's counters: passes, passes with USB / PIO0 / doorbell / tick
  * pending, the last failed join's status, gSPI timeouts, ... */
