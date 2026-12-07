@@ -11,6 +11,7 @@
  *   0x040 network control         0x080 SD card control (segments at 0x0c0)
  *   0x100 flash control           0x140 keyboards (ring at 0x160)
  *   0x200 flash page buffer (256 bytes)
+ *   0x300 I2S sound control (ring at 0x320)
  *   0x400 flash routine's stack   0x800 network receive ring
  *   0x2000 network transmit ring
  *

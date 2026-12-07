@@ -1296,9 +1296,10 @@ fn finish_edit(st: &mut State) {
                     status(st, format_args!("{}.", e));
                     return;
                 }
-                if let Some((p, u)) = pins
-                    .iter()
-                    .find_map(|&p| pin_user(c, p, Row::I2s).map(|u| (p, u)))
+                if let Some(active) = c.i2s_pins()
+                    && let Some((p, u)) = active
+                        .iter()
+                        .find_map(|&p| pin_user(c, p, Row::I2s).map(|u| (p, u)))
                 {
                     status(st, format_args!("GP{} is in use: {}.", p, u));
                     return;

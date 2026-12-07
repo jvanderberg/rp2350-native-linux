@@ -14,6 +14,7 @@
 //! | 0x100 | flash control (`FL_*`) |
 //! | 0x140 | keyboards (`KBD_*`, the USB port's in keyboard mode), their ring at 0x160 |
 //! | 0x200 | flash page buffer (256 bytes) |
+//! | 0x300 | I2S sound control (`SND_*`), command ring at 0x320 |
 //! | 0x400 | the flash routine's stack (1 KiB, top at 0x800) |
 //! | 0x800 | network receive ring (core 1 to Linux), `NET_SLOTS` slots |
 //! | 0x2000 | network transmit ring (Linux to core 1) |

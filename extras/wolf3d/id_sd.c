@@ -32,8 +32,9 @@ static int      chan_last_l[MIX_CHANNELS];
 static int      chan_last_r[MIX_CHANNELS];
 static int      round_robin_ch = 2;
 
-static word     cur_sound;
-static word     cur_priority;
+static int      cur_sfx_sound = -1;
+static word     cur_sfx_priority;
+static int      cur_digi_sound = -1;
 static int      cur_digi_ch = -1;
 static int      cur_music_chunk = -1;
 static int      cur_music_off;
@@ -134,8 +135,9 @@ void SD_Startup (void)
     SoundBlasterPresent = false;
     SBProPresent = false;
     SoundPositioned = false;
-    cur_sound = 0;
-    cur_priority = 0;
+    cur_sfx_sound = -1;
+    cur_sfx_priority = 0;
+    cur_digi_sound = -1;
     cur_digi_ch = -1;
     cur_music_chunk = -1;
     cur_music_off = 0;
@@ -328,12 +330,8 @@ void SD_StopDigitized (void)
         chan_last_l[i] = -1;
         chan_last_r[i] = -1;
     }
-    if (cur_digi_ch >= 0)
-    {
-        cur_digi_ch = -1;
-        cur_sound = 0;
-        cur_priority = 0;
-    }
+    cur_digi_ch = -1;
+    cur_digi_sound = -1;
     if (snd_fd < 0)
         return;
 
@@ -344,34 +342,39 @@ void SD_StopDigitized (void)
     ioctl(snd_fd, RP_SND_PCM_CTL, &ctl);
 }
 
+static boolean sfx_is_playing(const struct rp_snd_info *info)
+{
+    if (cur_sfx_sound < 0)
+        return false;
+    if (SoundMode == sdm_AdLib && (info->active & RP_SND_ACT_OPL_SFX))
+        return true;
+    if (SoundMode == sdm_PC && (info->active & RP_SND_ACT_PCSPK))
+        return true;
+    cur_sfx_sound = -1;
+    cur_sfx_priority = 0;
+    return false;
+}
+
 word SD_SoundPlaying (void)
 {
     struct rp_snd_info info;
 
-    if (snd_fd < 0 || !cur_sound)
+    if (snd_fd < 0 || (cur_sfx_sound < 0 && cur_digi_ch < 0))
         return 0;
     if (get_info(&info) != 0)
         return 0;
 
+    if (sfx_is_playing(&info))
+        return (word)cur_sfx_sound;
+
     if (cur_digi_ch >= 0)
     {
         if (info.active & (1u << cur_digi_ch))
-            return cur_sound;
-    }
-    else if (SoundMode == sdm_AdLib)
-    {
-        if (info.active & RP_SND_ACT_OPL_SFX)
-            return cur_sound;
-    }
-    else if (SoundMode == sdm_PC)
-    {
-        if (info.active & RP_SND_ACT_PCSPK)
-            return cur_sound;
+            return (cur_digi_sound >= 0) ? (word)cur_digi_sound : 0;
+        cur_digi_ch = -1;
+        cur_digi_sound = -1;
     }
 
-    cur_sound = 0;
-    cur_priority = 0;
-    cur_digi_ch = -1;
     return 0;
 }
 
@@ -395,7 +398,7 @@ boolean SD_PlaySound (int sound)
         int ch = SD_PlayDigitized((word)DigiMap[sound], lp, rp);
         if (ch > 0)
         {
-            cur_sound = (word)sound;
+            cur_digi_sound = sound;
             cur_digi_ch = ch - 1;
             return (boolean)ch;
         }
@@ -407,11 +410,13 @@ boolean SD_PlaySound (int sound)
     if (SoundMode == sdm_AdLib)
     {
         AdLibSound *as = (AdLibSound *)audiosegs[STARTADLIBSOUNDS + sound];
+        struct rp_snd_info info;
         struct rp_snd_opl_sfx req;
 
         if (!as || as->common.length == 0)
             return false;
-        if (SD_SoundPlaying() && cur_digi_ch < 0 && as->common.priority < cur_priority)
+        if (cur_sfx_sound >= 0 && get_info(&info) == 0 && sfx_is_playing(&info) &&
+            as->common.priority < cur_sfx_priority)
             return false;
 
         memset(&req, 0, sizeof(req));
@@ -434,9 +439,8 @@ boolean SD_PlaySound (int sound)
 
         if (ioctl(snd_fd, RP_SND_OPL_SFX_PLAY, &req) == 0)
         {
-            cur_sound = (word)sound;
-            cur_priority = as->common.priority;
-            cur_digi_ch = -1;
+            cur_sfx_sound = sound;
+            cur_sfx_priority = as->common.priority;
         }
         return false;
     }
@@ -447,6 +451,7 @@ boolean SD_PlaySound (int sound)
         uint32_t len;
         uint16_t prio;
         uint8_t vl, vr;
+        struct rp_snd_info info;
         struct rp_snd_pcspk req;
 
         if (!raw)
@@ -455,7 +460,8 @@ boolean SD_PlaySound (int sound)
         prio = read_u16_le(raw + 4);
         if (len == 0)
             return false;
-        if (SD_SoundPlaying() && cur_digi_ch < 0 && prio < cur_priority)
+        if (cur_sfx_sound >= 0 && get_info(&info) == 0 && sfx_is_playing(&info) &&
+            prio < cur_sfx_priority)
             return false;
 
         vl = pos_to_vol(lp);
@@ -466,9 +472,8 @@ boolean SD_PlaySound (int sound)
 
         if (ioctl(snd_fd, RP_SND_PCSPK_PLAY, &req) == 0)
         {
-            cur_sound = (word)sound;
-            cur_priority = prio;
-            cur_digi_ch = -1;
+            cur_sfx_sound = sound;
+            cur_sfx_priority = prio;
         }
         return false;
     }
@@ -478,9 +483,8 @@ boolean SD_PlaySound (int sound)
 
 void SD_StopSound (void)
 {
-    cur_sound = 0;
-    cur_priority = 0;
-    cur_digi_ch = -1;
+    cur_sfx_sound = -1;
+    cur_sfx_priority = 0;
     if (snd_fd < 0)
         return;
 
@@ -568,13 +572,15 @@ int SD_MusicOff (void)
 {
     struct rp_snd_info info;
     struct rp_snd_music_ctl ctl;
-    int pos = 0;
+    int pos = cur_music_off;
 
     if (snd_fd < 0)
         return 0;
     if (get_info(&info) == 0 && (info.active & RP_SND_ACT_MUSIC))
+    {
         pos = (int)info.music_pos;
-    cur_music_off = pos;
+        cur_music_off = pos;
+    }
 
     ctl.op = RP_SND_MUSIC_STOP;
     ctl.arg = 0;

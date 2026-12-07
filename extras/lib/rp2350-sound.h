@@ -11,7 +11,7 @@
  * One process at a time owns /dev/sound (EBUSY on a second open). Closing it
  * stops any buffered playback/music/sustained voices and frees uploaded clips.
  *
- * Shell convenience: write() accepts newline/space-separated text commands:
+ * Shell convenience: write() accepts one text command per write:
  *   "tone <freq_hz> [dur_ms] [sine|square|tri|saw|noise] [vol]"
  *   "vol <0-255>"
  *   "stop"

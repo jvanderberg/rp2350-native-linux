@@ -146,12 +146,8 @@ impl Operator {
         if v <= 0 {
             return 0;
         }
-        // ksl: 1 -> 1.5 dB/oct (>>1), 2 -> 3 dB/oct (>>0), 3 -> 6 dB/oct (<<1)
-        // Wait: OPL2 register bits: 0=0, 1=1.5dB/oct, 2=3.0dB/oct, 3=6.0dB/oct.
-        // KSL_TABLE is in 0.1875 dB * 2 (3 dB/oct = 16 units/oct -> table step 8 = 1.5 dB/oct!).
-        // Check: 8 units of 0.1875 dB = 1.5 dB.
-        // So shift: ksl 1 -> v >> 0 (1.5 dB/oct), ksl 2 -> v << 1 (3.0 dB/oct), ksl 3 -> v << 2 (6.0 dB/oct)
-        // Wait: OPL2 bit encoding is actually: 00=0, 10=1.5dB/oct, 01=3.0dB/oct, 11=6.0dB/oct!
+        // OPL2 KSL bit encoding: 00 = 0, 10 = 1.5 dB/oct, 01 = 3.0 dB/oct, 11 = 6.0 dB/oct.
+        // KSL_TABLE is scaled at 1.5 dB/oct in 0.1875 dB units (8 units/octave).
         match self.ksl {
             1 => (v as u16) << 1, // 3.0 dB/oct
             2 => v as u16,        // 1.5 dB/oct
@@ -162,6 +158,20 @@ impl Operator {
     /// Step envelope generator by one native 49.7 kHz tick.
     #[inline]
     fn step_eg(&mut self, eg_cnt: u32, key_code: u8) {
+        if matches!(self.eg_state, EgState::Decay) {
+            let sl_atten = if self.sl == 15 {
+                511
+            } else {
+                (self.sl as u16) << 4
+            };
+            if self.eg_level >= sl_atten {
+                self.eg_state = if self.eg_typ {
+                    EgState::Sustain
+                } else {
+                    EgState::Release
+                };
+            }
+        }
         let rate4 = match self.eg_state {
             EgState::Off | EgState::Sustain => return,
             EgState::Attack => self.ar,

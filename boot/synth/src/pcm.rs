@@ -95,7 +95,7 @@ impl PcmChan {
         vol_r: u8,
     ) {
         let frames = byte_len / fmt.frame_bytes();
-        if addr == 0 || frames == 0 || rate_hz == 0 {
+        if addr == 0 || frames == 0 || rate_hz == 0 || addr.checked_add(byte_len).is_none() {
             self.stop();
             return;
         }
@@ -172,7 +172,7 @@ impl PcmChan {
         let end_fp = (self.frames as u64) << 16;
         if self.pos_fp >= end_fp {
             if self.loop_play {
-                self.pos_fp -= end_fp;
+                self.pos_fp %= end_fp;
             } else {
                 self.active = false;
             }

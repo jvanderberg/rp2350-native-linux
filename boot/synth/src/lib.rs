@@ -83,7 +83,7 @@ impl ImfSeq {
         // Reset global waveform select enable (Wolf3D IMF songs expect it on)
         opl.write(0x01, 0x20);
         let quad_len = len & !3;
-        if addr == 0 || quad_len < 4 {
+        if addr == 0 || quad_len < 4 || addr.checked_add(quad_len).is_none() {
             self.active = false;
             return;
         }
@@ -100,12 +100,12 @@ impl ImfSeq {
         self.active = true;
     }
 
-    fn fade_out(&mut self, ms: u32) {
+    fn fade_out(&mut self, opl: &Opl2, ms: u32) {
         if !self.active {
             return;
         }
         let samples = ms.saturating_mul(SAMPLE_HZ / 1000).max(1);
-        self.fade_vol_fp = (self.base_vol as u32) << 16;
+        self.fade_vol_fp = (opl.music_vol as u32) << 16;
         self.fade_step_fp = (self.fade_vol_fp / samples).max(1);
     }
 
@@ -198,7 +198,7 @@ impl AdlibSfxSeq {
         self.addr = 0;
         self.len = 0;
         self.pos = 0;
-        opl.write(0xb0, 0);
+        opl.write(0xb0, self.block & !0x20);
     }
 
     fn start(
@@ -210,6 +210,13 @@ impl AdlibSfxSeq {
         vol_r: u8,
         read_u8: &impl Fn(u32) -> u8,
     ) {
+        let Some(data_addr) = addr
+            .checked_add(12)
+            .filter(|a| a.checked_add(data_len).is_some())
+        else {
+            self.stop(opl);
+            return;
+        };
         if addr == 0 || data_len == 0 {
             self.stop(opl);
             return;
@@ -223,7 +230,7 @@ impl AdlibSfxSeq {
         }
         let raw_block = read_u8(addr + 11);
         self.block = ((raw_block & 7) << 2) | 0x20;
-        self.addr = addr + 12;
+        self.addr = data_addr;
         self.len = data_len;
         self.pos = 0;
         self.tick_acc = SAMPLE_HZ; // trigger first byte immediately
@@ -294,7 +301,7 @@ impl PcSpkSeq {
     }
 
     fn start(&mut self, addr: u32, len: u32, vol: u8) {
-        if addr == 0 || len == 0 {
+        if addr == 0 || len == 0 || addr.checked_add(len).is_none() {
             self.stop();
             return;
         }
@@ -389,12 +396,11 @@ impl Synth {
         self.dc_y_r = 0;
     }
 
-    /// True if any synth source is producing audio or the DC blocker is still
-    /// decaying to zero. Used by core 1 to pause I2S into MAX98357A standby.
+    /// True if any synth source is active or the DC blocker is still decaying
+    /// to zero. Used by core 1 to pause I2S into MAX98357A standby.
+    /// Note: stays true while sources are active even when `master_vol == 0`
+    /// so finite sounds/sequencers advance and clear `active_mask()`.
     pub fn is_audible(&self) -> bool {
-        if self.master_vol == 0 {
-            return false;
-        }
         self.voices.iter().any(|v| v.is_active())
             || self.pcm.iter().any(|p| p.is_active())
             || self.opl.is_active()
@@ -478,7 +484,7 @@ impl Synth {
                         let rate_hz = (w3 >> 16) as u16;
                         self.imf.start(&mut self.opl, w1, w2, start_off, rate_hz);
                     }
-                    2 => self.imf.fade_out(w1),
+                    2 => self.imf.fade_out(&self.opl, w1),
                     3 => self.imf.set_vol(&mut self.opl, (w1 & 0xff) as u8),
                     _ => {}
                 }
@@ -546,7 +552,7 @@ impl Synth {
         let any_pcspk = self.pcspk.active;
         let dc_tail = self.dc_y_l.abs() > 255 || self.dc_y_r.abs() > 255;
 
-        if (!any_voice && !any_pcm && !any_opl && !any_pcspk && !dc_tail) || self.master_vol == 0 {
+        if !any_voice && !any_pcm && !any_opl && !any_pcspk && !dc_tail {
             self.dc_x_l = 0;
             self.dc_x_r = 0;
             self.dc_y_l = 0;
@@ -895,5 +901,114 @@ mod tests {
         let mut buf = [0u32; 100];
         s.render(&mut buf, &reader);
         assert_eq!(s.music_pos(), 12);
+    }
+
+    #[test]
+    fn master_vol_zero_advances_and_mutes() {
+        let mut s = Synth::new();
+        s.master_vol = 0;
+        let pc = [40u8, 40, 40];
+        let base = 0x1140_5000u32;
+        let reader = |addr: u32| -> u8 { pc[(addr - base) as usize] };
+        s.exec(CMD_PCSPK_SEQ as u32 | (1 << 8), base, 3, 200, &reader);
+        assert_ne!(s.active_mask() & (1 << 10), 0);
+        assert!(s.is_audible());
+        let mut buf = [0x1234_5678u32; 1000];
+        s.render(&mut buf, &reader);
+        assert!(buf.iter().all(|&w| w == 0));
+        assert_eq!(s.active_mask() & (1 << 10), 0);
+    }
+
+    #[test]
+    fn overflowing_addresses_rejected_safely() {
+        let mut s = Synth::new();
+        let reader = |_: u32| -> u8 { 0 };
+        s.exec(
+            CMD_OPL_MUSIC as u32 | (1 << 8),
+            u32::MAX - 2,
+            8,
+            700 << 16,
+            &reader,
+        );
+        assert_eq!(s.active_mask() & (1 << 8), 0);
+        s.exec(
+            CMD_OPL_SFX as u32 | (1 << 8),
+            u32::MAX - 8,
+            4,
+            0xffff,
+            &reader,
+        );
+        assert_eq!(s.active_mask() & (1 << 9), 0);
+        s.exec(
+            CMD_PCSPK_SEQ as u32 | (1 << 8),
+            u32::MAX - 1,
+            4,
+            200,
+            &reader,
+        );
+        assert_eq!(s.active_mask() & (1 << 10), 0);
+        s.exec(
+            CMD_PCM_PLAY as u32,
+            u32::MAX - 1,
+            4,
+            8000 | (255 << 16),
+            &reader,
+        );
+        assert_eq!(s.active_mask() & 1, 0);
+    }
+
+    #[test]
+    fn voice_decay_without_duration_stops_and_slide_clamps() {
+        let mut s = Synth::new();
+        let reader = |_: u32| -> u8 { 0 };
+        // dur_ms = 0, decay_ms = 5, huge freq_q8 with positive slide
+        s.exec(
+            CMD_VOICE as u32 | (1 << 16),
+            u32::MAX,
+            200 | (200 << 8),
+            (1000i16 as u16 as u32) | (5 << 16),
+            &reader,
+        );
+        assert_ne!(s.active_mask() & (1 << 16), 0);
+        let mut buf = [0u32; 256]; // 8 ms > 5 ms decay
+        s.render(&mut buf, &reader);
+        assert_eq!(s.active_mask() & (1 << 16), 0);
+    }
+
+    #[test]
+    fn pcm_single_frame_high_rate_loops_cleanly() {
+        let mut s = Synth::new();
+        let base = 0x1140_6000u32;
+        let reader = |addr: u32| -> u8 { if addr == base { 255 } else { 128 } };
+        // 1 U8 frame at 48000 Hz (> 32000 Hz -> step_fp > end_fp) with loop=1
+        s.exec(
+            CMD_PCM_PLAY as u32 | (1 << 24),
+            base,
+            1,
+            48000 | (255 << 16) | (255 << 24),
+            &reader,
+        );
+        let mut buf = [0u32; 64];
+        s.render(&mut buf, &reader);
+        assert_ne!(s.active_mask() & 1, 0);
+    }
+
+    #[test]
+    fn opl2_percussive_zero_decay_zero_sustain_releases() {
+        let mut opl = Opl2::new();
+        opl.write(0x23, 0x01); // carrier ch 0: eg_typ=0 (percussive), mult=1
+        opl.write(0x43, 0x00); // TL = 0
+        opl.write(0x63, 0xf0); // AR = 15 (instant attack), DR = 0
+        opl.write(0x83, 0x0f); // SL = 0, RR = 15 (fast release)
+        opl.write(0xc0, 0x01); // additive
+        opl.write(0xa0, 0x41);
+        opl.write(0xb0, 0x31); // key on
+        for _ in 0..4000 {
+            opl.sample();
+        }
+        assert!(
+            !opl.is_active(),
+            "percussive DR=0 SL=0 operator should release to Off"
+        );
     }
 }

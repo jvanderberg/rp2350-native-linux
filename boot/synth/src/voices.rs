@@ -133,6 +133,9 @@ impl Voice {
         if self.lfsr == 0 {
             self.lfsr = 0x7fff;
         }
+        if wave == Wave::Noise {
+            self.noise_val = if (self.lfsr & 1) != 0 { 16383 } else { -16384 };
+        }
     }
 
     /// Generate one stereo sample (scaled roughly to +-8192 at full volume so
@@ -148,7 +151,10 @@ impl Voice {
         if self.ms_sub >= SAMPLES_PER_MS as u8 {
             self.ms_sub = 0;
             if self.slide_q8_per_ms != 0 {
-                self.freq_q8 = (self.freq_q8 + self.slide_q8_per_ms as i32).clamp(0, 16000 << 8);
+                self.freq_q8 = self
+                    .freq_q8
+                    .saturating_add(self.slide_q8_per_ms as i32)
+                    .clamp(0, 16000 << 8);
                 if self.freq_q8 == 0 {
                     self.wave = Wave::Off;
                     return (0, 0);
@@ -208,6 +214,9 @@ impl Voice {
         let env: i32 = if self.decay_step_fp > 0 {
             let e = (self.decay_env_fp >> 16) as i32;
             self.decay_env_fp = self.decay_env_fp.saturating_sub(self.decay_step_fp);
+            if self.decay_env_fp == 0 {
+                self.wave = Wave::Off;
+            }
             e
         } else {
             256

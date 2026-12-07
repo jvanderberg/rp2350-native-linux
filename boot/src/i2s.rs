@@ -74,8 +74,8 @@ fn reset_pio0(resets: &mut hal::pac::RESETS) {
 }
 
 /// Configure SM0 on the PIO block at `pio` (PIO0 or PIO2) for standard Philips
-/// I2S TX at `SAMPLE_HZ` (32 kHz) on `[LRC, BCLK, DIN]`, with SM0 paused ready
-/// to enable once DMA is started. Caller must have already reset the PIO block.
+/// I2S TX at `SAMPLE_HZ` (32 kHz) on `[LRC, BCLK, DIN]`, flushing its TX FIFO
+/// and leaving SM0 paused ready to enable once DMA is started.
 pub fn setup_sm0(pio: usize, func: u32, sys_hz: u32, i2s: [u8; 3]) {
     let [lrc, bclk, din] = i2s;
     let base = config::i2s_pio_base(i2s);
@@ -112,6 +112,8 @@ pub fn setup_sm0(pio: usize, func: u32, sys_hz: u32, i2s: [u8; 3]) {
         pio + 0x0cc, // SM0_EXECCTRL
         u32::from(program.program.wrap.source) << 12 | u32::from(program.program.wrap.target) << 7,
     );
+    // Toggle FJOIN_TX to flush any stale words left in TXF0 across standby/wake.
+    wr(pio + 0x0d0, 0);
     wr(pio + 0x0d0, SHIFT_I2S); // SM0_SHIFTCTRL
 
     // Drive all three pins low as outputs before connecting them to the PIO block.
@@ -181,7 +183,7 @@ pub fn test_tone(
     while keep_going() {}
 
     // Stop DMA first (RP2350-E5: disable channel before abort), then PIO0.
-    wr(CH_AL1_CTRL, (DMA_CH as u32) << 13);
+    wr(CH_AL1_CTRL, DMA_CTRL & !1);
     wr(DMA_CHAN_ABORT, 1 << DMA_CH);
     while rd(DMA_CHAN_ABORT) & (1 << DMA_CH) != 0 {}
 

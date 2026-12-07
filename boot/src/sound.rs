@@ -159,7 +159,7 @@ impl<'a> SoundService<'a> {
         // Stop SM0 first so BCLK and LRC halt together on the same cycle.
         wr(PIO2 + CLR, CTRL_SM0_EN);
         // Stop DMA (RP2350-E5: disable channel before abort).
-        wr(CH_AL1_CTRL, (DMA_CH as u32) << 13);
+        wr(CH_AL1_CTRL, DMA_CTRL & !1);
         wr(DMA_CHAN_ABORT, 1 << DMA_CH);
         while rd(DMA_CHAN_ABORT) & (1 << DMA_CH) != 0 {}
         // Re-park all three pins low (LRC=0, BCLK=0, DIN=0) ready for next wake.
@@ -246,8 +246,6 @@ impl<'a> SoundService<'a> {
                     self.stop_stream();
                 }
             }
-        } else {
-            wr(io::SND_ACTIVE, self.synth.active_mask());
         }
     }
 }

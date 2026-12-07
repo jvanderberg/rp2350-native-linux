@@ -97,58 +97,69 @@ static int rpsnd_send(struct rpsnd *s, u32 w0, u32 w1, u32 w2, u32 w3)
 	return 0;
 }
 
-static void rpsnd_sync(struct rpsnd *s)
+static int rpsnd_sync(struct rpsnd *s)
 {
 	unsigned long deadline = jiffies + msecs_to_jiffies(500);
 	u32 tail = readl(s->io + RPIO_SND_TAIL);
 
 	while (readl(s->io + RPIO_SND_HEAD) != tail) {
 		if (time_after(jiffies, deadline))
-			break;
+			return -ETIMEDOUT;
 		usleep_range(50, 200);
 	}
+	return 0;
 }
 
-static void rpsnd_free_slot(struct rpsnd *s, u32 id)
+static int rpsnd_free_slot(struct rpsnd *s, u32 id)
 {
-	int ch;
-	bool stopped = false;
+	int ch, ret;
 
 	if (id >= RP_SND_MAX_SAMPLES || !s->samples[id].data)
-		return;
+		return 0;
 	for (ch = 0; ch < RP_SND_NUM_PCM; ch++) {
 		if (s->chan_slot[ch] == (int)id) {
-			rpsnd_send(s, CMD_PCM_CTL | ((u32)ch << 8), 0, 0, 0);
+			ret = rpsnd_send(s, CMD_PCM_CTL | ((u32)ch << 8), 0, 0, 0);
+			if (ret)
+				return ret;
 			s->chan_slot[ch] = -1;
-			stopped = true;
 		}
 	}
-	if (stopped)
-		rpsnd_sync(s);
+	/* Always drain any pending PCM_PLAY/STOP/RESET commands before freeing
+	 * so core 1 cannot still hold a pointer to this slot from an earlier command. */
+	ret = rpsnd_sync(s);
+	if (ret)
+		return ret;
 	s->sample_bytes -= s->samples[id].len;
 	kfree(s->samples[id].data);
 	s->samples[id].data = NULL;
 	s->samples[id].len = 0;
+	return 0;
 }
 
 static void rpsnd_free_all(struct rpsnd *s)
 {
 	u32 i;
+	int ret = 0;
 
 	/* Stop all buffered playback, OPL, and sustained voices on core 1 */
-	rpsnd_send(s, CMD_PCM_CTL | (0xffu << 8), 0, 0, 0);
-	rpsnd_send(s, CMD_OPL_MUSIC, 0, 0, 0);
-	rpsnd_send(s, CMD_OPL_SFX, 0, 0, 0);
-	rpsnd_send(s, CMD_PCSPK_SEQ, 0, 0, 0);
+	ret |= rpsnd_send(s, CMD_PCM_CTL | (0xffu << 8), 0, 0, 0);
+	ret |= rpsnd_send(s, CMD_OPL_MUSIC, 0, 0, 0);
+	ret |= rpsnd_send(s, CMD_OPL_SFX, 0, 0, 0);
+	ret |= rpsnd_send(s, CMD_PCSPK_SEQ, 0, 0, 0);
 	if (s->used_opl)
-		rpsnd_send(s, CMD_RESET, 0, 0, 0);
+		ret |= rpsnd_send(s, CMD_RESET, 0, 0, 0);
 	else {
 		for (i = 0; i < RP_SND_NUM_VOICES; i++) {
 			if (s->sustained_voices & (1u << i))
-				rpsnd_send(s, CMD_VOICE | (i << 8), 0, 0, 0);
+				ret |= rpsnd_send(s, CMD_VOICE | (i << 8), 0, 0, 0);
 		}
 	}
-	rpsnd_sync(s);
+	if (!ret)
+		ret = rpsnd_sync(s);
+	if (ret) {
+		pr_warn("rp2350-sound: core 1 did not ack stop on close; retaining buffers\n");
+		return;
+	}
 
 	kfree(s->music_buf);
 	s->music_buf = NULL;
@@ -317,8 +328,13 @@ static long rpsnd_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			break;
 		}
 		wmb();
-		rpsnd_send(s, CMD_OPL_MUSIC, 0, 0, 0);
-		rpsnd_sync(s);
+		ret = rpsnd_send(s, CMD_OPL_MUSIC, 0, 0, 0);
+		if (!ret)
+			ret = rpsnd_sync(s);
+		if (ret) {
+			kfree(buf);
+			break;
+		}
 		kfree(s->music_buf);
 		s->music_buf = buf;
 		s->used_opl = true;
@@ -373,8 +389,13 @@ static long rpsnd_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			break;
 		}
 		wmb();
-		rpsnd_send(s, CMD_OPL_SFX, 0, 0, 0);
-		rpsnd_sync(s);
+		ret = rpsnd_send(s, CMD_OPL_SFX, 0, 0, 0);
+		if (!ret)
+			ret = rpsnd_sync(s);
+		if (ret) {
+			kfree(buf);
+			break;
+		}
 		kfree(s->sfx_buf);
 		s->sfx_buf = buf;
 		s->used_opl = true;
@@ -413,8 +434,13 @@ static long rpsnd_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			break;
 		}
 		wmb();
-		rpsnd_send(s, CMD_PCSPK_SEQ, 0, 0, 0);
-		rpsnd_sync(s);
+		ret = rpsnd_send(s, CMD_PCSPK_SEQ, 0, 0, 0);
+		if (!ret)
+			ret = rpsnd_sync(s);
+		if (ret) {
+			kfree(buf);
+			break;
+		}
 		kfree(s->pcspk_buf);
 		s->pcspk_buf = buf;
 		ret = rpsnd_send(s,
@@ -459,7 +485,11 @@ static long rpsnd_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			break;
 		}
 		wmb();
-		rpsnd_free_slot(s, sl.id);
+		ret = rpsnd_free_slot(s, sl.id);
+		if (ret) {
+			kfree(buf);
+			break;
+		}
 		s->samples[sl.id].data = buf;
 		s->samples[sl.id].len = sl.len;
 		s->samples[sl.id].rate_hz = sl.rate_hz;
@@ -478,8 +508,11 @@ static long rpsnd_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		if (id == 0xffffffffu) {
 			u32 i;
 
-			rpsnd_send(s, CMD_PCM_CTL | (0xffu << 8), 0, 0, 0);
-			rpsnd_sync(s);
+			ret = rpsnd_send(s, CMD_PCM_CTL | (0xffu << 8), 0, 0, 0);
+			if (!ret)
+				ret = rpsnd_sync(s);
+			if (ret)
+				break;
 			for (i = 0; i < RP_SND_MAX_SAMPLES; i++) {
 				kfree(s->samples[i].data);
 				s->samples[i].data = NULL;
@@ -489,7 +522,7 @@ static long rpsnd_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			for (i = 0; i < RP_SND_NUM_PCM; i++)
 				s->chan_slot[i] = -1;
 		} else if (id < RP_SND_MAX_SAMPLES) {
-			rpsnd_free_slot(s, id);
+			ret = rpsnd_free_slot(s, id);
 		} else {
 			ret = -EINVAL;
 		}
@@ -510,9 +543,14 @@ static long rpsnd_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			break;
 		}
 		if (p.ch == RP_SND_CH_AUTO) {
-			u32 act = readl(s->io + RPIO_SND_ACTIVE);
+			u32 act;
 			int i;
 
+			/* Ensure RPIO_SND_ACTIVE reflects recently queued plays */
+			ret = rpsnd_sync(s);
+			if (ret)
+				break;
+			act = readl(s->io + RPIO_SND_ACTIVE);
 			ch = RP_SND_CH_AUTO;
 			/* Prefer free channels in 2..7 first, then 0..1 */
 			for (i = 2; i < RP_SND_NUM_PCM; i++) {
@@ -542,15 +580,17 @@ static long rpsnd_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		}
 
 		smp = &s->samples[p.id];
-		s->chan_slot[ch] = (int)p.id;
 		ret = rpsnd_send(s,
 			CMD_PCM_PLAY | ((u32)ch << 8) | ((u32)smp->fmt << 16)
 				| ((u32)(p.flags & RP_SND_PCM_LOOP) << 24),
 			(u32)(unsigned long)smp->data,
 			smp->len,
 			(u32)smp->rate_hz | ((u32)p.vol_l << 16) | ((u32)p.vol_r << 24));
-		if (!ret && copy_to_user(uarg, &p, sizeof(p)))
-			ret = -EFAULT;
+		if (!ret) {
+			s->chan_slot[ch] = (int)p.id;
+			if (copy_to_user(uarg, &p, sizeof(p)))
+				ret = -EFAULT;
+		}
 		break;
 	}
 
@@ -563,14 +603,17 @@ static long rpsnd_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 		}
 		if (c.op == RP_SND_PCM_STOP) {
 			if (c.ch == 0xff) {
-				int i;
-
 				ret = rpsnd_send(s, CMD_PCM_CTL | (0xffu << 8), 0, 0, 0);
-				for (i = 0; i < RP_SND_NUM_PCM; i++)
-					s->chan_slot[i] = -1;
+				if (!ret) {
+					int i;
+
+					for (i = 0; i < RP_SND_NUM_PCM; i++)
+						s->chan_slot[i] = -1;
+				}
 			} else if (c.ch < RP_SND_NUM_PCM) {
 				ret = rpsnd_send(s, CMD_PCM_CTL | ((u32)c.ch << 8), 0, 0, 0);
-				s->chan_slot[c.ch] = -1;
+				if (!ret)
+					s->chan_slot[c.ch] = -1;
 			} else {
 				ret = -EINVAL;
 			}
@@ -620,13 +663,16 @@ static ssize_t rpsnd_write(struct file *file, const char __user *ubuf,
 		return -ERESTARTSYS;
 
 	tok = strsep(&p, " \t\n\r");
+	if (p)
+		p = skip_spaces(p);
 	if (!strcmp(tok, "stop")) {
 		ret = rpsnd_send(s, CMD_RESET, 0, 0, 0);
-		s->sustained_voices = 0;
+		if (!ret)
+			s->sustained_voices = 0;
 	} else if (!strcmp(tok, "vol")) {
 		unsigned int vol = 64;
 
-		if (p && !kstrtouint(strim(p), 10, &vol))
+		if (p && *p && !kstrtouint(p, 10, &vol))
 			writel(min_t(u32, vol, 255), s->io + RPIO_SND_MASTER);
 		else
 			ret = -EINVAL;
@@ -635,32 +681,44 @@ static ssize_t rpsnd_write(struct file *file, const char __user *ubuf,
 		u8 wave = RP_SND_WAVE_SINE;
 		char *a;
 
-		a = p ? strsep(&p, " \t\n\r") : NULL;
+		a = (p && *p) ? strsep(&p, " \t\n\r") : NULL;
 		if (!a || kstrtouint(a, 10, &freq)) {
 			ret = -EINVAL;
 		} else {
+			if (p)
+				p = skip_spaces(p);
 			if (p && *p) {
 				a = strsep(&p, " \t\n\r");
 				if (a && *a && kstrtouint(a, 10, &dur))
 					ret = -EINVAL;
 			}
+			if (!ret && p)
+				p = skip_spaces(p);
 			if (!ret && p && *p) {
 				a = strsep(&p, " \t\n\r");
-				if (a && !strcmp(a, "square"))
+				if (!strcmp(a, "sine"))
+					wave = RP_SND_WAVE_SINE;
+				else if (!strcmp(a, "square"))
 					wave = RP_SND_WAVE_SQUARE;
-				else if (a && !strcmp(a, "tri"))
+				else if (!strcmp(a, "tri"))
 					wave = RP_SND_WAVE_TRIANGLE;
-				else if (a && !strcmp(a, "saw"))
+				else if (!strcmp(a, "saw"))
 					wave = RP_SND_WAVE_SAW;
-				else if (a && !strcmp(a, "noise"))
+				else if (!strcmp(a, "noise"))
 					wave = RP_SND_WAVE_NOISE;
+				else
+					ret = -EINVAL;
 			}
+			if (!ret && p)
+				p = skip_spaces(p);
 			if (!ret && p && *p) {
 				a = strsep(&p, " \t\n\r");
 				if (a && *a && kstrtouint(a, 10, &vol))
 					ret = -EINVAL;
 			}
 			if (!ret) {
+				if (freq > 16000)
+					freq = 16000;
 				if (dur == 0)
 					dur = 200;
 				if (dur > 10000)
@@ -716,10 +774,12 @@ static int rpsnd_probe(struct platform_device *pdev)
 	s->misc.name = "sound";
 	s->misc.fops = &rpsnd_fops;
 	s->misc.mode = 0666;
-	ret = misc_register(&s->misc);
-	if (ret)
-		return ret;
 	g_snd = s;
+	ret = misc_register(&s->misc);
+	if (ret) {
+		g_snd = NULL;
+		return ret;
+	}
 	dev_info(&pdev->dev, "I2S synth & mixer through core 1 (%u Hz, /dev/sound)\n",
 		 readl(s->io + RPIO_SND_RATE));
 	return 0;
