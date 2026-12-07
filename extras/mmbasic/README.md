@@ -3,8 +3,11 @@
 MMBasic on the board: the BASIC of the PicoMite, from
 [MMBasic Anywhere](https://github.com/jvanderberg/PicoMiteAllVersions)'s
 `ports/linux_rp2350`. It runs in the terminal, like the PicoMite's serial
-console. Its pins go through Linux's GPIO, PWM and ADC drivers, and its
-graphics are drawn in an X window.
+console. Its pins go through Linux's GPIO, PWM and ADC drivers, its
+graphics are drawn in an X window, and its `PLAY` commands drive the
+board's I2S audio over `/dev/sound` (`PLAY WAV`/`MP3`/`FLAC`/`MODFILE`
+require matching boot firmware and kernel with `/dev/sound` PCM streaming
+support).
 
 Unlike most extras, it isn't built on the board. It is a static ATRANS
 program, built on the host with the board's gcc toolchain. The release's
@@ -61,6 +64,7 @@ From MMBasic Anywhere's demos:
 | `console/` | `demo_hello`, `demo_fib`, `demo_sieve`, `demo_strings`, `demo_mandel` |
 | `graphics/` | shapes, plasma, stars, bouncing balls, a clock, a paint demo, Mandelbrot |
 | `games/` | `Picovaders`, `pico_blocks` (both with FASTGFX versions) |
+| `sound/` | tones, waveforms, chords, SFX, melody, and `test_audio` (with WAV/MP3/FLAC/MOD clips) |
 | `bench/` | `mand` and `sieve`, plain and with `'!ASM` loops |
 
 Run them from their directory, since some write files next to themselves:

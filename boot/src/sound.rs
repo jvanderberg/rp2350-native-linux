@@ -116,8 +116,10 @@ impl<'a> SoundService<'a> {
         wr(io::SND_MASTER, u32::from(synth.master_vol));
         wr(io::SND_MUSIC_POS, 0);
         wr(io::SND_UNDERRUNS, 0);
+        wr(io::SND_STREAM_RD, 0);
+        wr(io::SND_STREAM_WR, 0);
         fence(Ordering::SeqCst);
-        wr(io::SND_READY, 1);
+        wr(io::SND_READY, io::SND_READY_UP | io::SND_CAP_STREAM);
 
         Self {
             buf,
@@ -187,6 +189,13 @@ impl<'a> SoundService<'a> {
         let m = rd(io::SND_MASTER).min(255) as u8;
         self.synth.master_vol = m;
 
+        // Pick up any newly written PCM stream frames before handling commands.
+        if self.synth.stream.is_active() && !self.synth.stream.is_eof() {
+            let stream_wr = rd(io::SND_STREAM_WR);
+            fence(Ordering::Acquire);
+            self.synth.set_stream_wr(stream_wr);
+        }
+
         // Drain commands queued by Linux.
         let tail = rd(io::SND_TAIL);
         if self.head != tail {
@@ -200,6 +209,12 @@ impl<'a> SoundService<'a> {
                 self.synth.exec(w0, w1, w2, w3, &read_u8);
                 self.head = self.head.wrapping_add(1);
             }
+            if self.synth.stream.is_active() && !self.synth.stream.is_eof() {
+                let stream_wr = rd(io::SND_STREAM_WR);
+                fence(Ordering::Acquire);
+                self.synth.set_stream_wr(stream_wr);
+            }
+            wr(io::SND_STREAM_RD, self.synth.stream_rd());
             wr(io::SND_ACTIVE, self.synth.active_mask());
             wr(io::SND_MUSIC_POS, self.synth.music_pos());
             fence(Ordering::Release);
@@ -209,6 +224,7 @@ impl<'a> SoundService<'a> {
         if !self.running {
             if self.synth.is_audible() {
                 self.start_stream(&read_u8);
+                wr(io::SND_STREAM_RD, self.synth.stream_rd());
                 wr(io::SND_ACTIVE, self.synth.active_mask());
                 wr(io::SND_MUSIC_POS, self.synth.music_pos());
             }
@@ -235,6 +251,7 @@ impl<'a> SoundService<'a> {
                 wr(io::SND_UNDERRUNS, self.underruns);
             }
 
+            wr(io::SND_STREAM_RD, self.synth.stream_rd());
             wr(io::SND_ACTIVE, self.synth.active_mask());
             wr(io::SND_MUSIC_POS, self.synth.music_pos());
 

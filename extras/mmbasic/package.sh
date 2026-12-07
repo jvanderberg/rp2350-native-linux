@@ -60,6 +60,11 @@ samples graphics $d/graphics/demo_draw_bounce.bas $d/graphics/demo_draw_clock.ba
     $w/demo_gfx_mandel.bas $w/struct_balls.bas
 samples games $w/Picovaders.bas $w/Picovaders_fastgfx.bas $w/pico_blocks.bas \
     $w/pico_blocks_tilemap.bas
+samples sound $d/sound/demo_sound_tones.bas $d/sound/demo_sound_waves.bas \
+    $d/sound/demo_sound_chord.bas $d/sound/demo_sound_sfx.bas \
+    $d/sound/demo_melody.bas $d/sound/test_audio.bas \
+    $d/sound/mono.wav $d/sound/stereo.wav $d/sound/long.wav \
+    $d/sound/short.mp3 $d/sound/short.flac $d/sound/short.mod
 samples bench $w/mand.bas $w/mand_asm.bas $w/mand_asm_v2.bas \
     $d/bench/sieve.bas $d/bench/sieveasm.bas
 
