@@ -226,18 +226,23 @@ static int rpsnd_free_all(struct rpsnd *s)
 	int ret = 0;
 
 	/* Stop all buffered playback, OPL, and sustained voices on core 1 */
-	ret |= rpsnd_send(s, CMD_PCM_CTL | (0xffu << 8), 0, 0, 0);
-	if (s->has_stream)
-		ret |= rpsnd_send(s, CMD_PCM_STREAM, 0, 0, 0);
-	ret |= rpsnd_send(s, CMD_OPL_MUSIC, 0, 0, 0);
-	ret |= rpsnd_send(s, CMD_OPL_SFX, 0, 0, 0);
-	ret |= rpsnd_send(s, CMD_PCSPK_SEQ, 0, 0, 0);
-	if (s->used_opl)
-		ret |= rpsnd_send(s, CMD_RESET, 0, 0, 0);
-	else {
-		for (i = 0; i < RP_SND_NUM_VOICES; i++) {
-			if (s->sustained_voices & (1u << i))
-				ret |= rpsnd_send(s, CMD_VOICE | (i << 8), 0, 0, 0);
+	ret = rpsnd_send(s, CMD_PCM_CTL | (0xffu << 8), 0, 0, 0);
+	if (!ret && s->has_stream)
+		ret = rpsnd_send(s, CMD_PCM_STREAM, 0, 0, 0);
+	if (!ret)
+		ret = rpsnd_send(s, CMD_OPL_MUSIC, 0, 0, 0);
+	if (!ret)
+		ret = rpsnd_send(s, CMD_OPL_SFX, 0, 0, 0);
+	if (!ret)
+		ret = rpsnd_send(s, CMD_PCSPK_SEQ, 0, 0, 0);
+	if (!ret) {
+		if (s->used_opl) {
+			ret = rpsnd_send(s, CMD_RESET, 0, 0, 0);
+		} else {
+			for (i = 0; i < RP_SND_NUM_VOICES && !ret; i++) {
+				if (s->sustained_voices & (1u << i))
+					ret = rpsnd_send(s, CMD_VOICE | (i << 8), 0, 0, 0);
+			}
 		}
 	}
 	if (!ret)
