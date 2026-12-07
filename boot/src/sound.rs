@@ -119,7 +119,7 @@ impl<'a> SoundService<'a> {
         wr(io::SND_STREAM_RD, 0);
         wr(io::SND_STREAM_WR, 0);
         fence(Ordering::SeqCst);
-        wr(io::SND_READY, 1);
+        wr(io::SND_READY, io::SND_READY_UP | io::SND_CAP_STREAM);
 
         Self {
             buf,
@@ -189,9 +189,8 @@ impl<'a> SoundService<'a> {
         let m = rd(io::SND_MASTER).min(255) as u8;
         self.synth.master_vol = m;
 
-        // Pick up any newly written PCM stream frames before handling commands
-        // (so a queued EOF command sees frames written right before it).
-        if self.synth.stream.is_active() {
+        // Pick up any newly written PCM stream frames before handling commands.
+        if self.synth.stream.is_active() && !self.synth.stream.is_eof() {
             let stream_wr = rd(io::SND_STREAM_WR);
             fence(Ordering::Acquire);
             self.synth.set_stream_wr(stream_wr);
@@ -210,7 +209,7 @@ impl<'a> SoundService<'a> {
                 self.synth.exec(w0, w1, w2, w3, &read_u8);
                 self.head = self.head.wrapping_add(1);
             }
-            if self.synth.stream.is_active() {
+            if self.synth.stream.is_active() && !self.synth.stream.is_eof() {
                 let stream_wr = rd(io::SND_STREAM_WR);
                 fence(Ordering::Acquire);
                 self.synth.set_stream_wr(stream_wr);

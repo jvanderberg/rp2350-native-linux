@@ -152,13 +152,17 @@ struct rp_snd_pcm_ctl {
 	__u8  vol_r;
 };
 
-/* Continuous 16-bit LE stereo PCM stream ring buffer */
+/*
+ * Continuous 16-bit LE stereo PCM stream ring buffer.
+ * Requires matching core-1 firmware with stream support; returns -EOPNOTSUPP
+ * on older boot stubs.
+ */
 struct rp_snd_stream_start {
 	__u16 rate_hz;		/* input sample rate (e.g. 22050, 44100) */
 	__u8  vol_l;		/* 0..255 */
 	__u8  vol_r;		/* 0..255 */
-	__u32 buf_frames;	/* requested power-of-2 frames (0 -> 8192;
-				 * updated on return with actual capacity) */
+	__u32 buf_frames;	/* requested frames (0 -> default; rounded up to
+				 * a rate-safe power of 2 and returned here) */
 };
 
 struct rp_snd_stream_write {
@@ -172,7 +176,9 @@ struct rp_snd_stream_write {
 #define RP_SND_STREAM_PAUSE	1
 #define RP_SND_STREAM_RESUME	2
 #define RP_SND_STREAM_VOL	3	/* set vol_l / vol_r */
-#define RP_SND_STREAM_EOF	4	/* end of input; drain remaining frames */
+#define RP_SND_STREAM_EOF	4	/* end of input; drain remaining frames.
+					 * Subsequent STREAM_WRITE returns
+					 * -EPIPE until a new STREAM_START. */
 #define RP_SND_STREAM_STATUS	5	/* query space / queued / active */
 
 struct rp_snd_stream_ctl {

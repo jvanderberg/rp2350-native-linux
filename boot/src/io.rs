@@ -112,7 +112,9 @@ const _: () = assert!(KBD_RING + KBD_SLOTS as usize * KBD_SLOT <= FL_PAGE_BUF);
 // Linux queues 16-byte commands [w0, w1, w2, w3] and rings BELL1_SND;
 // core 1 synthesizes OPL2 + 8 tone voices + 8 PCM channels to PIO2 I2S.
 pub const SND: usize = IO + 0x300;
-pub const SND_READY: usize = SND; // core 1: 1 when I2S engine is up
+pub const SND_READY: usize = SND; // core 1: bit 0 = I2S up, bit 1 = PCM stream supported
+pub const SND_READY_UP: u32 = 1 << 0;
+pub const SND_CAP_STREAM: u32 = 1 << 1;
 pub const SND_RATE: usize = SND + 0x04; // core 1: output sample rate (Hz)
 pub const SND_HEAD: usize = SND + 0x08; // core 1: commands consumed
 pub const SND_TAIL: usize = SND + 0x0c; // Linux: commands queued

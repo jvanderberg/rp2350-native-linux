@@ -574,7 +574,7 @@ impl Synth {
                     4 => self
                         .stream
                         .set_vol((w1 & 0xff) as u8, ((w1 >> 8) & 0xff) as u8),
-                    5 => self.stream.set_eof(),
+                    5 => self.stream.set_eof(w1),
                     _ => {}
                 }
             }
@@ -1113,14 +1113,116 @@ mod tests {
         assert_eq!(s.stream_rd(), 24);
         assert_ne!(s.active_mask() & (1 << 11), 0);
 
-        // Signal EOF: drains 512 samples then clears active bit
-        s.exec(CMD_PCM_STREAM as u32 | (5 << 8), 0, 0, 0, &reader);
+        // Signal EOF with final_wr = 24: drains 528 samples (2 DMA halves + PIO FIFO) then clears active bit
+        s.exec(CMD_PCM_STREAM as u32 | (5 << 8), 24, 0, 0, &reader);
         assert_ne!(s.active_mask() & (1 << 11), 0);
         let mut drain = [0u32; 256];
         s.render(&mut drain, &reader);
         assert_ne!(s.active_mask() & (1 << 11), 0);
         s.render(&mut drain, &reader);
+        // After 512 silent samples (2 DMA halves), still draining PIO TX FIFO
+        assert_ne!(s.active_mask() & (1 << 11), 0);
+        let mut fifo_tail = [0u32; 16];
+        s.render(&mut fifo_tail, &reader);
         assert_eq!(s.active_mask() & (1 << 11), 0);
+    }
+
+    #[test]
+    fn pcm_stream_eof_carries_final_wr_without_prior_poll() {
+        let mut s = Synth::new();
+        s.master_vol = 255;
+        let base = 0x1140_8800u32;
+        let mut ring = [0u8; 64]; // 16 stereo frames
+        for i in 0..8u32 {
+            let l: i16 = 16000;
+            let r: i16 = -12000;
+            let off = (i * 4) as usize;
+            ring[off..off + 2].copy_from_slice(&l.to_le_bytes());
+            ring[off + 2..off + 4].copy_from_slice(&r.to_le_bytes());
+        }
+        let reader = |addr: u32| -> u8 {
+            if addr >= base && (addr - base) < ring.len() as u32 {
+                ring[(addr - base) as usize]
+            } else {
+                0
+            }
+        };
+
+        // START stream; simulate Linux writing 8 frames and queuing EOF between
+        // core 1's SND_STREAM_WR snapshot (still 0) and command drain.
+        s.exec(
+            CMD_PCM_STREAM as u32 | (1 << 8),
+            base,
+            16,
+            32000 | (255 << 16) | (255 << 24),
+            &reader,
+        );
+        s.exec(CMD_PCM_STREAM as u32 | (5 << 8), 8, 0, 0, &reader);
+        assert_ne!(
+            s.active_mask() & (1 << 11),
+            0,
+            "EOF with unconsumed final_wr must keep stream active"
+        );
+        assert!(s.is_audible());
+
+        // Subsequent stale set_stream_wr must not overwrite latched final_wr
+        s.set_stream_wr(0);
+        let mut out = [0u32; 8];
+        s.render(&mut out, &reader);
+        assert_eq!(s.stream_rd(), 8);
+        let (l0, r0) = unpack(out[0]);
+        assert!(l0 > 4000, "left should render queued frames, got {l0}");
+        assert!(r0 < -3000, "right should render queued frames, got {r0}");
+
+        // Drains 528 silent samples then clears active
+        let mut drain = [0u32; 528];
+        s.render(&mut drain, &reader);
+        assert_eq!(s.active_mask() & (1 << 11), 0);
+    }
+
+    #[test]
+    fn pcm_stream_downsample_suppresses_nyquist_alias() {
+        let mut s = Synth::new();
+        s.master_vol = 255;
+        let base = 0x1140_8c00u32;
+        // 64 frames of 24 kHz Nyquist tone at 48 kHz (+16000, -16000, ...)
+        let mut ring = [0u8; 256];
+        for i in 0..64u32 {
+            let v: i16 = if (i & 1) == 0 { 16000 } else { -16000 };
+            let off = (i * 4) as usize;
+            ring[off..off + 2].copy_from_slice(&v.to_le_bytes());
+            ring[off + 2..off + 4].copy_from_slice(&v.to_le_bytes());
+        }
+        let reader = |addr: u32| -> u8 {
+            if addr >= base && (addr - base) < ring.len() as u32 {
+                ring[(addr - base) as usize]
+            } else {
+                0
+            }
+        };
+
+        s.exec(
+            CMD_PCM_STREAM as u32 | (1 << 8),
+            base,
+            64,
+            48000 | (255 << 16) | (255 << 24),
+            &reader,
+        );
+        s.set_stream_wr(64);
+        let mut out = [0u32; 32];
+        s.render(&mut out, &reader);
+        let peak = out
+            .iter()
+            .map(|&w| {
+                let (l, r) = unpack(w);
+                l.abs().max(r.abs())
+            })
+            .max()
+            .unwrap_or(0);
+        assert_eq!(
+            peak, 0,
+            "48 kHz Nyquist (24 kHz) should null cleanly, got peak {peak}"
+        );
     }
 
     #[test]

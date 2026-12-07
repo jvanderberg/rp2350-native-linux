@@ -105,7 +105,9 @@
 
 /* I2S sound engine (0x300): core 1 runs OPL2 + 8 waveform voices + 8 PCM
  * channels on PIO2 + DMA ch 6 (boot/src/sound.rs, rp2350-sound.c). */
-#define RPIO_SND_READY		0x300	/* core 1: 1 when I2S engine is up */
+#define RPIO_SND_READY		0x300	/* core 1: bit 0 = up, bit 1 = PCM stream */
+#define RPIO_SND_READY_UP	BIT(0)
+#define RPIO_SND_CAP_STREAM	BIT(1)
 #define RPIO_SND_RATE		0x304	/* core 1: output sample rate (Hz) */
 #define RPIO_SND_HEAD		0x308	/* core 1: commands consumed */
 #define RPIO_SND_TAIL		0x30c	/* Linux: commands queued */

@@ -5,7 +5,9 @@ MMBasic on the board: the BASIC of the PicoMite, from
 `ports/linux_rp2350`. It runs in the terminal, like the PicoMite's serial
 console. Its pins go through Linux's GPIO, PWM and ADC drivers, its
 graphics are drawn in an X window, and its `PLAY` commands drive the
-board's I2S audio over `/dev/sound`.
+board's I2S audio over `/dev/sound` (`PLAY WAV`/`MP3`/`FLAC`/`MODFILE`
+require matching boot firmware and kernel with `/dev/sound` PCM streaming
+support).
 
 Unlike most extras, it isn't built on the board. It is a static ATRANS
 program, built on the host with the board's gcc toolchain. The release's

@@ -185,10 +185,11 @@ impl PcmChan {
     }
 }
 
-/// Number of silent 32 kHz samples drained after stream EOF (~16 ms = 2 DMA
-/// half-buffers) so the final audio frames play out the I2S pins before
-/// `active` clears.
-const STREAM_DRAIN_SAMPLES: u16 = 512;
+/// Number of silent 32 kHz samples drained after stream EOF: 2 DMA half-buffers
+/// (512 samples) plus 16 samples to clear PIO2's 8-word joined TX FIFO and
+/// shift register so the final audio frame leaves the I2S pins before `active`
+/// clears.
+const STREAM_DRAIN_SAMPLES: u16 = 528;
 
 /// Continuous 16-bit LE stereo PCM ring-buffer stream resampled to 32 kHz.
 ///
@@ -242,6 +243,11 @@ impl PcmStream {
     #[inline]
     pub fn is_active(&self) -> bool {
         self.active
+    }
+
+    #[inline]
+    pub fn is_eof(&self) -> bool {
+        self.eof
     }
 
     #[inline]
@@ -306,7 +312,7 @@ impl PcmStream {
     }
 
     pub fn set_wr(&mut self, wr_frames: u32) {
-        if self.active {
+        if self.active && !self.eof {
             self.wr_frames = wr_frames;
         }
     }
@@ -322,10 +328,13 @@ impl PcmStream {
         self.vol_r = vol_r;
     }
 
-    pub fn set_eof(&mut self) {
-        if !self.active {
+    /// Latch EOF along with the producer's final write counter so frames
+    /// published right before the EOF command are never missed.
+    pub fn set_eof(&mut self, final_wr: u32) {
+        if !self.active || self.eof {
             return;
         }
+        self.wr_frames = final_wr;
         self.eof = true;
         if self.avail() == 0 && (!self.ever_played || self.drain_samples == 0) {
             self.active = false;
@@ -346,7 +355,9 @@ impl PcmStream {
     }
 
     /// Render one interpolated stereo sample from the ring and advance `rd_frames`.
-    #[inline]
+    /// Never inlined into `Synth::render` so it stays in flash instead of
+    /// growing `.core1_text` in SRAM.
+    #[inline(never)]
     pub fn sample(&mut self, read_u8: &impl Fn(u32) -> u8) -> (i32, i32) {
         if !self.active || self.paused {
             return (0, 0);
@@ -369,7 +380,25 @@ impl PcmStream {
 
         let (l0, r0) = self.read_frame(self.rd_frames, read_u8);
         let frac = ((self.frac_fp >> 8) & 0xff) as i32;
-        let (l, r) = if avail >= 2 && frac != 0 {
+        let (l, r) = if self.step_fp > 0x10000 && avail >= 2 {
+            // Downsampling (> 32 kHz): 2-tap box pre-filter before linear
+            // interpolation puts a spectral null at input Nyquist (e.g. 24 kHz
+            // in 48 kHz audio) to suppress folding into the audible band.
+            let (l1, r1) = self.read_frame(self.rd_frames.wrapping_add(1), read_u8);
+            let ml0 = (l0 + l1) >> 1;
+            let mr0 = (r0 + r1) >> 1;
+            if avail >= 3 && frac != 0 {
+                let (l2, r2) = self.read_frame(self.rd_frames.wrapping_add(2), read_u8);
+                let ml1 = (l1 + l2) >> 1;
+                let mr1 = (r1 + r2) >> 1;
+                (
+                    ml0 + (((ml1 - ml0) * frac) >> 8),
+                    mr0 + (((mr1 - mr0) * frac) >> 8),
+                )
+            } else {
+                (ml0, mr0)
+            }
+        } else if avail >= 2 && frac != 0 {
             let (l1, r1) = self.read_frame(self.rd_frames.wrapping_add(1), read_u8);
             (
                 l0 + (((l1 - l0) * frac) >> 8),
