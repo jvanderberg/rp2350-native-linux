@@ -3,7 +3,10 @@
 Wolfenstein 3D on the board, in a window on an X server such as XQuartz on a
 Mac. It is [Wolf4SDL](PROVENANCE), the SDL port of id Software's released
 source, with SDL replaced by `xwolf.c`, which talks to the X server through
-[`../lib/x11.h`](../lib/x11.h). No Xlib, no SDL and no sound.
+[`../lib/x11.h`](../lib/x11.h), and `id_sd.c`, which plays AdLib (OPL2) music
+and SFX, PC Speaker effects, and 8-channel digitized sound through `/dev/sound`
+([`../lib/rp2350-sound.h`](../lib/rp2350-sound.h)) when I2S audio is enabled
+in setup (falling back silently otherwise). No Xlib and no SDL.
 
 With the shareware episode at 640x400 it runs at about 45 frames a second,
 sending about 8 KB a frame, and uses about 1.3 MB of the board's memory.
@@ -27,7 +30,8 @@ screen is only its red background.
 ## Building and running
 
 Put `extras/` on the board as in the [extras README](../README.md) (the build
-needs `../lib/x11.h`), then the data next to the program:
+needs `../lib/x11.h` and `../lib/rp2350-sound.h`), then the data next to the
+program:
 
 ```
 $ scp data/*.wl1 root@BOARD:/mnt/sd/extras/wolf3d/

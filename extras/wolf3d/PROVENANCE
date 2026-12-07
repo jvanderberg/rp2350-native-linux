@@ -23,8 +23,10 @@ it), the OPL2 emulators (mame/, dosbox/), the SDL_mixer sound code and the
 platform ports and project files.
 
 Replaced:
-- id_sd.c: a sound manager with the same interface that plays nothing (the
-  board has no sound output).
+- id_sd.c: a sound manager with the same interface that drives `/dev/sound`
+  (`../lib/rp2350-sound.h`) for AdLib (OPL2) music and SFX, PC Speaker effects,
+  and 8-channel digitized sound when I2S audio is enabled (falling back to off
+  when `/dev/sound` is absent).
 
 Changed (each says how at the top):
 - id_ca.c, id_ca.h, id_pm.c: graphics chunks and VSWAP pages are read when
