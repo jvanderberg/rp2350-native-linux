@@ -735,6 +735,7 @@ dependencies = [
  "rp235x-hal",
  "rtt-target",
  "sdcard",
+ "synth",
  "usb-device",
  "usbd-serial",
  "usbhost",
@@ -1258,6 +1259,10 @@ dependencies = [
  "quote",
  "unicode-ident",
 ]
+
+[[package]]
+name = "synth"
+version = "0.1.0"
 
 [[package]]
 name = "term"

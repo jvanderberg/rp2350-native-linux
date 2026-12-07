@@ -130,6 +130,7 @@
 		clock-frequency = <RP2350_SYS_HZ>;
 		raspberrypi,block = <2>;
 		pio-gpios = PIO_GPIOS;
+		status = "okay";
 	};
 };
 

@@ -57,6 +57,7 @@ writes it: Linux's flash routine refuses that sector.
 | Root password | none (the default: root logs in without one), or a password typed twice, kept as its SHA-256-crypt hash only ([below](#the-root-password)). Picking a board or restoring the defaults keeps it |
 | Display | off, or an HDMI mode ([HDMI display and USB keyboards](display.md)) |
 | HDMI pins | the + pins of the CK, D0, D1 and D2 pairs in GP12–19 (the DVI Sock's by default; `14 12 16 18` for Adafruit's 22-pin HSTX FPC and its DVI adapter) |
+| I2S audio | off (the default), or `LRC BCLK DIN` for a 3-pin I2S DAC/amplifier such as a MAX98357A: any three distinct pins within one 32-GPIO PIO window (GP0–31 or GP16–47); Enter types the three pins (empty turns it off). Reserved and named (`I2S_LRC`, `I2S_BCLK`, `I2S_DIN`) for Linux and passed in `/chosen/rp2350,i2s-pins` |
 | USB port (Linux) | the console, or a host for keyboards (only with the display on) |
 | Setup countdown | 0–60 s, 10 by default |
 
@@ -104,7 +105,7 @@ on a terminal too short for them all (resize, then Ctrl-L). A terminal
 that doesn't answer is taken as 24 lines. Up and down choose a line, and
 left and right change its value. Enter on Board, CPU speed, PSRAM chip select, PSRAM past 8 MiB, Flash/PSRAM clock,
 SD card clock, Display or USB port opens a list of the choices (up and down, Enter to take one; a choice
-whose pins something else uses says so). On the SD card pins, the Wi-Fi lines, the HDMI pins,
+whose pins something else uses says so). On the SD card pins, the Wi-Fi lines, the HDMI pins, the I2S audio pins,
 the network, the root password (shown as stars, and typed twice) and the
 countdown, Enter types a value. On an action, it runs it. Esc cancels, and Ctrl-L draws the
 screen again. The actions find the PSRAM and test it (its chip
@@ -114,8 +115,10 @@ card (its size, then a soak at the SD card clock: 16 MiB read in 64 runs
 spread over the card, and a 1 KiB request at each run's end rewritten
 with what it held and read back; it reports failed tries, and a card that
 fell back from an overclock; pins the radio or the PSRAM has are
-refused) and the radio (it powers the chip and reads its bus test word,
-0xFEEDBEAD), initialize `/home` (above), save and boot, boot the saved settings (dropping what was
+refused), test the radio (it powers the chip and reads its bus test word,
+0xFEEDBEAD), test I2S audio (plays a continuous 1000 Hz Philips I2S sine
+wave at 32 kHz on the configured LRC, BCLK and DIN pins until any key is
+pressed), initialize `/home` (above), save and boot, boot the saved settings (dropping what was
 changed on the screen), and restore the defaults (the board's). Saving checks the config first:
 no pin used twice, the SD pins on one SPI block, a passphrase of 8 to 63
 characters. A new CPU speed takes a reboot, which skips the countdown.
@@ -269,10 +272,12 @@ port taking keyboards, the loop polls a USB host in place of the console
 once the boot messages are out ([display.md](display.md)).
 
 With the feature `core1-sram` (the default), core 1's hot code runs from
-SRAM instead of through the XIP cache: the SD path, the USB stack, the loop,
-`mem*` and the radio's poll (with the cyw43 driver's runner inlined into
-it), 28 KB (`core1.x`, copied by `main`). The rest of the Wi-Fi driver
-(bring-up and joins, about 10 KB of code) stays in flash.
+SRAM instead of through the XIP cache: the SD path, the USB console's hot
+polling path (one-time USB enumeration stays in flash), the loop, the audio
+synth's per-sample path (`Synth::render`, `Opl2::sample`, and its `LOGSIN`/
+`EXP2` tables), `mem*` and the radio's poll (with the cyw43 driver's runner
+inlined into it), about 27 KB (`core1.x`, copied by `main`). The rest of the
+Wi-Fi driver (bring-up and joins, about 10 KB of code) stays in flash.
 
 That SRAM is shared with `.data`, `.bss` (core 1's 24 KiB stack among it)
 and core 0's stack, which runs from the top of RAM down to the end of
@@ -452,6 +457,30 @@ read slot, core 1 still answers the park request.
   to initialize `/home`.
 - A 4 KiB erase stalls the whole system for about 45 ms. The `stats` file
   in the flash device's sysfs directory has the longest stall.
+
+### I2S audio
+
+When I2S pins (`LRC`, `BCLK`, `DIN`) are configured in setup, core 1 runs
+`boot/src/sound.rs` (`boot/synth`) on PIO2 SM0 + DMA channel 6, streaming
+32 kHz 16-bit stereo Philips I2S out of a 2048-byte ring buffer (two 8 ms
+halves) through a ~20 Hz DC-blocking high-pass filter, while disabling
+Linux's `/dev/pio2` node and enabling `sound@20068300`
+(`linux/drivers/rp2350/rp2350-sound.c`). After about 1 s of silence, core 1
+halts PIO2 SM0 and DMA with all three lines low so amplifiers such as the
+MAX98357A drop into standby until the next sound command arrives.
+
+Linux exposes `/dev/sound` (`extras/lib/rp2350-sound.h`), owned by one
+process at a time:
+
+- **8 waveform voices** (square, sine, triangle, saw, LFSR noise) with
+  frequency slide, linear decay, and duration.
+- **9-channel YM3812 (OPL2) FM synth**, plus a 700 Hz IMF music sequencer,
+  a 140 Hz AdLib SFX sequencer, and a 140 Hz PC Speaker sequencer.
+- **8-channel resampling PCM mixer** (U8 mono, S16 mono/stereo, linear
+  interpolation, L/R panning, looping) backed by up to 64 uploaded sample
+  slots (512 KiB pool cap in kernel PSRAM).
+- **Shell writes**: `echo "tone 440 250" > /dev/sound`,
+  `echo "vol 80" > /dev/sound`, `echo stop > /dev/sound`.
 
 ## Startup
 

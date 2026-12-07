@@ -34,6 +34,8 @@
 //!   for none. The kernel takes it out of the tree, so only root can read
 //!   it (`/proc/rp2350/root_hash`, linux/mach-rp2350/board.c), and
 //!   overlay-init puts it in /etc/shadow.
+//! - `/chosen/rp2350,i2s-pins`: I2S audio pins (`<LRC BCLK DIN>`), or `<0 0 0>`
+//!   when off.
 //!
 //! `/chosen/rp2350,boot-watchdog` says the kernel feeds the watchdog the
 //! stub starts (linux/mach-rp2350/board.c); `Patched::watchdog` reports it.
@@ -165,21 +167,28 @@ pub struct Patched {
     /// The display (and the keyboards) are Linux's: the tree has them.
     pub display: bool,
     pub keyboard: bool,
+    /// The I2S sound engine is Linux's: the tree has `sound@20068300` and
+    /// `pio@50400000` was disabled for core 1.
+    pub sound: bool,
     /// The tree has `/chosen/rp2350,root-hash`, so root's password reaches Linux.
     pub root_hash: bool,
 }
 
-/// What the stub wants Linux to have of the display.
+/// What the stub wants Linux to have of the display and audio.
 #[derive(Clone, Copy)]
 pub struct Want {
     /// The display runs (its mode matches the CPU speed).
     pub display: bool,
     /// The USB port takes keyboards (only with the display).
     pub keyboard: bool,
+    /// I2S audio pins are configured (core 1 runs PIO2 for `/dev/sound`).
+    pub sound: bool,
 }
 
 const DISPLAY_NODE: &[u8] = b"display@2003d000";
 const KEYBOARD_NODE: &[u8] = b"keyboard@20068140";
+const SOUND_NODE: &[u8] = b"sound@20068300";
+const PIO2_NODE: &[u8] = b"pio@50400000";
 const SRAM_TEXT_NODE: &[u8] = b"sram-text@0";
 /// What `sram-text` keeps at least, with the display area out of it: the
 /// MTD has to stay (the kernel's root is mtdblock1).
@@ -294,6 +303,7 @@ pub fn patch(
         disabled: 0,
         display: false,
         keyboard: false,
+        sound: false,
         root_hash: false,
     };
     // SAFETY: the tree in flash (XIP), read only; its size from its header.
@@ -318,6 +328,7 @@ pub fn patch(
             disabled: b.disabled,
             display: b.display,
             keyboard: b.keyboard,
+            sound: b.sound,
             root_hash: b.root_hash,
         },
         None => fallback,
@@ -329,6 +340,7 @@ pub struct Built {
     pub disabled: u8,
     pub display: bool,
     pub keyboard: bool,
+    pub sound: bool,
     pub root_hash: bool,
 }
 
@@ -465,6 +477,9 @@ pub fn build(
             b"status",
         )
         .is_some();
+    let sound = want.sound
+        && find_prop(src, off_struct, size_struct, strings, SOUND_NODE, b"status").is_some()
+        && find_prop(src, off_struct, size_struct, strings, PIO2_NODE, b"status").is_some();
 
     let mut w = Writer {
         buf: out,
@@ -613,6 +628,8 @@ pub fn build(
                     }
                     (DISPLAY_NODE, b"status") if display => prop(&mut |w| w.bytes(b"okay\0")),
                     (KEYBOARD_NODE, b"status") if keyboard => prop(&mut |w| w.bytes(b"okay\0")),
+                    (SOUND_NODE, b"status") if sound => prop(&mut |w| w.bytes(b"okay\0")),
+                    (PIO2_NODE, b"status") if sound => prop(&mut |w| w.bytes(b"disabled\0")),
                     (SRAM_TEXT_NODE, b"reg") if let Some((base, size)) = sram_text => {
                         prop(&mut |w| {
                             w.u32(base);
@@ -640,6 +657,11 @@ pub fn build(
                             w.bytes(&c.root);
                         }
                         w.bytes(b"\0");
+                    }),
+                    (b"chosen", b"rp2350,i2s-pins") if vlen == 12 => prop(&mut |w| {
+                        for p in c.i2s {
+                            w.u32(u32::from(p));
+                        }
                     }),
                     _ => prop(&mut |w| w.bytes(value)),
                 }
@@ -670,6 +692,7 @@ pub fn build(
         disabled,
         display,
         keyboard,
+        sound,
         root_hash,
     })
 }

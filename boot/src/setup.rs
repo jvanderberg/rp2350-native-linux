@@ -11,7 +11,7 @@
 //! Keys: up/down choose a line, left/right change its value, Enter opens a
 //! line's list (board, CPU speed, PSRAM chip select, PSRAM past 8 MiB, flash
 //! and PSRAM clock, SD card pins, display, USB port), edits its text (system
-//! name, Wi-Fi pins and network, root password, HDMI pins, countdown) or
+//! name, Wi-Fi pins and network, root password, HDMI pins, I2S pins, countdown) or
 //! runs the action, Esc cancels, Ctrl-L draws the screen again.
 //!
 //! The screen takes the terminal's height (`terminal_lines`, asked when
@@ -44,7 +44,7 @@ use crate::config::{
     USB_CONSOLE, USB_KEYBOARD, WL_CLK, WL_DIO,
 };
 use crate::console::{self, Console};
-use crate::{boards, boot, flash, io, pins, sd, wifi};
+use crate::{boards, boot, flash, i2s, io, pins, sd, wifi};
 use glass::hstx::{ADAFRUIT_HSTX, DVI_SOCK, partner};
 use glass::mode::MODES;
 use rp235x_hal as hal;
@@ -87,19 +87,21 @@ enum Row {
     RootPw,
     Display,
     HdmiPins,
+    I2s,
     Usb,
     Countdown,
     Home,
     FindPsram,
     TestSd,
     TestRadio,
+    TestI2s,
     InitHome,
     SaveBoot,
     BootSaved,
     Defaults,
 }
 
-const ROWS: [Row; 27] = [
+const ROWS: [Row; 29] = [
     Row::Board,
     Row::Name,
     Row::Cpu,
@@ -117,12 +119,14 @@ const ROWS: [Row; 27] = [
     Row::RootPw,
     Row::Display,
     Row::HdmiPins,
+    Row::I2s,
     Row::Usb,
     Row::Countdown,
     Row::Home,
     Row::FindPsram,
     Row::TestSd,
     Row::TestRadio,
+    Row::TestI2s,
     Row::InitHome,
     Row::SaveBoot,
     Row::BootSaved,
@@ -438,6 +442,14 @@ fn value(st: &State, row: Row, l: &mut Line) {
                 let _ = write!(l, " (Adafruit HSTX FPC)");
             }
         }
+        Row::I2s => match c.i2s_pins() {
+            Some([lrc, bclk, din]) => {
+                let _ = write!(l, "LRC GP{}, BCLK GP{}, DIN GP{}", lrc, bclk, din);
+            }
+            None => {
+                let _ = l.write_str("off");
+            }
+        },
         Row::Usb => usb_text(l, c.usb),
         Row::Board => {
             let _ = l.write_str(c.board().name);
@@ -621,8 +633,8 @@ fn choose(c: &mut Config, row: Row, i: usize) {
     }
 }
 
-/// What else uses pin `p`: the PSRAM, the SD card, the radio or the display
-/// (leaving out the line being chosen).
+/// What else uses pin `p`: the PSRAM, the SD card, the radio, the display,
+/// I2S audio or a board power switch (leaving out the line being chosen).
 fn pin_user(c: &Config, p: u8, except: Row) -> Option<&'static str> {
     if except != Row::Display
         && c.display != 0
@@ -635,6 +647,12 @@ fn pin_user(c: &Config, p: u8, except: Row) -> Option<&'static str> {
     }
     if except != Row::Sd && c.sd.contains(&p) {
         return Some("SD card");
+    }
+    if except != Row::I2s && c.i2s_pins().is_some_and(|i2s| i2s.contains(&p)) {
+        return Some("I2S");
+    }
+    if let Some(&(_, n)) = c.board().power.iter().find(|&&(q, _)| q == p) {
+        return Some(n);
     }
     c.wifi.iter().position(|&q| q == p).map(|i| WIFI_LABELS[i])
 }
@@ -698,12 +716,14 @@ fn label(row: Row) -> &'static str {
         Row::RootPw => "Root password",
         Row::Display => "Display",
         Row::HdmiPins => "HDMI pins",
+        Row::I2s => "I2S audio",
         Row::Usb => "USB port (Linux)",
         Row::Countdown => "Setup countdown",
         Row::Home => "Home (/home)",
         Row::FindPsram => "Find and test the PSRAM",
         Row::TestSd => "Test the SD card",
         Row::TestRadio => "Test the Wi-Fi radio",
+        Row::TestI2s => "Test I2S audio (1000 Hz tone)",
         Row::InitHome => "Initialize /home (erases it)",
         Row::SaveBoot => "Save and boot",
         Row::BootSaved => "Boot the saved settings",
@@ -717,6 +737,7 @@ fn is_action(row: Row) -> bool {
         Row::FindPsram
             | Row::TestSd
             | Row::TestRadio
+            | Row::TestI2s
             | Row::InitHome
             | Row::SaveBoot
             | Row::BootSaved
@@ -1096,6 +1117,12 @@ fn start_edit(st: &mut State, row: Row) {
             let _ = write!(l, "{} {} {} {}", a, b, c, d);
             put(l.as_bytes())
         }
+        Row::I2s => {
+            if let Some([lrc, bclk, din]) = st.cfg.i2s_pins() {
+                let _ = write!(l, "{} {} {}", lrc, bclk, din);
+                put(l.as_bytes());
+            }
+        }
         Row::Sd => {
             let [a, b, c, d] = st.cfg.sd;
             let _ = write!(l, "{} {} {} {}", a, b, c, d);
@@ -1116,6 +1143,11 @@ fn start_edit(st: &mut State, row: Row) {
             st,
             format_args!("The + pins of CK, D0, D1, D2 (GP12-19, one per pair), then Enter."),
         );
+    } else if row == Row::I2s {
+        status(
+            st,
+            format_args!("LRC BCLK DIN, three pins (empty: off), then Enter."),
+        );
     } else if row == Row::RootPw {
         status(
             st,
@@ -1133,9 +1165,9 @@ fn start_edit(st: &mut State, row: Row) {
     }
 }
 
-/// Four pin numbers, as "4 5 6 7", "GP4, GP5, GP6, GP7" or the like.
-fn four_pins(text: &[u8]) -> Option<[u8; 4]> {
-    let mut pins = [0u8; 4];
+/// `N` pin numbers, as "4 5 6 7", "GP4, GP5, GP6, GP7" or the like.
+fn parse_pins<const N: usize>(text: &[u8]) -> Option<[u8; N]> {
+    let mut pins = [0u8; N];
     let mut n = 0;
     let words = core::str::from_utf8(text)
         .ok()?
@@ -1149,7 +1181,7 @@ fn four_pins(text: &[u8]) -> Option<[u8; 4]> {
         *pins.get_mut(n)? = w.parse::<u8>().ok()?;
         n += 1;
     }
-    (n == 4).then_some(pins)
+    (n == N).then_some(pins)
 }
 
 #[inline(never)]
@@ -1217,7 +1249,7 @@ fn finish_edit(st: &mut State) {
             c.wifi[i] = p;
         }
         Row::Sd => {
-            let Some(sd) = four_pins(text) else {
+            let Some(sd) = parse_pins::<4>(text) else {
                 status(
                     st,
                     format_args!("Four pins: MISO CS SCK MOSI, e.g. 6 9 7 8."),
@@ -1233,7 +1265,7 @@ fn finish_edit(st: &mut State) {
             }
         }
         Row::HdmiPins => {
-            let Some(pins) = four_pins(text) else {
+            let Some(pins) = parse_pins::<4>(text) else {
                 status(
                     st,
                     format_args!("Four pins: CK+ D0+ D1+ D2+, e.g. 14 12 18 16."),
@@ -1245,6 +1277,33 @@ fn finish_edit(st: &mut State) {
                 return;
             }
             c.hdmi = if pins == DVI_SOCK { [0; 4] } else { pins };
+        }
+        Row::I2s => {
+            if text.iter().all(|b| b.is_ascii_whitespace()) {
+                c.i2s = [0; 3];
+            } else {
+                let Some(pins) = parse_pins::<3>(text) else {
+                    status(
+                        st,
+                        format_args!("Three pins: LRC BCLK DIN, e.g. 20 21 22 (empty: off)."),
+                    );
+                    return;
+                };
+                let was = c.i2s;
+                c.i2s = pins;
+                if let Err(e) = c.check_i2s() {
+                    c.i2s = was;
+                    status(st, format_args!("{}.", e));
+                    return;
+                }
+                if let Some((p, u)) = pins
+                    .iter()
+                    .find_map(|&p| pin_user(c, p, Row::I2s).map(|u| (p, u)))
+                {
+                    status(st, format_args!("GP{} is in use: {}.", p, u));
+                    return;
+                }
+            }
         }
         Row::Countdown => match num().filter(|&n| n <= config::COUNTDOWN_MAX) {
             Some(n) => c.countdown = n,
@@ -1328,6 +1387,30 @@ fn sd_pins_ok(st: &mut State) -> bool {
         return false;
     }
     true
+}
+
+/// Whether the I2S audio pins can be tried: configured, valid on their own,
+/// and none another peripheral has.
+fn i2s_pins_ok(st: &mut State) -> Option<[u8; 3]> {
+    let Some(i2s) = st.cfg.i2s_pins() else {
+        status(
+            st,
+            format_args!("I2S audio is off: set LRC, BCLK and DIN on the I2S audio line first."),
+        );
+        return None;
+    };
+    if let Err(e) = st.cfg.check_i2s() {
+        status(st, format_args!("{}.", e));
+        return None;
+    }
+    if let Some((p, u)) = i2s
+        .iter()
+        .find_map(|&p| pin_user(&st.cfg, p, Row::I2s).map(|u| (p, u)))
+    {
+        status(st, format_args!("GP{} is in use: {}.", p, u));
+        return None;
+    }
+    Some(i2s)
 }
 
 #[inline(never)]
@@ -1504,6 +1587,28 @@ fn action(hw: &mut Hw, st: &mut State, row: Row) -> Option<Config> {
                     ),
                 );
             }
+        }
+        Row::TestI2s => {
+            let i2s = i2s_pins_ok(st)?;
+            st.cfg.board().power_up();
+            let [lrc, bclk, din] = i2s;
+            status(
+                st,
+                format_args!(
+                    "Playing 1000 Hz tone (LRC GP{}, BCLK GP{}, DIN GP{}) - any key stops.",
+                    lrc, bclk, din
+                ),
+            );
+            draw_status(st);
+            flush(hw);
+            console::ring_drain_input();
+            i2s::test_tone(hw.resets, hw.sys_hz, i2s, || {
+                poll(hw.con);
+                console::ring_getc().is_none()
+            });
+            wait_us(hw, 30_000);
+            console::ring_drain_input();
+            status(st, format_args!("1000 Hz test tone stopped."));
         }
         Row::InitHome => init_home(hw, st),
         Row::SaveBoot => return save(st),

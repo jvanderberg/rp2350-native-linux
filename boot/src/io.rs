@@ -106,6 +106,24 @@ pub const KBD_REPORT: u32 = 0;
 pub const KBD_GONE: u32 = 1;
 pub const KBD_MOUSE: u32 = 2;
 const _: () = assert!(KBD_RING + KBD_SLOTS as usize * KBD_SLOT <= FL_PAGE_BUF);
+
+// I2S sound engine (sound.rs; linux/drivers/rp2350/rp2350-sound.c):
+// Linux queues 16-byte commands [w0, w1, w2, w3] and rings BELL1_SND;
+// core 1 synthesizes OPL2 + 8 tone voices + 8 PCM channels to PIO2 I2S.
+pub const SND: usize = IO + 0x300;
+pub const SND_READY: usize = SND; // core 1: 1 when I2S engine is up
+pub const SND_RATE: usize = SND + 0x04; // core 1: output sample rate (Hz)
+pub const SND_HEAD: usize = SND + 0x08; // core 1: commands consumed
+pub const SND_TAIL: usize = SND + 0x0c; // Linux: commands queued
+pub const SND_ACTIVE: usize = SND + 0x10; // core 1: active channel/sequencer bitmask
+pub const SND_MASTER: usize = SND + 0x14; // Linux: master volume (0..255)
+pub const SND_MUSIC_POS: usize = SND + 0x18; // core 1: IMF byte offset
+pub const SND_UNDERRUNS: usize = SND + 0x1c; // core 1: DMA half-buffer slips
+pub const SND_RING: usize = SND + 0x20; // 8 slots x 16 bytes (0x320..0x3a0)
+pub const SND_SLOTS: u32 = 8;
+pub const SND_SLOT: usize = 16;
+const _: () = assert!(SND_RING + SND_SLOTS as usize * SND_SLOT <= IO + 0x400);
+
 pub const FL_STACK_TOP: usize = IO + 0x800;
 
 // core 1's counters (diagnostics; rp2350-net shows them as core1_stats)
@@ -155,6 +173,8 @@ pub const BELL1_NET: u32 = 1 << 0;
 #[allow(dead_code)]
 pub const BELL1_BLK: u32 = 1 << 1;
 pub const BELL1_PARK: u32 = 1 << 2;
+#[allow(dead_code)]
+pub const BELL1_SND: u32 = 1 << 3;
 
 const SIO: usize = 0xd000_0000;
 const DOORBELL_OUT_SET: usize = SIO + 0x180;

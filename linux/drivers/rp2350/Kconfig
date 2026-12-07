@@ -47,6 +47,14 @@ config RP2350_KBD
 	  runs it as a host (setup's "USB port: keyboards"), through hubs
 	  too.
 
+config RP2350_SOUND
+	bool "RP2350 I2S sound synthesizer and mixer (driven by core 1)"
+	depends on OF && HAS_IOMEM
+	help
+	  /dev/sound: 8 waveform voices, a 9-channel YM3812 (OPL2) FM synth
+	  with IMF/AdLib/PC-speaker sequencers, and an 8-channel resampling
+	  PCM mixer, rendered on core 1 and streamed out over PIO2 I2S.
+
 config RP2350_FLASH
 	bool "RP2350 flash regions as NOR MTD devices (/home)"
 	depends on OF && HAS_IOMEM && MTD

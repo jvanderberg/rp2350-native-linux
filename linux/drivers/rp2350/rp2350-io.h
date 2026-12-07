@@ -102,6 +102,20 @@
 #define RPIO_KBD_GONE		1
 #define RPIO_KBD_MOUSE		2
 
+/* I2S sound engine (0x300): core 1 runs OPL2 + 8 waveform voices + 8 PCM
+ * channels on PIO2 + DMA ch 6 (boot/src/sound.rs, rp2350-sound.c). */
+#define RPIO_SND_READY		0x300	/* core 1: 1 when I2S engine is up */
+#define RPIO_SND_RATE		0x304	/* core 1: output sample rate (Hz) */
+#define RPIO_SND_HEAD		0x308	/* core 1: commands consumed */
+#define RPIO_SND_TAIL		0x30c	/* Linux: commands queued */
+#define RPIO_SND_ACTIVE		0x310	/* core 1: active channels/sequencers */
+#define RPIO_SND_MASTER		0x314	/* Linux: master volume (0..255) */
+#define RPIO_SND_MUSIC_POS	0x318	/* core 1: IMF byte offset */
+#define RPIO_SND_UNDERRUNS	0x31c	/* core 1: DMA half-buffer slips */
+#define RPIO_SND_RING		0x320	/* 8 slots x 16 bytes (0x320..0x3a0) */
+#define RPIO_SND_SLOTS		8
+#define RPIO_SND_SLOT		16
+
 /* core 1's counters: passes, passes with USB / PIO0 / doorbell / tick
  * pending, the last failed join's status, gSPI timeouts, ... */
 #define RPIO_DBG		0x3800
@@ -154,6 +168,7 @@
 /* core 0 to core 1 */
 #define RPIO_BELL1_NET		BIT(0)
 #define RPIO_BELL1_BLK		BIT(1)
+#define RPIO_BELL1_SND		BIT(3)
 
 /* SIO doorbells (nommu: the physical address is the virtual one) */
 #define RP2350_SIO_DOORBELL_OUT_SET	((void __iomem *)0xd0000180)
