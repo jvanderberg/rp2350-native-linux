@@ -30,6 +30,9 @@
 		 * or "": none. The kernel takes it out of the tree and offers
 		 * it to root alone (linux/mach-rp2350/board.c) */
 		rp2350,root-hash = "";
+		/* I2S audio pins (LRC, BCLK, DIN), from the stub's setup,
+		 * or <0 0 0> when off (boot/src/fdt.rs) */
+		rp2350,i2s-pins = <0 0 0>;
 	};
 
 	/* PSRAM through the ATRANS5/6 windows (set up by the boot stub, which
@@ -158,6 +161,14 @@
 			compatible = "raspberrypi,rp2350-kbd";
 			reg = <0x20068000 0x4000>;
 			interrupts = <26>;
+			status = "disabled";
+		};
+
+		/* I2S audio synth & mixer on core 1 (PIO2 + DMA ch 6): enabled
+		 * by the boot stub when I2S pins are configured (rp2350-sound.c). */
+		sound@20068300 {
+			compatible = "raspberrypi,rp2350-sound";
+			reg = <0x20068000 0x4000>;
 			status = "disabled";
 		};
 

@@ -42,10 +42,12 @@ mod config;
 mod console;
 mod fdt;
 mod flash;
+mod i2s;
 mod io;
 mod pins;
 mod sd;
 mod setup;
+mod sound;
 mod usb_host;
 mod video;
 mod wifi;
@@ -115,6 +117,8 @@ struct Io {
     display: bool,
     /// The USB port takes keyboards once the boot messages are out.
     keyboard: bool,
+    /// The I2S audio synth & mixer on PIO2 + DMA ch 6 (`sound::SoundService`).
+    sound: Option<sound::SoundCfg>,
 }
 // SAFETY: built on core 0 before core 1 starts, then core 1's alone.
 unsafe impl Send for Io {}
@@ -128,6 +132,10 @@ fn core1_loop(io: Io, sys_hz: u32) -> ! {
     // the radio's service (and its driver future) stays in this frame
     let mut radio = wifi::RadioService::new(io.radio.run(), RADIO_BRING_UP_MS);
     let mut sd = io.sd;
+    let mut sound_buf = sound::DmaBuf::new();
+    let mut sound = io
+        .sound
+        .map(|cfg| sound::SoundService::start(&mut sound_buf, cfg, sys_hz));
     let started = io::now_us();
     // wake sources for wfi; nothing is taken (PRIMASK stays set), but for
     // the display's NMI, which PRIMASK doesn't mask
@@ -163,8 +171,17 @@ fn core1_loop(io: Io, sys_hz: u32) -> ! {
         if let Some(c) = con.as_mut() {
             c.poll();
         }
+        if let Some(s) = sound.as_mut() {
+            s.poll();
+        }
         radio.poll();
+        if let Some(s) = sound.as_mut() {
+            s.poll();
+        }
         sd.poll();
+        if let Some(s) = sound.as_mut() {
+            s.poll();
+        }
         if io.display {
             video::poll();
         }
@@ -177,7 +194,7 @@ fn core1_loop(io: Io, sys_hz: u32) -> ! {
             {
                 // the console's done: the port is a host from here
                 drop(con.take());
-                keyboard_loop(&mut radio, &mut sd);
+                keyboard_loop(&mut radio, &mut sd, &mut sound);
             }
         }
         sleep(io.display);
@@ -190,6 +207,7 @@ fn core1_loop(io: Io, sys_hz: u32) -> ! {
 fn keyboard_loop<F: core::future::Future<Output = ()>>(
     radio: &mut wifi::RadioService<F>,
     sd: &mut sd::SdService,
+    sound: &mut Option<sound::SoundService<'_>>,
 ) -> ! {
     let mut host = usbhost::Host::new();
     let mut keys = usb_host::IoKeys::new();
@@ -207,8 +225,17 @@ fn keyboard_loop<F: core::future::Future<Output = ()>>(
         wr(ICSR, ICSR_PENDSTCLR);
         usb_host::poll_once(run.as_mut());
         console::ring_keep_room();
+        if let Some(s) = sound.as_mut() {
+            s.poll();
+        }
         radio.poll();
+        if let Some(s) = sound.as_mut() {
+            s.poll();
+        }
         sd.poll();
+        if let Some(s) = sound.as_mut() {
+            s.poll();
+        }
         video::poll();
         sleep(true);
     }
@@ -653,6 +680,7 @@ fn boot_linux(r: Rest) -> ! {
     let want = fdt::Want {
         display: mode.is_some(),
         keyboard: cfg.usb == config::USB_KEYBOARD,
+        sound: cfg.i2s_pins().is_some(),
     };
     // PSRAM past the kernel's RAM: Linux's ATRANS high pool, if setup says so
     let high = if cfg.psram_high == config::PSRAM_HIGH_POOL {
@@ -666,6 +694,16 @@ fn boot_linux(r: Rest) -> ! {
         _ => false,
     };
     let keyboard = display && tree.keyboard;
+    let sound = match cfg.i2s_pins() {
+        Some(pins) if tree.sound => {
+            sound::reset_hw(resets);
+            Some(sound::SoundCfg {
+                pins,
+                psram_size: mem,
+            })
+        }
+        _ => None,
+    };
 
     let io = Io {
         con,
@@ -673,6 +711,7 @@ fn boot_linux(r: Rest) -> ! {
         sd,
         display,
         keyboard,
+        sound,
     };
     let mut mc = hal::multicore::Multicore::new(&mut psm, &mut ppb, &mut fifo);
     mc.cores()[1]
@@ -717,6 +756,22 @@ fn boot_linux(r: Rest) -> ! {
         } else {
             say(format_args!(
                 "nativeboot: HDMI off: no room in SRAM for it (or no display node in the tree)\n"
+            ));
+        }
+    }
+    if let Some([lrc, bclk, din]) = cfg.i2s_pins() {
+        if tree.sound {
+            say(format_args!(
+                "nativeboot: I2S audio (PIO2): LRC GP{}, BCLK GP{}, DIN GP{}, {} Hz (/dev/sound)\n",
+                lrc,
+                bclk,
+                din,
+                i2s::SAMPLE_HZ
+            ));
+        } else {
+            say(format_args!(
+                "nativeboot: I2S audio off: LRC GP{}, BCLK GP{}, DIN GP{} (DTB has no sound node)\n",
+                lrc, bclk, din
             ));
         }
     }

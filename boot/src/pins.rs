@@ -25,6 +25,7 @@ const SYSINFO_PACKAGE_SEL: usize = 0x4000_0004;
 pub const FUNC_SPI: u32 = 1;
 pub const FUNC_SIO: u32 = 5;
 pub const FUNC_PIO0: u32 = 6;
+pub const FUNC_PIO2: u32 = 8;
 pub const FUNC_XIP_CS1: u32 = 9;
 pub const FUNC_NULL: u32 = 0x1f;
 

@@ -27,7 +27,8 @@
 //! | 136 | system name length (0: `NAME_DEFAULT`), 0, 0, 0 |
 //! | 140 | system name (32 bytes): Linux's hostname |
 //! | 172 | root's password: its SHA-256-crypt hash, `rootpw::HASH_LEN` (63) bytes; all zero: none |
-//! | 235 | reserved for options to come, zero (covered by the CRC) |
+//! | 236 | I2S audio: LRC, BCLK, DIN (all 0: off) |
+//! | 239 | reserved for options to come, zero (covered by the CRC) |
 //! | 1024 | not used |
 //!
 //! The sector as tools/wifi.sh left it (magic "WIFI", the network only) is
@@ -89,6 +90,8 @@ pub struct Config {
     /// Root's password, as /etc/shadow has it (`rootpw::hash`); all zero:
     /// none, so logins ask for none.
     pub root: [u8; rootpw::HASH_LEN],
+    /// I2S audio (MAX98357A): LRC, BCLK, DIN; all zero: off.
+    pub i2s: [u8; 3],
 }
 
 /// The system name when none is set.
@@ -96,6 +99,8 @@ pub const NAME_DEFAULT: &[u8] = b"rp2350";
 pub const NAME_MAX: usize = 32;
 /// Where root's password hash is in the sector.
 const ROOT: usize = 172;
+/// Where the I2S audio pins (LRC, BCLK, DIN) are in the sector.
+const I2S: usize = 236;
 
 /// Whether `n` can be a system name: a hostname label (RFC 1123), 1 to
 /// `NAME_MAX` letters, digits and hyphens, no hyphen first or last.
@@ -150,6 +155,12 @@ pub fn sd_spi(sd: [u8; 4]) -> Option<u8> {
     .then(|| pins::spi_block(sck))
 }
 
+/// The 32-GPIO PIO window (GPIOBASE) for I2S pins: GP0-31 (0), or GP16-47
+/// (16) when one of the pins is past GP31.
+pub fn i2s_pio_base(i2s: [u8; 3]) -> u8 {
+    if i2s.iter().any(|&p| p >= 32) { 16 } else { 0 }
+}
+
 /// Why there is no config in flash.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Missing {
@@ -184,6 +195,7 @@ impl Config {
         name: [0; NAME_MAX],
         name_len: 0,
         root: [0; rootpw::HASH_LEN],
+        i2s: [0; 3],
     };
 
     /// The most the flash and PSRAM clock may be (`board::qmi_clkdiv`).
@@ -252,6 +264,11 @@ impl Config {
         }
     }
 
+    /// The I2S audio pins (`[LRC, BCLK, DIN]`), if I2S is enabled.
+    pub fn i2s_pins(&self) -> Option<[u8; 3]> {
+        (self.i2s != [0; 3]).then_some(self.i2s)
+    }
+
     /// The system name (Linux's hostname).
     pub fn name(&self) -> &[u8] {
         match usize::from(self.name_len).min(NAME_MAX) {
@@ -310,6 +327,7 @@ impl Config {
             name: [0; NAME_MAX],
             name_len: b(136),
             root: [0; rootpw::HASH_LEN],
+            i2s: [b(I2S), b(I2S + 1), b(I2S + 2)],
         };
         for i in 0..rootpw::HASH_LEN {
             c.root[i] = b(ROOT + i);
@@ -379,6 +397,7 @@ impl Config {
         out[136] = self.name_len;
         out[140..140 + NAME_MAX].copy_from_slice(&self.name);
         out[ROOT..ROOT + rootpw::HASH_LEN].copy_from_slice(&self.root);
+        out[I2S..I2S + 3].copy_from_slice(&self.i2s);
         let crc = crc32(out[12..LEN].iter().copied());
         out[8..12].copy_from_slice(&crc.to_le_bytes());
     }
@@ -410,6 +429,7 @@ impl Config {
         }
         self.check_sd()?;
         self.check_pio0()?;
+        self.check_i2s()?;
         if usize::from(self.name_len) > NAME_MAX || !name_ok(self.name()) {
             return Err("a system name is 1 to 32 letters, digits and hyphens");
         }
@@ -449,6 +469,25 @@ impl Config {
         }
         if !(SD_SAFE..=SD_SUPER).contains(&self.sd_clock) {
             return Err("unknown SD card clock");
+        }
+        Ok(())
+    }
+
+    /// The I2S audio pins on their own: off (all zero), or three distinct pins
+    /// the chip has within one 32-GPIO PIO window (GP0-31 or GP16-47).
+    pub fn check_i2s(&self) -> Result<(), &'static str> {
+        let Some(i2s) = self.i2s_pins() else {
+            return Ok(());
+        };
+        if !i2s.iter().all(|&p| pins::exists(p)) {
+            return Err("an I2S pin this chip doesn't have");
+        }
+        if i2s.iter().enumerate().any(|(i, p)| i2s[..i].contains(p)) {
+            return Err("an I2S pin is used twice");
+        }
+        let base = i2s_pio_base(i2s);
+        if i2s.iter().any(|&p| p < base) {
+            return Err("I2S LRC, BCLK and DIN must all be in GP0-31 or all in GP16-47");
         }
         Ok(())
     }
@@ -536,6 +575,11 @@ impl Config {
                 l.push(glass::hstx::partner(p), nn);
             }
         }
+        if let Some(i2s) = self.i2s_pins() {
+            for (p, n) in i2s.iter().zip(["I2S_LRC", "I2S_BCLK", "I2S_DIN"]) {
+                l.push(*p, n);
+            }
+        }
         l
     }
 }
@@ -543,13 +587,13 @@ impl Config {
 /// A short fixed list of (pin, name), without an allocator.
 pub mod heapless_pins {
     pub struct List {
-        items: [(u8, &'static str); 20],
+        items: [(u8, &'static str); 24],
         len: usize,
     }
     impl List {
         pub const fn new() -> Self {
             List {
-                items: [(0, ""); 20],
+                items: [(0, ""); 24],
                 len: 0,
             }
         }

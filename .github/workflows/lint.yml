@@ -69,7 +69,7 @@ jobs:
             run: |
               cargo clippy --locked --workspace -- -D warnings
               cargo clippy --locked --workspace --no-default-features -- -D warnings
-              cargo clippy --locked -p sdcard -p glass -p usbhost -p rootpw --all-targets --target "$HOST" -- -D warnings
+              cargo clippy --locked -p sdcard -p glass -p usbhost -p rootpw -p synth --all-targets --target "$HOST" -- -D warnings
           # thumbv7m-none-eabi (.cargo/config.toml)
           - name: claude-remote
             os: ubuntu-24.04
