@@ -27,7 +27,8 @@
  *   0x030 cursor column | row << 16
  *   0x034 cursor first line | last line << 8 | shown << 16
  *   0x038 a mode change: its number (the last done + 1) << 16 | the mode
- *   0x03c the framebuffer's format: depth (2 or 4) | 320x200 << 8 (else 640x480)
+ *   0x03c the framebuffer's format: depth (2 or 4; 8 at 320x200 only) |
+ *         320x200 << 8 (else 640x480)
  *   0x040 the framebuffer to show: its offset from RP_GLASS_FB (0 the
  *         first; two small ones can be flipped between), taken as a frame
  *         starts
@@ -41,7 +42,8 @@
  *         clears this (0: none)
  *   0x098 the copy's state | frame count & 0xff << 8 | the rows core 1
  *         has read of that frame's picture << 16 (core 1, for checks)
- *   0x0a0 the framebuffer's palette: 16 RGB565 u16s (2 bits: the first 4)
+ *   0x0a0 the framebuffer's palette: 16 RGB565 u16s (2 bits: the first 4;
+ *         8 bits: at 0x25700)
  *   0x100 the grid: 8192 u16 cells, row by row: the glyph in 7:0, its
  *         colour pair in 15:8
  *   0x4100 the font: 256 glyphs of 32 u16 rows, the leftmost pixel in
@@ -50,8 +52,11 @@
  *         RGB565. The console's are VGA's attributes (pair a: colour a & 15
  *         on colour a >> 4), so a VT screen buffer's cells go in as they are.
  *   0x100 or the framebuffer, row by row, a byte's leftmost pixel in its
- *         top bits: 640x480 (rows of 320 or 160 bytes) or 320x200 (160 or
- *         80), shown 640 wide in the middle of the mode, 320x200 doubled.
+ *         top bits: 640x480 (rows of 320 or 160 bytes) or 320x200 (320,
+ *         160 or 80), shown 640 wide in the middle of the mode, 320x200
+ *         doubled.
+ *   0x25700 with 8-bit pixels, their palette: 256 RGB565 u16s, after two
+ *         320x200 framebuffers (core 1 RP_GLASS_FEATURE_DEPTH8)
  *   0x25900 the pointer's picture: 16 u32 rows of 16 2-bit pixels, the
  *         leftmost in bits 31:30: 0 none, 1 or 2 (3) its colour
  */
@@ -89,10 +94,12 @@
 #define RP_GLASS_MODES_OFF	0x050
 #define RP_GLASS_MODES_MAX	8
 #define RP_GLASS_PALETTE_OFF	0x0a0
+#define RP_GLASS_PALETTE8	0x25700	/* 8-bit pixels' palette: 256 u16s */
 #define RP_GLASS_FEATURES_OFF	0x018
 #define  RP_GLASS_FEATURE_FLIP	BIT(0)
 #define  RP_GLASS_FEATURE_POINTER BIT(1)
 #define  RP_GLASS_FEATURE_COPY	BIT(2)
+#define  RP_GLASS_FEATURE_DEPTH8	BIT(3)
 #define RP_GLASS_COPY_OFF	0x094
 #define RP_GLASS_COPY_STATUS_OFF 0x098
 #define RP_GLASS_SHOWN_AT_OFF	0x01c

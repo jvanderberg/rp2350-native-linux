@@ -2,7 +2,7 @@
 
 Programs for the board: terminal games and demos, X11 programs, a telnet
 BBS, a Midnight Commander lookalike, a terminal multiplexer, a terminal in
-an X11 window, a web browser, Wolfenstein 3D, a WS2812 LED driver, ZIP
+an X11 window, a web browser, Wolfenstein 3D, Doom, a WS2812 LED driver, ZIP
 archive tools, and MMBasic.
 
 The extras are available in the separate release bundle. You can also
@@ -27,6 +27,7 @@ those programs build with the cross tcc.
 | [`rust/`](rust/README.md) | Rust ports of `mc`, `pulse`, `stackfall` and `xasteroids`, compiled on the board by [tinyrust](../tinyrust/README.md) (in the release bundle, prebuilt, with tinyrust in `tinyrust/`) | `mc/mc` and the others; each `build.sh` rebuilds, see its README |
 | [`bbs/`](bbs/) | A telnet BBS with a MUD | `./bbsctl start` |
 | [`wolf3d/`](wolf3d/README.md) | Wolfenstein 3D in an X11 window | see its README |
+| [`doom/`](doom/README.md) | Doom on the HDMI display, in 256 colours | see its README |
 | [`xweb/`](xweb/README.md) | A small HTTP/HTTPS web browser in an X11 window (Rust, cross-built on the host) | Prebuilt in the release bundle: `./xweb` |
 | [`ws2812/`](ws2812/) | WS2812 LEDs driven by PIO | `./build.sh`, see below |
 | [`mmbasic/`](mmbasic/README.md) | MMBasic, the PicoMite's BASIC, with graphics in an X11 window, and sample programs | Prebuilt in the release bundle: `./mmbasic` |
@@ -119,7 +120,8 @@ enlarges, and `x11.h` sends its text, curves and cursors to suit.
 | File | What it is | Used by |
 |---|---|---|
 | `ansi.h` | Raw keys, the alternate screen and a frame buffer for ANSI terminals | games, maze, pulse |
-| `x11.h` | A small X11 client that speaks the protocol over a socket, with no Xlib: shapes, images, canvases and core fonts, and through RENDER TrueType text, smooth shapes, translucency and cursors; the clipboard | the X11 programs |
+| `x11.h` | A small X11 client that speaks the protocol over a socket, with no Xlib: shapes, images (also a byte a pixel through a palette), canvases and core fonts, and through RENDER TrueType text, smooth shapes, translucency and cursors; the clipboard; LZ4-compressed requests to crystalX | the X11 programs |
+| `lz4.c`, `lz4.h` | LZ4 1.10.0 by Yann Collet (BSD 2-clause, see their headers), for `x11.h`'s `X11_LZ4` | doom |
 | `vt/` | The terminal emulator: `vt.c`, scrollback (`sb.c`, `lz.c`), `vtutil.c`, and `vtpane.h`, a terminal in part of an X11 window | tm, xterm, xmc |
 
 ## bbs
@@ -167,6 +169,10 @@ Everything here is under the repository's MIT license, except:
 - `wolf3d/` is a port of Wolf4SDL, under the GNU GPL version 2 (see its
   `PROVENANCE` and `LICENSE-GPL-2.0`); its own additions, `xwolf.c`,
   `SDL.h` and the scripts, are MIT. The game data is not included.
+- `doom/` is a port of doomgeneric, under the GNU GPL version 2 (see its
+  `PROVENANCE` and `LICENSE-GPL-2.0`); its own additions, `i_glass.c`,
+  `i_x11.c`, `i_x11.h`, `i_rpsound.c`, `mus_opl.c`, `mus_opl.h` and the
+  scripts, are MIT. The game data is not included.
 - `ws2812/ws2812.pio` comes from the pico-examples (Copyright (c) 2020
   Raspberry Pi (Trading) Ltd., BSD-3-Clause).
 - `vim/` includes upstream Vim under the Vim license and an ncurses header

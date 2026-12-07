@@ -1,0 +1,36 @@
+doomgeneric, https://github.com/ozkl/doomgeneric
+Commit e257a09527062bfb986b6e5e0780839b6cbd5b71 (2026-10-11).
+
+  doomgeneric by ozkl: Chocolate Doom (Simon Howard and others), by way of
+  fbDOOM, with its platform code cut down to a few functions.
+  Original Doom by id Software.
+
+License: the GNU GPL version 2 (LICENSE-GPL-2.0 is upstream's LICENSE,
+unchanged).
+
+Taken: the engine's sources in doomgeneric/, as its Makefile.linuxvt
+builds them (am_map.c to z_zone.c, mus2mid.c, w_file_stdc.c), with their
+headers. Files not listed below are unchanged.
+
+Left out: the platform files (doomgeneric_*.c), i_video.c, i_input.c and
+doomgeneric.c (i_glass.c replaces them), the SDL and Allegro sound and
+music modules (i_sdl*.c, i_allegro*.c), the project files and Makefiles,
+and three headers nothing includes (d_textur.h, doom.h, net_packet.h).
+
+Changed (each says how at the top):
+- am_map.c, f_wipe.c: draw in I_VideoBuffer itself instead of a copy of
+  the pointer, since the screen moves at every frame.
+- i_sound.c: no SDL_mixer header.
+- m_config.c: the default config directory is "./", not ".", which
+  joined with "default.cfg" made a hidden ".default.cfg" (and the
+  savegame directory joins it without another separator).
+- i_system.c: the zone's size in KiB, 1.5 MiB by default, for the board's
+  4 MiB processes.
+
+Added (MIT): i_glass.c (the screen, keyboard, mouse and clock on the HDMI
+display, through ../lib/glass.h), i_x11.c and i_x11.h (the same in an X
+window, through ../lib/x11.h), i_rpsound.c (sound effects and music
+through /dev/sound, ../lib/rp2350-sound.h), mus_opl.c and mus_opl.h (MUS
+music to OPL2 register writes), build.sh, fetch-shareware.sh.
+
+Game data is not included: fetch-shareware.sh downloads the shareware.

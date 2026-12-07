@@ -28,7 +28,9 @@ PIO=/out/pins-root/usr/lib/atrans
 W=/work/extras-gcc
 rm -rf $W
 mkdir -p $W/tmp
-tar -C /native --exclude=extras/xweb/target --exclude=extras/xweb/shots -cf - extras |
+# the games' data (fetch-shareware.sh) isn't ours to ship
+tar -C /native --exclude=extras/xweb/target --exclude=extras/xweb/shots \
+	--exclude=extras/wolf3d/data --exclude=extras/doom/data -cf - extras |
 	tar -C $W -xf -
 chmod -R u+w $W/extras
 export PATH=$A:/work/pins-host:$PATH TMPDIR=$W/tmp
@@ -41,6 +43,7 @@ CC=atrans-gcc CFLAGS="-Os" sh vim/build.sh
 rm -f vim/vim.bin
 # wolf3d defines its own bool and false, which C23 (gcc 15's default) has
 CC="atrans-gcc -O2 -std=gnu17" sh wolf3d/build.sh
+CC="atrans-gcc -O2 -std=gnu17" sh doom/build.sh
 CC="atrans-gcc -O2 -Wall -I$PIO/include -L$PIO/lib" sh ws2812/build.sh
 # MMBasic, from a copy of the submodule (its build writes beside its
 # sources, and /native is read-only), with its sample programs

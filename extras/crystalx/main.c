@@ -205,8 +205,10 @@ int main(int argc, char **argv)
 
         for (i = 0; i < MAX_WS; i++) {
             struct ws_session *s = g_ws[i];
+            short in;
             if (!s)
                 continue;
+            in = buf_avail(&s->out) < WS_HIGH_WATER ? POLLIN : 0;
             pfds[nfds].fd = s->fd;
             pfds[nfds].events = (short)(POLLIN | (buf_avail(&s->out) > 0 ? POLLOUT : 0));
             pfds[nfds].revents = 0;
@@ -220,7 +222,7 @@ int main(int argc, char **argv)
                     continue;
                 if (t->ptm_fd >= 0) {
                     pfds[nfds].fd = t->ptm_fd;
-                    pfds[nfds].events = (short)(POLLIN | (buf_avail(&t->pty_out) > 0 ? POLLOUT : 0));
+                    pfds[nfds].events = (short)(in | (buf_avail(&t->pty_out) > 0 ? POLLOUT : 0));
                     pfds[nfds].revents = 0;
                     tags[nfds].kind = FD_PTY;
                     tags[nfds].a = i;
@@ -243,7 +245,7 @@ int main(int argc, char **argv)
                 if (!x->active || x->fd < 0)
                     continue;
                 pfds[nfds].fd = x->fd;
-                pfds[nfds].events = (short)(POLLIN | (buf_avail(&x->out) > 0 ? POLLOUT : 0));
+                pfds[nfds].events = (short)(in | (buf_avail(&x->out) > 0 ? POLLOUT : 0));
                 pfds[nfds].revents = 0;
                 tags[nfds].kind = FD_X_CONN;
                 tags[nfds].a = i;
@@ -334,7 +336,10 @@ int main(int argc, char **argv)
                         break;
                     }
                 }
-                if (rev & (POLLIN | POLLHUP | POLLERR)) {
+                /* (poll's POLLIN is off above WS_HIGH_WATER, but other
+                 * reads in the same pass can have passed it) */
+                if ((rev & (POLLHUP | POLLERR)) ||
+                    ((rev & POLLIN) && buf_avail(&s->out) < WS_HIGH_WATER)) {
                     uint8_t tmp[IO_CHUNK];
                     ssize_t r = read(t->ptm_fd, tmp, sizeof tmp);
                     if (r > 0) {
@@ -371,7 +376,8 @@ int main(int argc, char **argv)
                         break;
                     }
                 }
-                if (rev & (POLLIN | POLLHUP | POLLERR)) {
+                if ((rev & (POLLHUP | POLLERR)) ||
+                    ((rev & POLLIN) && buf_avail(&s->out) < WS_HIGH_WATER)) {
                     uint8_t tmp[IO_CHUNK];
                     ssize_t r = read(x->fd, tmp, sizeof tmp);
                     if (r > 0) {
