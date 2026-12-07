@@ -178,7 +178,8 @@ struct rp_snd_stream_write {
 #define RP_SND_STREAM_VOL	3	/* set vol_l / vol_r */
 #define RP_SND_STREAM_EOF	4	/* end of input; drain remaining frames.
 					 * Subsequent STREAM_WRITE returns
-					 * -EPIPE until a new STREAM_START. */
+					 * -EPIPE while EOF is latched (until
+					 * STOP/RESET or a new STREAM_START). */
 #define RP_SND_STREAM_STATUS	5	/* query space / queued / active */
 
 struct rp_snd_stream_ctl {

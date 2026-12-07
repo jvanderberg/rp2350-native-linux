@@ -904,8 +904,10 @@ static long rpsnd_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 					 (u32)c.vol_l | ((u32)c.vol_r << 8), 0, 0);
 			break;
 		case RP_SND_STREAM_EOF:
-			if (s->stream_state == RPSND_STREAM_EOF)
+			if (s->stream_state == RPSND_STREAM_EOF) {
+				ret = rpsnd_sync(s);
 				break;
+			}
 			if (s->stream_state != RPSND_STREAM_ACTIVE) {
 				ret = (s->stream_state == RPSND_STREAM_UNCERTAIN) ? -EIO : -EINVAL;
 				break;

@@ -212,6 +212,7 @@ pub struct PcmStream {
     vol_l: u8,
     vol_r: u8,
     drain_samples: u16,
+    prefill_frames: u32,
 }
 
 impl Default for PcmStream {
@@ -237,6 +238,7 @@ impl PcmStream {
             vol_l: 0,
             vol_r: 0,
             drain_samples: 0,
+            prefill_frames: 1,
         }
     }
 
@@ -262,8 +264,16 @@ impl PcmStream {
     }
 
     #[inline]
+    fn ready_to_play(&self) -> bool {
+        self.ever_played || self.eof || self.avail() >= self.prefill_frames
+    }
+
+    #[inline]
     pub fn is_audible(&self) -> bool {
-        self.active && !self.paused && (self.avail() > 0 || (self.eof && self.drain_samples > 0))
+        self.active
+            && !self.paused
+            && self.ready_to_play()
+            && (self.avail() > 0 || (self.eof && self.drain_samples > 0))
     }
 
     pub fn stop(&mut self) {
@@ -279,6 +289,7 @@ impl PcmStream {
         self.frac_fp = 0;
         self.step_fp = 0;
         self.drain_samples = 0;
+        self.prefill_frames = 1;
     }
 
     pub fn start(&mut self, addr: u32, cap_frames: u32, rate_hz: u16, vol_l: u8, vol_r: u8) {
@@ -308,6 +319,11 @@ impl PcmStream {
         self.eof = false;
         self.ever_played = false;
         self.drain_samples = 0;
+        // Wait until at least 2 DMA halves (512 output frames at 32 kHz) of
+        // source audio are buffered before waking DMA, so startup never
+        // underruns on a small initial write (EOF bypasses this for short clips).
+        let startup_frames = (512u64 * rate_hz as u64).div_ceil(SAMPLE_HZ as u64) as u32;
+        self.prefill_frames = startup_frames.min(cap_frames).max(1);
         self.active = true;
     }
 
@@ -359,7 +375,7 @@ impl PcmStream {
     /// growing `.core1_text` in SRAM.
     #[inline(never)]
     pub fn sample(&mut self, read_u8: &impl Fn(u32) -> u8) -> (i32, i32) {
-        if !self.active || self.paused {
+        if !self.active || self.paused || !self.ready_to_play() {
             return (0, 0);
         }
         let avail = self.avail();

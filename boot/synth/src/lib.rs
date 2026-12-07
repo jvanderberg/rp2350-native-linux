@@ -1089,8 +1089,8 @@ mod tests {
         assert_ne!(s.active_mask() & (1 << 11), 0);
         assert!(!s.is_audible()); // nothing written yet
 
-        // Write 12 frames and render 8 -> rd advances to 8
-        s.set_stream_wr(12);
+        // Prefill ring (16 frames) and render 8 -> rd advances to 8
+        s.set_stream_wr(16);
         assert!(s.is_audible());
         let mut out = [0u32; 8];
         s.render(&mut out, &reader);
@@ -1105,7 +1105,7 @@ mod tests {
         s.render(&mut out, &reader);
         assert_eq!(s.stream_rd(), 8);
 
-        // Resume and push 12 more frames across ring wrap (wr = 24)
+        // Resume and push 8 more frames across ring wrap (wr = 24)
         s.exec(CMD_PCM_STREAM as u32 | (3 << 8), 0, 0, 0, &reader);
         s.set_stream_wr(24);
         let mut out16 = [0u32; 16];
@@ -1125,6 +1125,73 @@ mod tests {
         let mut fifo_tail = [0u32; 16];
         s.render(&mut fifo_tail, &reader);
         assert_eq!(s.active_mask() & (1 << 11), 0);
+    }
+
+    #[test]
+    fn pcm_stream_startup_prefill_and_short_eof() {
+        let mut s = Synth::new();
+        s.master_vol = 255;
+        let base = 0x1140_8400u32;
+        // Alternating +/-12288 stereo square wave (avoids Synth's DC blocker)
+        let reader = |addr: u32| -> u8 {
+            let off = addr - base;
+            let frame = off >> 2;
+            let val: i16 = if (frame & 8) == 0 { 12288 } else { -12288 };
+            let bytes = val.to_le_bytes();
+            bytes[(off & 1) as usize]
+        };
+
+        s.exec(
+            CMD_PCM_STREAM as u32 | (1 << 8),
+            base,
+            1024,
+            48000 | (255 << 16) | (255 << 24),
+            &reader,
+        );
+        // 48 kHz startup needs ceil(512 * 48000 / 32000) = 768 source frames
+        s.set_stream_wr(256);
+        assert!(
+            !s.is_audible(),
+            "256 frames at 48 kHz must wait for prefill"
+        );
+        let mut out = [0u32; 64];
+        s.render(&mut out, &reader);
+        assert_eq!(s.stream_rd(), 0);
+
+        s.set_stream_wr(767);
+        assert!(!s.is_audible(), "767 frames still below 768 prefill");
+
+        s.set_stream_wr(768);
+        assert!(s.is_audible(), "768 frames reaches 2-DMA-half prefill");
+        let mut startup = [0u32; 512];
+        s.render(&mut startup, &reader);
+        assert_eq!(s.stream_rd(), 768);
+        // Tail of the 512-sample startup fill still carries strong signal (no underrun)
+        let (last_l, last_r) = unpack(startup[511]);
+        assert!(
+            last_l.abs() > 2000 && last_r.abs() > 2000,
+            "startup underrun at sample 511: ({last_l}, {last_r})"
+        );
+
+        // Short clip (< prefill) bypasses prefill once EOF arrives
+        s.reset();
+        s.exec(
+            CMD_PCM_STREAM as u32 | (1 << 8),
+            base,
+            1024,
+            48000 | (255 << 16) | (255 << 24),
+            &reader,
+        );
+        s.set_stream_wr(16);
+        assert!(!s.is_audible());
+        s.exec(CMD_PCM_STREAM as u32 | (5 << 8), 16, 0, 0, &reader);
+        assert!(
+            s.is_audible(),
+            "EOF must bypass startup prefill for short clips"
+        );
+        let mut short_out = [0u32; 16];
+        s.render(&mut short_out, &reader);
+        assert_eq!(s.stream_rd(), 16);
     }
 
     #[test]
@@ -1270,7 +1337,7 @@ mod tests {
             44100 | (255 << 16) | (255 << 24),
             &reader,
         );
-        s.set_stream_wr(40);
+        s.exec(CMD_PCM_STREAM as u32 | (5 << 8), 40, 0, 0, &reader);
         let mut out = [0u32; 32];
         s.render(&mut out, &reader);
         assert_eq!(s.stream_rd(), 40);
