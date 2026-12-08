@@ -32,8 +32,8 @@ const CTRL_SM0_EN: u32 = 1 << 0;
 const CTRL_SM0_RESTART: u32 = 1 << 4;
 const CTRL_SM0_CLKDIV_RESTART: u32 = 1 << 8;
 
-/// DMA channel 6 (0-1 display, 2 radio, 3-4 SD card, 5 display stream,
-/// 12-15 Linux).
+/// DMA channel 6 (0-1 display, 2 radio, 3-4 SD card, 5 display stream, 7 the
+/// kernel's display copy (rp2350-glass.c), 12-15 Linux's PIO).
 const DMA_CH: usize = 6;
 const DMA: usize = 0x5000_0000;
 const CH_BASE: usize = DMA + 0x40 * DMA_CH;

@@ -61,7 +61,12 @@ window of the kernel's: ATRANS4 and ATRANS7 map blocks there like any other
 | 0x12…, 0x13…, 0x17…, 0x1f… (bit 25 set) | bus error |
 
 0x1d000000 is the one untranslated alias, and the kernel uses it to reach a
-block that isn't in the window (fork, swap, remote reads). The other
+block that isn't in the window (fork, swap, remote reads). Not for the XIP
+block's streaming FIFO, though: `STREAM_ADDR` drops the alias bits and
+translates every address. Streaming from 0x1d800000 gives what 0x15800000
+shows through ATRANS6, measured over SWD. So the stream reaches only the
+kernel's RAM, and a block in the high pool past it has to be moved there
+before it is streamed (`atrans_pool_lower`, for the glass display's copy). The other
 translated windows (0x11400000–0x11ffffff) reach other PSRAM. User mode is
 fenced off from all of them by the MPU.
 

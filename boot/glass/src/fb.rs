@@ -3,11 +3,11 @@
 //!
 //! - **Formats.** 640x480 or 320x200 pixels, of 4 bits (16 colours) or 2
 //!   (4), from a palette of 16 RGB565 colours (`area::PALETTE_OFF`; 2-bit
-//!   pixels use its first four); or 320x200 of 8 bits, from a palette of
-//!   256 (`area::PALETTE8`). Rows are `Format::stride` bytes, from
+//!   pixels use its first four); or 320x200 or 320x240 of 8 bits, from a
+//!   palette of 256 (`area::PALETTE8`). Rows are `Format::stride` bytes, from
 //!   `area::FB`; a byte's leftmost pixel is in its top bits.
 //! - **On the screen.** 640 pixels wide, in the middle of the mode's
-//!   width; 320x200 is doubled both ways, to 640x400. Lines above and below
+//!   width; 320 wide is doubled both ways, to 640x400 or 640x480. Lines above and below
 //!   are black. So 320x200 in 640x480 never changes the signal.
 //! - **Lines.** The DMA list (`build_active`) sends the borders as copies
 //!   of one black line (`black_line`, through a read ring) and the picture
@@ -49,27 +49,33 @@ pub const BLACK_WORDS: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Format {
-    /// Bits a pixel: 2, 4 or 8 (8 only at 320x200).
+    /// Bits a pixel: 2, 4 or 8 (8 only at 320 wide).
     pub depth: u8,
-    /// 320x200, doubled; else 640x480.
+    /// 320x200 (or 320x240, `tall`), doubled; else 640x480.
     pub small: bool,
+    /// 320x240: only with `small` and 8-bit pixels (`area::FEATURE_TALL8`).
+    pub tall: bool,
 }
 
 impl Format {
-    /// From `area::FB_FORMAT_OFF`: depth | small << 8, nothing else.
+    /// From `area::FB_FORMAT_OFF`: depth | small << 8 | tall << 9, nothing
+    /// else.
     #[inline(always)]
     pub const fn from_word(w: u32) -> Option<Format> {
         let depth = (w & 0xff) as u8;
-        if w & !0x1ff != 0 || !matches!((depth, w & 0x100 != 0), (2 | 4, _) | (8, true)) {
+        let (small, tall) = (w & 0x100 != 0, w & 0x200 != 0);
+        if w & !0x3ff != 0
+            || !matches!(
+                (depth, small, tall),
+                (2 | 4, _, false) | (8, true, false) | (8, true, true)
+            )
+        {
             return None;
         }
-        Some(Format {
-            depth,
-            small: w & 0x100 != 0,
-        })
+        Some(Format { depth, small, tall })
     }
     pub const fn word(self) -> u32 {
-        self.depth as u32 | (self.small as u32) << 8
+        self.depth as u32 | (self.small as u32) << 8 | (self.tall as u32) << 9
     }
     #[inline(always)]
     pub const fn width(self) -> usize {
@@ -77,7 +83,11 @@ impl Format {
     }
     #[inline(always)]
     pub const fn height(self) -> usize {
-        if self.small { 200 } else { 480 }
+        match (self.small, self.tall) {
+            (false, _) => 480,
+            (true, false) => 200,
+            (true, true) => 240,
+        }
     }
     /// How many times each pixel and row is shown.
     #[inline(always)]
@@ -454,26 +464,36 @@ mod tests {
     use std::vec;
     use std::vec::Vec;
 
-    const FORMATS: [Format; 5] = [
+    const FORMATS: [Format; 6] = [
         Format {
             depth: 4,
             small: false,
+            tall: false,
         },
         Format {
             depth: 2,
             small: false,
+            tall: false,
         },
         Format {
             depth: 4,
             small: true,
+            tall: false,
         },
         Format {
             depth: 2,
             small: true,
+            tall: false,
         },
         Format {
             depth: 8,
             small: true,
+            tall: false,
+        },
+        Format {
+            depth: 8,
+            small: true,
+            tall: true,
         },
     ];
 
@@ -491,8 +511,15 @@ mod tests {
         assert_eq!(Format::from_word(0x204), None);
         assert_eq!(Format::from_word(0x108).map(|f| f.bytes()), Some(64_000));
         assert_eq!(Format::from_word(0x110), None);
+        // 320x240 is for 8-bit pixels at 320 wide only
+        assert_eq!(Format::from_word(0x308).map(|f| f.bytes()), Some(76_800));
+        assert_eq!(Format::from_word(0x208), None);
+        assert_eq!(Format::from_word(0x304), None);
+        assert_eq!(Format::from_word(0x204), None);
+        assert_eq!(Format::from_word(0x408), None);
         assert_eq!(FORMATS[0].bytes(), 153_600);
         assert_eq!(FORMATS[3].bytes(), 16_000);
+        assert_eq!(FORMATS[5].shown_height(), 480);
     }
 
     #[test]
@@ -682,6 +709,11 @@ mod tests {
         assert_eq!(show_at(deep, deep.bytes() as u32), deep.bytes());
         let past = (area::FB_MAX8 - deep.bytes() + 4) as u32;
         assert_eq!(show_at(deep, past), 0, "over the palette");
+        // one 320x240x8 fits before the palette, not two
+        let tall = FORMATS[5];
+        assert_eq!(show_at(tall, 0), 0);
+        assert!(2 * tall.bytes() > area::FB_MAX8);
+        assert_eq!(show_at(tall, tall.bytes() as u32), 0, "two don't fit");
         assert_eq!(show_at(FORMATS[2], 6), 0, "a multiple of 4");
         assert_eq!(
             show_at(FORMATS[2], FORMATS[2].bytes() as u32),
@@ -755,6 +787,7 @@ mod tests {
                 Format {
                     depth: 4,
                     small: false,
+                    tall: false,
                 },
                 |i| pal[i],
                 t.as_mut_ptr(),
@@ -769,6 +802,7 @@ mod tests {
                 Format {
                     depth: 8,
                     small: true,
+                    tall: false,
                 },
                 |i| pal8[i],
                 t.as_mut_ptr(),
@@ -782,6 +816,7 @@ mod tests {
                 Format {
                     depth: 2,
                     small: true,
+                    tall: false,
                 },
                 |i| pal[i],
                 t.as_mut_ptr(),

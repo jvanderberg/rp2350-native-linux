@@ -757,21 +757,25 @@ static unsigned int glass_mmap_capabilities(struct file *f)
 }
 
 /*
- * RP_GLASS_PRESENT: DMA channel 6 (0, 1 and 5 are core 1's, 2 the radio's,
- * 3 and 4 the SD card's, 12-15 rp2350-pio.c's).
+ * RP_GLASS_PRESENT: DMA channel 7 (0, 1 and 5 are the display's, 2 the
+ * radio's, 3 and 4 the SD card's, 6 the sound's, all on core 1; 12-15
+ * rp2350-pio.c's). Not 6: the sound's DMA runs endlessly on it, and a
+ * copy here took it over, which silenced the sound until a reboot.
  *
  * The source is read by the XIP block's streaming FIFO, which the DMA
  * reads through XIP_AUX: a DMA reading PSRAM itself would hold the DMA's
  * one read port for each access, starving core 1's channels (the display
  * loses sync); the stream fetches in the QMI's idle cycles and the DMA
  * only waits on the FIFO's DREQ. It reads the block at its kernel address
- * (ATRANS5/6, fixed: not the window, which shows whichever process runs),
- * or for a block in the high pool past the kernel's RAM, which has none,
- * through the untranslated alias; uncached, so what the caller wrote is cleaned out of the XIP cache
+ * (ATRANS5/6, fixed: not the window, which shows whichever process runs).
+ * The stream translates every address, the untranslated alias's
+ * (0x1c000000) too, so a block in the high pool past the kernel's RAM
+ * can't be streamed: it is moved into the kernel's RAM first
+ * (atrans_pool_lower). Uncached, so what the caller wrote is cleaned out of the XIP cache
  * first (its lines are tagged with window addresses). The mmap lock, held for reading, keeps the block where it is:
  * growing it takes the lock for writing, swapping it out a write trylock.
  */
-#define GLASS_DMA_CH		6
+#define GLASS_DMA_CH		7
 #define GLASS_DMA		((void __iomem *)0x50000000 + 0x40 * GLASS_DMA_CH)
 #define GLASS_DMA_READ		0x00
 #define GLASS_DMA_WRITE		0x04
@@ -789,6 +793,18 @@ static unsigned int glass_mmap_capabilities(struct file *f)
 #define DREQ_XIP_STREAM		0x31
 
 static DEFINE_MUTEX(present_lock);
+
+/* rp2350-glass.h: a flash erase or program waits for a copy to finish,
+ * and holds the next one off */
+void rp2350_glass_copies_hold(void)
+{
+	mutex_lock(&present_lock);
+}
+
+void rp2350_glass_copies_release(void)
+{
+	mutex_unlock(&present_lock);
+}
 
 /* the last copy's time and the wait for its frame, µs (debugging) */
 static unsigned int present_us, present_wait_us;
@@ -1088,12 +1104,20 @@ late:
 	return HRTIMER_NORESTART;
 }
 
-/* a framebuffer row's bytes: 640 or 320 pixels of 4 or 2 bits */
+/* a framebuffer row's bytes: 640 or 320 pixels of 2, 4 or 8 bits */
 static u32 glass_stride(void)
 {
 	u32 fmt = glass_rd(RP_GLASS_FB_FORMAT_OFF);
 
 	return (fmt & 0xff00 ? 320 : 640) * (fmt & 0xff) / 8;
+}
+
+/* a framebuffer's rows: 480, or 320 wide 200 (240 with bit 9) */
+static u32 glass_rows(void)
+{
+	u32 fmt = glass_rd(RP_GLASS_FB_FORMAT_OFF);
+
+	return !(fmt & 0xff00) ? 480 : fmt & 0x200 ? 240 : 200;
 }
 
 /*
@@ -1228,9 +1252,14 @@ static long glass_present(struct rp_glass_present __user *up, bool chase)
 		if (!(glass_rd(RP_GLASS_FEATURES_OFF) & RP_GLASS_FEATURE_COPY))
 			return -EOPNOTSUPP;
 		if (!stride || p.off % stride || p.len % stride || glass_rd(RP_GLASS_SHOWN_AT_OFF) ||
-		    p.off + p.len > stride * (glass_rd(RP_GLASS_FB_FORMAT_OFF) & 0xff00 ? 200 : 480))
+		    p.off + p.len > stride * glass_rows())
 			return -EINVAL;
 	}
+	/* the stream reaches only the kernel's RAM (see above): a block in
+	 * the high pool is moved there first, once (it stays unless it is
+	 * swapped out or outgrows its room) */
+	if (!block_direct(mm->context.atrans_kva))
+		atrans_pool_lower(mm);
 	if (mutex_lock_interruptible(&present_lock))
 		return -EINTR;
 	if (mmap_read_lock_killable(mm)) {
@@ -1245,6 +1274,12 @@ static long glass_present(struct rp_glass_present __user *up, bool chase)
 	if (!kva || p.src < ATRANS_WINDOW + ATRANS_TPSIZE || p.src - ATRANS_WINDOW >= size ||
 	    p.len > size - (p.src - ATRANS_WINDOW)) {
 		rc = -EFAULT;
+		goto out;
+	}
+	/* still in the high pool (no room in the kernel's RAM, or back from
+	 * swap there meanwhile): the stream would show kernel memory */
+	if (!block_direct(kva)) {
+		rc = -ENOMEM;
 		goto out;
 	}
 	t0 = ktime_get();
@@ -1271,9 +1306,7 @@ arm:
 	writel(0, XIP_STREAM_CTR);
 	while (!(readl(XIP_STAT) & XIP_STAT_FIFO_EMPTY))
 		readl(XIP_STREAM_FIFO);
-	/* a block in the high pool has no kernel address: its device address */
-	src = block_direct(kva) ? (u32)(kva + (p.src - ATRANS_WINDOW)) + XIP_NOCACHE :
-				  (u32)(notrans(kva) + (p.src - ATRANS_WINDOW));
+	src = (u32)(kva + (p.src - ATRANS_WINDOW)) + XIP_NOCACHE;
 	writel(src, XIP_STREAM_ADDR);
 	writel(XIP_AUX_STREAM, GLASS_DMA + GLASS_DMA_READ);
 	writel((u32)g.phys + RP_GLASS_FB + p.off, GLASS_DMA + GLASS_DMA_WRITE);

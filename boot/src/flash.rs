@@ -28,7 +28,9 @@
 //!
 //! `nb_flash_entry(op, addr, 0)`: op 1 erases the sector at `addr`, op 2
 //! programs the page at `addr` (XIP addresses). Returns 0, -EINVAL (-22)
-//! for a bad range, or -EBUSY (-16) if core 1 did not park.
+//! for a bad range, or -EBUSY (-16) if core 1 did not park or the XIP
+//! stream or a DMA channel was still using flash or PSRAM (`xip_in_use`:
+//! the bootrom's functions would never return).
 //!
 //! The stub writes the board config sector (`config`) through the same
 //! routine, with `write_config`, from core 0 before core 1 starts: only
@@ -155,6 +157,44 @@ core::arch::global_asm!(
     top = const FL_STACK_TOP,
 );
 
+const XIP_STREAM_CTR: u32 = 0x400c_8018;
+const DMA: u32 = 0x5000_0000;
+const DMA_CHANNELS: u32 = 16;
+const DMA_CH_READ_ADDR: u32 = 0x00;
+const DMA_CH_WRITE_ADDR: u32 = 0x04;
+const DMA_CH_CTRL_TRIG: u32 = 0x0c;
+const DMA_BUSY: u32 = 1 << 26;
+/// Flash and PSRAM, every alias: 0x10000000-0x1fffffff.
+#[inline(always)]
+const fn in_xip(a: u32) -> bool {
+    a >> 28 == 1
+}
+
+/// Whether anything but the CPUs still reads or writes flash or PSRAM: the
+/// XIP stream running, or a DMA channel busy with an address there. The
+/// bootrom's flash functions never return if the QMI is fetched from in
+/// direct mode, which hangs the whole chip (Linux's RAM is that PSRAM), so
+/// a caller that left one running gets -EBUSY instead. Linux stops its
+/// own first: the PIO DMA (rp2350-pio.c), the display's copies
+/// (rp2350-glass.c).
+#[inline(always)]
+fn xip_in_use() -> bool {
+    if rd(XIP_STREAM_CTR) != 0 {
+        return true;
+    }
+    let mut ch = 0;
+    while ch < DMA_CHANNELS {
+        let base = DMA + 0x40 * ch;
+        if rd(base + DMA_CH_CTRL_TRIG) & DMA_BUSY != 0
+            && (in_xip(rd(base + DMA_CH_READ_ADDR)) || in_xip(rd(base + DMA_CH_WRITE_ADDR)))
+        {
+            return true;
+        }
+        ch += 1;
+    }
+    false
+}
+
 /// Whether `len` bytes at `addr` read as erased (uncached alias).
 #[inline(always)]
 fn blank(addr: u32, len: u32) -> bool {
@@ -204,6 +244,16 @@ extern "C" fn nb_flash_body(op: u32, addr: u32, _len: u32) -> i32 {
                 return -16;
             }
         }
+    }
+    // core 1 parked (its loop starts no transfer now): what still runs
+    if xip_in_use() {
+        if park {
+            PARK_REQ.store(false, Ordering::SeqCst);
+            while PARK_ACK.load(Ordering::SeqCst) {
+                core::hint::spin_loop();
+            }
+        }
+        return -16;
     }
     let t1 = rd(TIMERAWL);
     let offs = addr - XIP_BASE;

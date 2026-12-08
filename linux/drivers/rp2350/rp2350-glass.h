@@ -27,8 +27,9 @@
  *   0x030 cursor column | row << 16
  *   0x034 cursor first line | last line << 8 | shown << 16
  *   0x038 a mode change: its number (the last done + 1) << 16 | the mode
- *   0x03c the framebuffer's format: depth (2 or 4; 8 at 320x200 only) |
- *         320x200 << 8 (else 640x480)
+ *   0x03c the framebuffer's format: depth (2 or 4; 8 at 320 wide only) |
+ *         320x200 << 8 (else 640x480) | 320x240 << 9 (with bit 8 and 8-bit
+ *         pixels only: core 1 RP_GLASS_FEATURE_TALL8)
  *   0x040 the framebuffer to show: its offset from RP_GLASS_FB (0 the
  *         first; two small ones can be flipped between), taken as a frame
  *         starts
@@ -56,7 +57,8 @@
  *         160 or 80), shown 640 wide in the middle of the mode, 320x200
  *         doubled.
  *   0x25700 with 8-bit pixels, their palette: 256 RGB565 u16s, after two
- *         320x200 framebuffers (core 1 RP_GLASS_FEATURE_DEPTH8)
+ *         320x200 framebuffers or one 320x240 (core 1
+ *         RP_GLASS_FEATURE_DEPTH8, RP_GLASS_FEATURE_TALL8)
  *   0x25900 the pointer's picture: 16 u32 rows of 16 2-bit pixels, the
  *         leftmost in bits 31:30: 0 none, 1 or 2 (3) its colour
  */
@@ -100,6 +102,7 @@
 #define  RP_GLASS_FEATURE_POINTER BIT(1)
 #define  RP_GLASS_FEATURE_COPY	BIT(2)
 #define  RP_GLASS_FEATURE_DEPTH8	BIT(3)
+#define  RP_GLASS_FEATURE_TALL8	BIT(4)	/* 320x240 of 8-bit pixels, one framebuffer */
 #define RP_GLASS_COPY_OFF	0x094
 #define RP_GLASS_COPY_STATUS_OFF 0x098
 #define RP_GLASS_SHOWN_AT_OFF	0x01c
@@ -144,5 +147,15 @@ struct rp_glass_present {
  * graphics mode (the program died), the driver puts it back to text.
  */
 #define RP_GLASS_CLAIM		_IOW('G', 2, int)
+
+/*
+ * rp2350-flash.c: no copy (RP_GLASS_PRESENT, RP_GLASS_CHASE) runs between
+ * hold and release. A copy streams PSRAM through the QMI, which a flash
+ * erase or program takes over: the bootrom's flash functions never return
+ * with the stream fetching. Hold waits for a copy under way (one or two
+ * frames); it sleeps, so not with interrupts off.
+ */
+void rp2350_glass_copies_hold(void);
+void rp2350_glass_copies_release(void);
 
 #endif

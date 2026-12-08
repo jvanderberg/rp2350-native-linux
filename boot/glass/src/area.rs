@@ -30,7 +30,7 @@
 //! | 0x030 | cursor column \| row << 16 | Linux |
 //! | 0x034 | cursor: first line \| last line << 8 \| shown << 16 | Linux |
 //! | 0x038 | a mode change: its number << 16 \| the mode (0: off) | Linux |
-//! | 0x03c | the framebuffer's format (`fb`): depth (2 or 4; 8 at 320x200 only) \| 320x200 << 8 | Linux |
+//! | 0x03c | the framebuffer's format (`fb`): depth (2 or 4; 8 at 320 wide only) \| 320 wide << 8 \| 320x240 << 9 (8-bit only, `FEATURE_TALL8`) | Linux |
 //! | 0x040 | the framebuffer to show: its offset from `FB` (0: the first), a multiple of 4 that leaves it inside `FB_MAX`; taken at each frame's start (`FEATURE_FLIP`) | Linux |
 //! | 0x044 | the pointer's top left corner: x \| y << 16, i16s, in framebuffer pixels (`FEATURE_POINTER`) | Linux |
 //! | 0x048 | the pointer: bit 0 shown | Linux |
@@ -133,6 +133,9 @@ pub const FEATURE_FLIP: u32 = 1 << 0;
 pub const FEATURE_POINTER: u32 = 1 << 1;
 pub const FEATURE_COPY: u32 = 1 << 2;
 pub const FEATURE_DEPTH8: u32 = 1 << 3;
+/// 320x240 framebuffers of 8-bit pixels (`FB_FORMAT_OFF` bit 9): one fits
+/// before `PALETTE8`, so they don't flip.
+pub const FEATURE_TALL8: u32 = 1 << 4;
 pub const POINTER_SHOWN: u32 = 1 << 0;
 
 /// A mode change's outcome (`ACK_OFF`'s low bits).
