@@ -22,6 +22,8 @@ unsigned long rp2350_atrans_brk(struct mm_struct *mm, unsigned long brk);
 unsigned long rp2350_atrans_mmap(struct file *file, unsigned long addr, unsigned long len,
 				 unsigned long prot, unsigned long flags, unsigned long pgoff);
 int rp2350_atrans_munmap(struct mm_struct *mm, unsigned long start, size_t len);
+unsigned long rp2350_atrans_mremap(unsigned long addr, unsigned long old_len,
+				   unsigned long new_len, unsigned long flags);
 int rp2350_atrans_access(struct mm_struct *mm, unsigned long addr, void *buf, int len, int write);
 int rp2350_atrans_show_maps(struct seq_file *m, struct mm_struct *mm);
 unsigned long rp2350_atrans_vsize(struct mm_struct *mm);

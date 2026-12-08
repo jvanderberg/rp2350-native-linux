@@ -69,9 +69,16 @@ kernel() {
   [[ -z $end ]] || sram=$(printf '0x%x' $(( (0x$end + 0xfff) & ~0xfff )))
   # the HDMI display's area (boot/glass/src/area.rs: 0x2003D000 up) needs
   # sram-text to keep 4 KiB below it (boot/src/fdt.rs), or the stub leaves
-  # the display off
-  (( sram <= 0x2003c000 )) ||
-    echo "build.sh: warning: the kernel's SRAM ends at $sram, past 0x2003c000: no room for the HDMI display" >&2
+  # the display off. With SRAM_DATA that is expected (a warning); with the
+  # hot code alone it is a hot list (linux/mach-rp2350/sram-text.lds.inc)
+  # that, with the linker's veneers, outgrew its room: an error
+  if (( sram > 0x2003c000 )); then
+    echo "build.sh: the kernel's SRAM ends at $sram, past 0x2003c000: no room for the HDMI display" >&2
+    if ! grep -q '^CONFIG_RP2350_SRAM_DATA=y' .config; then
+      echo "build.sh: drop the coldest entries (the last lines) of linux/mach-rp2350/sram-text.lds.inc" >&2
+      exit 1
+    fi
+  fi
   ${CROSS}cpp -nostdinc -I include -undef -x assembler-with-cpp \
     -DSRAM_TEXT_BASE=$sram -DSRAM_TEXT_SIZE=$(printf '0x%x' $((0x20068000 - sram))) \
     ${PINS_TESTFS:+-DPINS_TESTFS} \

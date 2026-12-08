@@ -1469,6 +1469,7 @@ static int swap_out(struct mm_struct *mm)
 			zs.outs++;
 			zs.out_pages += s->pages;
 			zs.out_ns += dt;
+			rp2350_atrans_text_out(mm);	/* its text may go too */
 			goto unlock;
 		}
 		if (err == -EIO) {
@@ -1536,6 +1537,7 @@ device:
 	bitmap_or(k->ok, k->ok, dirty, ATRANS_PAGES);	/* every page of it is in swap now */
 	sw_unload(kva);		/* swapped out: the window must not show the freed block */
 	block_free(kva, size);
+	rp2350_atrans_text_out(mm);	/* its text may go too */
 	count_vm_events(PSWPOUT, ndirty);
 	st.outs++;
 	st.out_pages += ndirty;
@@ -1882,6 +1884,11 @@ static int swap_in(struct mm_struct *mm)
 
 	if (!s || s->state != SW_SWAPPED)
 		return 0;
+	/* its text first, if it was evicted (it is then kept: the process
+	 * counts as in from here, even if its data has to wait) */
+	err = rp2350_atrans_text_in(mm);
+	if (err)
+		return err;
 	/* what it uses plus slack, as a fork child gets: a block grown
 	 * for a peak long past comes back at the size it needs now */
 	size = swap_in_size(s);

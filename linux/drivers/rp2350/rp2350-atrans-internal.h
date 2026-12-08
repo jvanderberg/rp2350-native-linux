@@ -102,10 +102,22 @@ struct atrans_text {
 	struct inode *inode;		/* held */
 	loff_t isize;
 	struct timespec64 mtime;
-	unsigned long kva, size;	/* block: window offset 0 = ATRANS_TEXT */
+	unsigned long kva, size;	/* block: window offset 0 = ATRANS_TEXT; kva 0: evicted */
 	unsigned long start, end;	/* lowest text p_vaddr, highest end */
 	unsigned long hot_end;		/* end of its SRAM text (RP2350_SRAM_UTEXT up), 0: none */
 	int users;			/* processes (mms), under text_lock */
+	/*
+	 * Eviction: when every user is swapped out (out == users), nothing
+	 * can run the text, and its block goes back to the pool; the first
+	 * user back reads it in again from file (text_load). Not a program
+	 * with SRAM text.
+	 */
+	int out;			/* users swapped out, under text_lock */
+	bool evicting;			/* being evicted: the pool mustn't move it */
+	struct mutex load_mutex;	/* an eviction or a reload under way */
+	struct file *file;		/* held, to read it in again */
+	unsigned int nseg;		/* its segments: block offset, file offset, bytes */
+	struct { unsigned long off, len; loff_t pos; } seg[8];
 };
 
 /* a device range an ATRANS process mapped (rp2350-atrans-dev.c) */
@@ -122,6 +134,7 @@ struct rp2350_atrans_mm {
 	struct atrans_text *text;			/* NULL: v2 single window */
 	struct rp2350_atrans_swap *swap;		/* rp2350-atrans-swap.c */
 	struct rp2350_atrans_keep *keep;		/* its copy in swap, kept */
+	bool text_out;		/* counted in text->out (swapped out, rp2350-atrans.c) */
 	u64 zkey;		/* compressed tier: when it last didn't fit (mm_idle's key) */
 	unsigned long zneed;	/* ...the image it would need then, ULONG_MAX: won't shrink */
 	unsigned long map[BITS_TO_LONGS(ATRANS_PAGES)];	/* mmapped pages */
@@ -155,6 +168,13 @@ static inline bool block_direct(unsigned long kva)
 {
 	return kva < (unsigned long)high_memory;
 }
+
+/* shared text out of the pool while no user is resident (rp2350-atrans.c),
+ * from swap: out after a swap-out (victim's mmap lock and swap_lock held),
+ * in before a swap-in, which it may fail (-ENOMEM: try again; -EIO: the
+ * program's file can't be read back) */
+void rp2350_atrans_text_out(struct mm_struct *mm);
+int rp2350_atrans_text_in(struct mm_struct *mm);
 
 /* cache and windows (interrupts off) */
 void xip_flush_all(void);			/* clean + invalidate everything */
@@ -192,6 +212,8 @@ void atrans_pool_free(unsigned long kva);
 bool atrans_pool_extend(unsigned long kva, unsigned long nsize);
 void atrans_pool_trim(unsigned long kva, unsigned long nsize);
 void atrans_pool_own(unsigned long kva, struct mm_struct *mm, struct atrans_text *t);
+void atrans_pool_sync(void);	/* any move under way is done */
+bool atrans_pool_lower(struct mm_struct *mm);	/* current's block into the kernel's RAM */
 void atrans_pool_mark_free(u8 *cls, unsigned long start_pfn, unsigned long end_pfn);
 #define ATRANS_PICK_MAX	32				/* candidates atrans_pool_pick takes */
 unsigned long atrans_pool_pick(unsigned long pages, const unsigned long *kva,
