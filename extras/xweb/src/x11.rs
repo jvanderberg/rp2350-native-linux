@@ -324,6 +324,23 @@ pub struct X11 {
     max_req: u32,
     masks: [u32; 3],
     image_msb: bool,
+    // a static visual (a fixed palette of up to 256 colours, such as the
+    // board's HDMI display): 0xRRGGBB for each pixel value; empty on
+    // TrueColor (`palette` below)
+    palette: Vec<u32>,
+    cmap: u32,
+    screen_w: i32,
+    screen_h: i32,
+    // on a palette: the dither tile for each colour that has one (0xRRGGBB
+    // -> pixmap), the tile the GC holds, and whether the GC fills with it
+    tiles: HashMap<u32, u32>,
+    gc_tile: u32,
+    gc_tiled: bool,
+    // RGB 5:6:5 -> the nearest palette entry, made when first needed
+    lut: Vec<u8>,
+    // the canvases made and not yet freed, and their bytes on the server
+    canvases: HashMap<u32, usize>,
+    canvas_bytes: usize,
     win: u32,
     back: u32,
     gc: u32,
@@ -736,6 +753,9 @@ impl X11 {
     }
 
     fn copy_back(&mut self) {
+        if self.back == self.win {
+            return; // drawn in the window itself (a palette screen)
+        }
         let (back, win, gc, w, h) = (self.back, self.win, self.gc, self.width, self.height);
         self.req(62, 0, 7); // CopyArea
         self.put32(back);
@@ -751,6 +771,14 @@ impl X11 {
     /// into it, on the background for the new part, so that until the
     /// program draws again the window shows what it did.
     fn make_back(&mut self, old_w: i32, old_h: i32) {
+        // On a palette screen (the board's own display, whose server is
+        // short of memory) there is no back buffer: drawing goes to the
+        // window, whose pixels the server keeps, and present copies
+        // nothing. A window-sized pixmap there is 150 KiB of the server's.
+        if !self.palette.is_empty() {
+            self.back = self.win;
+            return;
+        }
         let old = self.back;
         self.back = self.new_id();
         let (back, win, depth, w, h, gc, bg, color) = (
@@ -771,7 +799,8 @@ impl X11 {
         if old == 0 {
             return;
         }
-        self.change_gc(0x4, bg);
+        self.fill_mode(false);
+        self.change_gc(0x4, palette::solid(&self.palette, bg));
         self.req(70, 0, 3 + 2); // PolyFillRectangle
         self.put32(back);
         self.put32(gc);
@@ -786,7 +815,7 @@ impl X11 {
         self.put32(0);
         self.put16(old_w.min(w) as u32);
         self.put16(old_h.min(h) as u32);
-        self.change_gc(0x4, color);
+        self.change_gc(0x4, palette::solid(&self.palette, color));
         self.forget_picture(old);
         self.req(54, 0, 2); // FreePixmap
         self.put32(old);
@@ -907,8 +936,12 @@ impl X11 {
             return false;
         }
         self.root = get32(b, s);
+        self.cmap = get32(b, s + 4);
+        self.screen_w = get16(b, s + 20) as i32;
+        self.screen_h = get16(b, s + 22) as i32;
         let visual = get32(b, s + 32);
         self.depth = b[s + 38];
+        let mut ncolors = 0usize;
         for i in 0..nformats {
             if b[formats + i * 8] == self.depth {
                 self.bpp = b[formats + i * 8 + 1];
@@ -930,15 +963,24 @@ impl X11 {
                     break;
                 }
                 if get32(b, p) == visual {
-                    if b[p + 4] != 4 {
-                        return false; // not TrueColor
+                    match b[p + 4] {
+                        4 => self.masks = [get32(b, p + 8), get32(b, p + 12), get32(b, p + 16)],
+                        // StaticGray, StaticColor: a fixed palette, its
+                        // entries asked for in open
+                        0 | 2 if self.depth <= 8 => {
+                            ncolors = (get16(b, p + 6) as usize).min(1 << self.depth)
+                        }
+                        _ => return false,
                     }
-                    self.masks = [get32(b, p + 8), get32(b, p + 12), get32(b, p + 16)];
                 }
                 p += 24;
             }
         }
-        self.masks[0] != 0
+        if ncolors != 0 {
+            self.palette = vec![0; ncolors];
+            return self.bpp == 8;
+        }
+        self.masks[0] != 0 && self.bpp == 32
     }
 
     // ---- the API ----
@@ -970,6 +1012,16 @@ impl X11 {
             max_req: 0,
             masks: [0; 3],
             image_msb: false,
+            palette: Vec::new(),
+            cmap: 0,
+            screen_w: 0,
+            screen_h: 0,
+            tiles: HashMap::new(),
+            gc_tile: 0,
+            gc_tiled: false,
+            lut: Vec::new(),
+            canvases: HashMap::new(),
+            canvas_bytes: 0,
             win: 0,
             back: 0,
             gc: 0,
@@ -1035,9 +1087,9 @@ impl X11 {
                 String::from_utf8_lossy(&setup[..n]).trim_end_matches('\0')
             )));
         }
-        if !x.parse_setup(&setup) || x.bpp != 32 {
+        if !x.parse_setup(&setup) {
             return Err(other(format!(
-                "x11: {d} is not a 24/32-bit TrueColor display"
+                "x11: {d} is neither a 24/32-bit TrueColor display nor a palette of up to 256 colours"
             )));
         }
 
@@ -1054,6 +1106,17 @@ impl X11 {
         x.open_font(fixed, b"fixed");
         let s_proto = x.atom_ask("WM_PROTOCOLS");
         let s_delete = x.atom_ask("WM_DELETE_WINDOW");
+        let s_colors = if x.palette.is_empty() {
+            None
+        } else {
+            let (n, cmap) = (x.palette.len() as u32, x.cmap);
+            x.req(91, 0, 2 + n); // QueryColors: the whole palette
+            x.put32(cmap);
+            for i in 0..n {
+                x.put32(i);
+            }
+            Some(x.last())
+        };
 
         if let Some((b, syms)) = x.reply(s_map) {
             x.syms_per = b[1] as i32;
@@ -1063,6 +1126,14 @@ impl X11 {
         }
         x.wm_protocols = x.atom_reply(s_proto);
         x.wm_delete = x.atom_reply(s_delete);
+        if let Some((b, c)) = s_colors.and_then(|s| x.reply(s)) {
+            let n = (get16(&b, 8) as usize).min(x.palette.len());
+            for i in 0..n.min(c.len() / 8) {
+                x.palette[i] = (get16(&c, 8 * i) >> 8) << 16
+                    | (get16(&c, 8 * i + 2) >> 8) << 8
+                    | get16(&c, 8 * i + 4) >> 8;
+            }
+        }
         if x.dead {
             return Err(other(format!("x11: lost the connection to {d}")));
         }
@@ -1084,6 +1155,9 @@ impl X11 {
 
     /// A pixel value for a colour, each component 0-255.
     pub fn rgb(&self, r: u8, g: u8, b: u8) -> u32 {
+        if !self.palette.is_empty() {
+            return palette::pixel(&self.palette, r, g, b);
+        }
         let mut v = 0;
         for (c, &m) in [r, g, b].iter().zip(self.masks.iter()) {
             let (shift, bits) = (
@@ -1110,10 +1184,16 @@ impl X11 {
     /// Open the program's one window and show it; it starts out in the
     /// background colour (black unless [`X11::background`] said otherwise).
     pub fn window(&mut self, title: &str, w: i32, h: i32) {
+        // no bigger than the screen (the board's HDMI display is 640x480)
+        let (w, h) = if self.screen_w > 0 && self.screen_h > 0 {
+            (w.min(self.screen_w), h.min(self.screen_h))
+        } else {
+            (w, h)
+        };
         self.width = w;
         self.height = h;
         self.win = self.new_id();
-        let (win, root, bg) = (self.win, self.root, self.bg);
+        let (win, root, bg) = (self.win, self.root, palette::solid(&self.palette, self.bg));
         self.req(1, 0, 8 + 3); // CreateWindow, depth from the parent
         self.put32(win);
         self.put32(root);
@@ -1214,8 +1294,64 @@ impl X11 {
     /// The colour for the drawing calls that follow.
     pub fn color(&mut self, pixel: u32) {
         if pixel != self.color {
-            self.change_gc(0x4, pixel);
+            self.change_gc(0x4, palette::solid(&self.palette, pixel));
             self.color = pixel;
+            if self.dithered() {
+                let tile = self.tile(pixel & 0xff_ffff);
+                if tile != 0 && tile != self.gc_tile {
+                    self.change_gc(0x400, tile);
+                    self.gc_tile = tile;
+                }
+            }
+        }
+    }
+
+    /// The 4x4 dither tile for a colour the palette lacks (made once).
+    fn tile(&mut self, rgb: u32) -> u32 {
+        if let Some(&t) = self.tiles.get(&rgb) {
+            return t;
+        }
+        if self.win == 0 {
+            return 0; // no window yet to make it on
+        }
+        let px = palette::tile(&self.palette, rgb);
+        let (t, win, depth) = (self.new_id(), self.win, self.depth);
+        self.req(53, depth as u32, 4); // CreatePixmap
+        self.put32(t);
+        self.put32(win);
+        self.put16(4);
+        self.put16(4);
+        // the GC's colour and fill don't matter to PutImage
+        let gc = self.gc;
+        self.req(72, 2, 6 + 4); // PutImage, ZPixmap: 4 rows of 4 bytes
+        self.put32(t);
+        self.put32(gc);
+        self.put16(4);
+        self.put16(4);
+        self.put16(0);
+        self.put16(0);
+        self.put8(0);
+        self.put8(depth as u32);
+        self.put16(0);
+        for v in px {
+            self.put8(v as u32);
+        }
+        self.tiles.insert(rgb, t);
+        t
+    }
+
+    /// Whether the colour now is a dithered one (only on a palette).
+    fn dithered(&self) -> bool {
+        !self.palette.is_empty() && self.color & palette::DITHER != 0
+    }
+
+    /// Fills (rectangles, polygons, ellipses) in a dithered colour use its
+    /// tile; lines and text its nearest solid colour, which stays sharp.
+    fn fill_mode(&mut self, fill: bool) {
+        let tiled = fill && self.dithered() && self.gc_tile != 0;
+        if tiled != self.gc_tiled {
+            self.change_gc(0x100, if tiled { 1 } else { 0 }); // FillTiled, FillSolid
+            self.gc_tiled = tiled;
         }
     }
 
@@ -1233,6 +1369,11 @@ impl X11 {
     }
 
     fn box_(&mut self, opcode: u32, x: i32, y: i32, w: i32, h: i32, arc: bool) {
+        self.fill_mode(opcode == 70 || opcode == 71);
+        self.box_raw(opcode, x, y, w, h, arc);
+    }
+
+    fn box_raw(&mut self, opcode: u32, x: i32, y: i32, w: i32, h: i32, arc: bool) {
         if w <= 0 || h <= 0 {
             return;
         }
@@ -1265,6 +1406,7 @@ impl X11 {
     }
 
     pub fn line(&mut self, x1: i32, y1: i32, x2: i32, y2: i32) {
+        self.fill_mode(false);
         let (dst, gc) = (self.dst(), self.gc);
         self.req(66, 0, 3 + 2); // PolySegment
         self.put32(dst);
@@ -1290,6 +1432,7 @@ impl X11 {
             self.glyph_text(x, y, &bytes);
             return;
         }
+        self.fill_mode(false);
         let n = bytes.len() as u32;
         let (dst, gc) = (self.dst(), self.gc);
         self.req(74, 0, 4 + (n + 2).div_ceil(4)); // PolyText8
@@ -1561,6 +1704,7 @@ impl X11 {
             })
             .collect();
         let defw = self.fonts[self.cur_font].defw;
+        self.fill_mode(false);
         for chunk in codes.chunks(254) {
             let k = chunk.len() as u32;
             let (dst, gc) = (self.dst(), self.gc);
@@ -1664,7 +1808,12 @@ impl X11 {
     fn render_ready(&mut self) -> bool {
         if !self.render_tried {
             self.render_tried = true;
-            self.render = self.render_init();
+            // RENDER blends colours, which a fixed palette doesn't have
+            self.render = if self.palette.is_empty() {
+                self.render_init()
+            } else {
+                None
+            };
         }
         self.render.is_some()
     }
@@ -2289,6 +2438,16 @@ impl X11 {
         if w <= 0 || h <= 0 {
             return;
         }
+        if !self.palette.is_empty() {
+            let mut idx = Vec::with_capacity((w * h) as usize);
+            for r in 0..h as usize {
+                for &v in &pixels[r * stride..r * stride + w as usize] {
+                    idx.push(palette::solid(&self.palette, v) as u8);
+                }
+            }
+            self.image8(x, y, w, h, &idx);
+            return;
+        }
         let rows_max = (self.max_req as i64 * 4 - 24) / (w as i64 * 4);
         if rows_max < 1 {
             return; // wider than one request can hold
@@ -2333,8 +2492,18 @@ impl X11 {
     /// (x, y) of the current target. With RENDER and a 16-bit pixmap format
     /// on the server it goes as 16-bit pixels, half the bytes of `image`,
     /// and RENDER converts them; otherwise as `image` does.
-    pub fn image565(&mut self, x: i32, y: i32, w: i32, h: i32, px: &[u16]) {
-        if w <= 0 || h <= 0 || px.len() < (w * h) as usize {
+    /// Copy a w x h RGB565 picture (rows of w, two bytes a pixel,
+    /// little-endian) to (x, y).
+    pub fn image565(&mut self, x: i32, y: i32, w: i32, h: i32, px: &[u8]) {
+        if w <= 0 || h <= 0 || px.len() < (w * h) as usize * 2 {
+            return;
+        }
+        if !self.palette.is_empty() {
+            if self.lut.is_empty() {
+                self.lut = palette::lut565(&self.palette);
+            }
+            let idx = palette::dither565(&self.palette, &self.lut, px, w as usize, h as usize);
+            self.image8(x, y, w, h, &idx);
             return;
         }
         let rgb565 = if self.pad16 != 0 && self.render_ready() {
@@ -2350,7 +2519,8 @@ impl X11 {
             while y0 < h {
                 let rows = band.min(h - y0);
                 buf.clear();
-                for &p in &px[(y0 * w) as usize..((y0 + rows) * w) as usize] {
+                for p in px[(y0 * w) as usize * 2..((y0 + rows) * w) as usize * 2].chunks_exact(2) {
+                    let p = u16::from_le_bytes([p[0], p[1]]);
                     let r = ((p >> 11) & 31) as u32 * 255 / 31;
                     let g = ((p >> 5) & 63) as u32 * 255 / 63;
                     let b = (p & 31) as u32 * 255 / 31;
@@ -2405,7 +2575,8 @@ impl X11 {
             for r in 0..rows {
                 row.clear();
                 let o = ((y0 + r) * w) as usize;
-                for &p in &px[o..o + w as usize] {
+                for p in px[o * 2..(o + w as usize) * 2].chunks_exact(2) {
+                    let p = u16::from_le_bytes([p[0], p[1]]);
                     row.extend_from_slice(&if self.image_msb {
                         p.to_be_bytes()
                     } else {
@@ -2442,8 +2613,53 @@ impl X11 {
         self.put32(pm);
     }
 
+    /// Copy w x h palette indices (rows of w bytes) to (x, y): a palette
+    /// screen's 8-bit pixels, each row padded to 4 bytes.
+    pub fn image8(&mut self, x: i32, y: i32, w: i32, h: i32, idx: &[u8]) {
+        let row_bytes = (w as usize + 3) & !3;
+        // strips of about OUT_MAX, not the biggest request the server takes:
+        // a small server (the board's) holds each request whole while it
+        // reads it, and a 256 KB one can be more than its memory has
+        let rows_max = ((self.max_req as usize * 4).min(OUT_MAX).saturating_sub(24) / row_bytes)
+            .max(1)
+            .min((self.max_req as usize * 4).saturating_sub(24) / row_bytes)
+            as i32;
+        if rows_max < 1 {
+            return; // wider than one request can hold
+        }
+        let (mut y, mut h, mut off) = (y, h, 0usize);
+        let mut row = Vec::with_capacity(row_bytes);
+        while h > 0 && !self.dead {
+            let rows = h.min(rows_max);
+            let (dst, gc, depth) = (self.dst(), self.gc, self.depth);
+            self.req(72, 2, 6 + (row_bytes * rows as usize / 4) as u32); // PutImage, ZPixmap
+            self.put32(dst);
+            self.put32(gc);
+            self.put16(w as u32);
+            self.put16(rows as u32);
+            self.put16(x as u32);
+            self.put16(y as u32);
+            self.put8(0); // left pad
+            self.put8(depth as u32);
+            self.put16(0);
+            self.flush();
+            for r in 0..rows as usize {
+                row.clear();
+                row.extend_from_slice(&idx[off + r * w as usize..off + (r + 1) * w as usize]);
+                row.resize(row_bytes, 0);
+                let rb = std::mem::take(&mut row);
+                self.write_raw(&rb);
+                row = rb;
+            }
+            off += rows as usize * w as usize;
+            y += rows;
+            h -= rows;
+        }
+    }
+
     /// Many shapes of one kind in as few requests as fit the buffer.
     fn batch(&mut self, opcode: u32, v: &[i16], per: usize) {
+        self.fill_mode(opcode == 70);
         let most = (OUT_MAX - 12) / (per * 2);
         for chunk in v.chunks(most * per) {
             let (dst, gc) = (self.dst(), self.gc);
@@ -2467,6 +2683,11 @@ impl X11 {
     }
 
     fn poly(&mut self, opcode: u32, shape: Option<u32>, pts: &[[i16; 2]]) {
+        self.fill_mode(opcode == 69);
+        self.poly_raw(opcode, shape, pts);
+    }
+
+    fn poly_raw(&mut self, opcode: u32, shape: Option<u32>, pts: &[[i16; 2]]) {
         let (dst, gc) = (self.dst(), self.gc);
         let n = pts.len() as u32;
         self.req(opcode, 0, if shape.is_some() { 4 + n } else { 3 + n });
@@ -2507,7 +2728,31 @@ impl X11 {
         self.put32(win);
         self.put16(w.max(1) as u32);
         self.put16(h.max(1) as u32);
+        let bytes = self.canvas_cost(w, h);
+        self.canvases.insert(c, bytes);
+        self.canvas_bytes += bytes;
         Canvas(c)
+    }
+
+    /// The bytes a canvas w x h takes on the server.
+    pub fn canvas_cost(&self, w: i32, h: i32) -> usize {
+        w.max(1) as usize * h.max(1) as usize * (self.bpp as usize).div_ceil(8)
+    }
+
+    /// Bytes the canvases not yet freed take on the server.
+    pub fn canvas_bytes(&self) -> usize {
+        self.canvas_bytes
+    }
+
+    /// The server shows a fixed palette (such as the board's HDMI display):
+    /// a small server, so a client keeps what it leaves there small too.
+    pub fn palette_screen(&self) -> bool {
+        !self.palette.is_empty()
+    }
+
+    /// A palette screen's entries, as 0xRRGGBB (empty for TrueColor).
+    pub fn palette(&self) -> &[u32] {
+        &self.palette
     }
 
     pub fn free_canvas(&mut self, c: Canvas) {
@@ -2518,6 +2763,9 @@ impl X11 {
             self.target = 0;
         }
         self.forget_picture(c.0);
+        if let Some(b) = self.canvases.remove(&c.0) {
+            self.canvas_bytes -= b;
+        }
         self.req(54, 0, 2); // FreePixmap
         self.put32(c.0);
     }
@@ -2700,6 +2948,7 @@ impl X11 {
     /// Fill a rectangle in the current colour, but only where mask m,
     /// repeated across it like wallpaper, is set: a dither, for tints.
     pub fn fill_stippled(&mut self, m: Mask, x: i32, y: i32, w: i32, h: i32) {
+        self.fill_mode(false);
         let gc = self.gc;
         self.req(56, 0, 3 + 4); // ChangeGC: fill-style, stipple, ts origin
         self.put32(gc);
@@ -2708,7 +2957,7 @@ impl X11 {
         self.put32(m.0);
         self.put32(0);
         self.put32(0);
-        self.box_(70, x, y, w, h, false);
+        self.box_raw(70, x, y, w, h, false);
         self.change_gc(0x100, 0); // FillSolid
     }
 
@@ -2719,6 +2968,7 @@ impl X11 {
         if pts.len() < 3 || pts.len() > 2000 {
             return;
         }
+        self.fill_mode(false);
         let gc = self.gc;
         self.req(56, 0, 3 + 4); // ChangeGC: fill-style, tile, ts origin
         self.put32(gc);
@@ -2727,8 +2977,14 @@ impl X11 {
         self.put32(c.0);
         self.put32(ox as u32);
         self.put32(oy as u32);
-        self.poly(69, Some(1), pts); // FillPoly, Nonconvex
+        self.poly_raw(69, Some(1), pts); // FillPoly, Nonconvex
         self.change_gc(0x100, 0); // FillSolid
+        self.gc_tile = 0; // the GC's tile is c now, not a colour's
+        if self.dithered() {
+            let c = self.color;
+            self.color = !c; // set again: its tile back in the GC
+            self.color(c);
+        }
     }
 
     // ---- frames and timing ----
@@ -2798,8 +3054,14 @@ impl X11 {
         }
         if self.expose && self.back != 0 {
             self.expose = false;
-            self.copy_back();
-            self.flush();
+            if self.back == self.win {
+                // no back buffer to show again: the program draws it all
+                let (w, h) = (self.width, self.height);
+                self.push(Event::Resize { w, h });
+            } else {
+                self.copy_back();
+                self.flush();
+            }
         }
         // a paste arrived: read it here, not in handle(), which may run
         // inside another round trip
@@ -3552,5 +3814,165 @@ mod cursor_art {
                 assert!(px[(hy * w + hx) as usize] >> 24 > 128, "{art:?}");
             }
         }
+    }
+}
+
+/// Colours on a static visual (a fixed palette, such as the board's HDMI
+/// display: the 16 VGA colours or four greys). A colour the palette has,
+/// or nearly has, is its entry. Another is a 4x4 ordered dither of the two
+/// entries that mix to it best, used where shapes are filled (its pixel is
+/// `DITHER | 0xRRGGBB`; text and lines take the nearest entry, which stays
+/// sharp). Pictures are dithered by error diffusion (Floyd-Steinberg).
+mod palette {
+    /// The bit that marks a dithered colour's pixel.
+    pub const DITHER: u32 = 0x8000_0000;
+    /// Close enough to an entry to be it: about 6 a channel.
+    const CLOSE: i32 = 9 * 6 * 6;
+    /// The 4x4 Bayer matrix: the order a tile's cells take the second colour.
+    const BAYER4: [[u32; 4]; 4] = [[0, 8, 2, 10], [12, 4, 14, 6], [3, 11, 1, 9], [15, 7, 13, 5]];
+
+    fn rgb_of(c: u32) -> [i32; 3] {
+        [
+            (c >> 16 & 255) as i32,
+            (c >> 8 & 255) as i32,
+            (c & 255) as i32,
+        ]
+    }
+
+    /// How far apart two colours look: the channels weighted as the eye
+    /// sees their differences.
+    fn dist(a: [i32; 3], b: [i32; 3]) -> i32 {
+        let (r, g, bl) = (a[0] - b[0], a[1] - b[1], a[2] - b[2]);
+        2 * r * r + 4 * g * g + 3 * bl * bl
+    }
+
+    pub fn nearest(pal: &[u32], c: [i32; 3]) -> usize {
+        let mut best = (0, i32::MAX);
+        for (i, &p) in pal.iter().enumerate() {
+            let d = dist(rgb_of(p), c);
+            if d < best.1 {
+                best = (i, d);
+            }
+        }
+        best.0
+    }
+
+    /// The pair of entries (a, b) and the number of a tile's 16 cells that
+    /// take b, for the mix nearest c. A mix of colours far apart costs a
+    /// little more (it looks grainy), so a near pair wins over black and
+    /// white for a grey.
+    fn mix(pal: &[u32], c: [i32; 3]) -> (usize, usize, u32) {
+        let mut best = (0, 0, 0, i32::MAX);
+        for (i, &pa) in pal.iter().enumerate() {
+            let a = rgb_of(pa);
+            for (j, &pb) in pal.iter().enumerate().skip(i) {
+                let b = rgb_of(pb);
+                let grain = if i == j { 0 } else { dist(a, b) / 64 };
+                for k in 0..=16i32 {
+                    if i == j && k > 0 {
+                        break;
+                    }
+                    let m = [
+                        (a[0] * (16 - k) + b[0] * k) / 16,
+                        (a[1] * (16 - k) + b[1] * k) / 16,
+                        (a[2] * (16 - k) + b[2] * k) / 16,
+                    ];
+                    let e = dist(m, c) + if k == 0 || k == 16 { 0 } else { grain };
+                    if e < best.3 {
+                        best = (i, j, k as u32, e);
+                    }
+                }
+            }
+        }
+        (best.0, best.1, best.2)
+    }
+
+    /// The pixel for a colour: its entry, or a dithered colour.
+    pub fn pixel(pal: &[u32], r: u8, g: u8, b: u8) -> u32 {
+        let c = [r as i32, g as i32, b as i32];
+        let n = nearest(pal, c);
+        if dist(rgb_of(pal[n]), c) <= CLOSE {
+            return n as u32;
+        }
+        match mix(pal, c) {
+            (a, _, 0) => a as u32,
+            (_, b, 16) => b as u32,
+            _ => DITHER | (r as u32) << 16 | (g as u32) << 8 | b as u32,
+        }
+    }
+
+    /// A pixel the server can take: a dithered colour's nearest entry
+    /// (TrueColor pixels as they are).
+    pub fn solid(pal: &[u32], pixel: u32) -> u32 {
+        if pal.is_empty() || pixel & DITHER == 0 {
+            pixel
+        } else {
+            nearest(pal, rgb_of(pixel)) as u32
+        }
+    }
+
+    /// A dithered colour's tile: 4 rows of 4 entries.
+    pub fn tile(pal: &[u32], rgb: u32) -> [u8; 16] {
+        let (a, b, k) = mix(pal, rgb_of(rgb));
+        let mut t = [0u8; 16];
+        for (y, row) in BAYER4.iter().enumerate() {
+            for (x, &v) in row.iter().enumerate() {
+                t[y * 4 + x] = if v < k { b as u8 } else { a as u8 };
+            }
+        }
+        t
+    }
+
+    /// RGB 5:6:5 -> the nearest entry.
+    pub fn lut565(pal: &[u32]) -> Vec<u8> {
+        (0..65536u32)
+            .map(|p| {
+                let c = [
+                    ((p >> 11 & 31) * 255 / 31) as i32,
+                    ((p >> 5 & 63) * 255 / 63) as i32,
+                    ((p & 31) * 255 / 31) as i32,
+                ];
+                nearest(pal, c) as u8
+            })
+            .collect()
+    }
+
+    /// An RGB565 picture (rows of w) as entries, by error diffusion: each
+    /// pixel's error goes on to its neighbours right and below.
+    pub fn dither565(pal: &[u32], lut: &[u8], px: &[u8], w: usize, h: usize) -> Vec<u8> {
+        let ent: Vec<[i32; 3]> = pal.iter().map(|&p| rgb_of(p)).collect();
+        let mut out = Vec::with_capacity(w * h);
+        // errors in 16ths, for this row and the next, a pixel either side
+        let mut cur = vec![[0i32; 3]; w + 2];
+        let mut next = vec![[0i32; 3]; w + 2];
+        for y in 0..h {
+            for x in 0..w {
+                let i = (y * w + x) * 2;
+                let p = u16::from_le_bytes([px[i], px[i + 1]]) as u32;
+                let src = [
+                    ((p >> 11 & 31) * 255 / 31) as i32,
+                    ((p >> 5 & 63) * 255 / 63) as i32,
+                    ((p & 31) * 255 / 31) as i32,
+                ];
+                let mut c = [0i32; 3];
+                for i in 0..3 {
+                    c[i] = (src[i] + cur[x + 1][i] / 16).clamp(0, 255);
+                }
+                let key =
+                    (c[0] as usize >> 3) << 11 | (c[1] as usize >> 2) << 5 | c[2] as usize >> 3;
+                let e_ix = lut[key] as usize;
+                out.push(e_ix as u8);
+                for i in 0..3 {
+                    let e = c[i] - ent[e_ix][i];
+                    cur[x + 2][i] += e * 7;
+                    next[x][i] += e * 3;
+                    next[x + 1][i] += e * 5;
+                    next[x + 2][i] += e;
+                }
+            }
+            std::mem::swap(&mut cur, &mut next);
+            next.iter_mut().for_each(|e| *e = [0; 3]);
+        }
+        out
     }
 }

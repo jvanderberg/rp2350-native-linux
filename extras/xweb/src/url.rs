@@ -18,6 +18,16 @@ pub struct Url {
 }
 
 impl Url {
+    /// Its strings no bigger than what they hold.
+    pub fn shrink(&mut self) {
+        self.scheme.shrink_to_fit();
+        self.host.shrink_to_fit();
+        self.path.shrink_to_fit();
+        if let Some(f) = &mut self.fragment {
+            f.shrink_to_fit();
+        }
+    }
+
     /// An absolute URL, or None.
     pub fn parse(s: &str) -> Option<Url> {
         let s = s.trim();

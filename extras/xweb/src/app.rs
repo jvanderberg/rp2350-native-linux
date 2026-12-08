@@ -10,7 +10,7 @@
 
 use crate::doc::*;
 use crate::html;
-use crate::image::{self, Img565};
+use crate::image::{self, Img};
 use crate::layout::{self, Item, Layout, Measure};
 use crate::net::{self, Fetch, Net, Poll, Request, Response};
 use crate::url::{self, Url};
@@ -235,6 +235,9 @@ enum Btn {
 
 pub struct App {
     x: X11,
+    /// a palette screen's colours, for reducing images to its entries
+    /// (made at the first image)
+    pal: Option<image::Palette>,
     fonts: Fonts,
     net: Net,
     o: Opts,
@@ -303,6 +306,7 @@ impl App {
         let net = Net::new(&o.user_agent);
         let mut a = App {
             x,
+            pal: None,
             fonts: Fonts {
                 slots: [None; 64],
                 opened: 0,
@@ -627,8 +631,8 @@ impl App {
         }
     }
 
-    fn show_doc(&mut self, doc: Doc, restore: Option<i32>, note: Option<String>) {
-        // the old page's images live on the server: free them
+    /// The page shown let go of, and its images on the server freed.
+    fn drop_page(&mut self) {
         if let Some(old) = self.page.take() {
             for i in old.doc.images {
                 if let ImgState::Ready { canvas, .. } = i.state {
@@ -636,6 +640,10 @@ impl App {
                 }
             }
         }
+    }
+
+    fn show_doc(&mut self, doc: Doc, restore: Option<i32>, note: Option<String>) {
+        self.drop_page();
         let title: String = doc.title.chars().take(120).fold(String::new(), |mut s, c| {
             html::push_latin1(&mut s, c);
             s
@@ -767,6 +775,9 @@ impl App {
             );
         }
         let ct_header = r.header("content-type").map(str::to_string);
+        // this replaces the page shown: that one let go of first, so the
+        // two are never held at once
+        self.drop_page();
         let doc = if ct.starts_with("text/html")
             || ct.starts_with("application/xhtml")
             || ct.is_empty()
@@ -787,7 +798,7 @@ impl App {
                 attr_h: None,
                 state: ImgState::Loading,
             };
-            img.state = self.make_image(&r.body, None);
+            img.state = self.make_image(r.body, None);
             d.images.push(img);
             d.blocks.push(Block {
                 indent: 0,
@@ -827,16 +838,15 @@ impl App {
         for it in &p.lay.items {
             if let Item::Image { idx, y, h, .. } = it.item {
                 let img = &p.doc.images[idx as usize];
-                if !matches!(img.state, ImgState::Pending) || img.url.is_none() {
+                if !matches!(img.state, ImgState::Pending | ImgState::Evicted { .. })
+                    || img.url.is_none()
+                {
                     continue;
                 }
-                let d: i64 = if y + h >= top && y < bottom {
-                    0
-                } else if y >= bottom {
-                    (y - bottom) as i64
-                } else {
-                    (top - y) as i64 * 2
-                };
+                let d = view_distance(y, h, top, bottom);
+                if self.o.img_near && d > (bottom - top) as i64 {
+                    continue; // not near: when it comes near
+                }
                 if best.is_none_or(|(bd, _)| d < bd) {
                     best = Some((d, idx));
                 }
@@ -857,7 +867,7 @@ impl App {
             img.state = ImgState::Loading;
             if u.scheme == "data" {
                 let st = match net::data_url(&u) {
-                    Some((_, b)) if b.len() <= self.o.img_bytes => self.make_image(&b, Some(idx)),
+                    Some((_, b)) if b.len() <= self.o.img_bytes => self.make_image(b, Some(idx)),
                     Some(_) => ImgState::Failed("too big".into()),
                     None => ImgState::Failed("bad data: URL".into()),
                 };
@@ -898,7 +908,12 @@ impl App {
             .doc
             .images
             .iter()
-            .filter(|i| matches!(i.state, ImgState::Ready { .. } | ImgState::Failed(_)))
+            .filter(|i| {
+                matches!(
+                    i.state,
+                    ImgState::Ready { .. } | ImgState::Evicted { .. } | ImgState::Failed(_)
+                )
+            })
             .count();
         let failed = p
             .doc
@@ -906,7 +921,10 @@ impl App {
             .iter()
             .filter(|i| matches!(i.state, ImgState::Failed(_)))
             .count();
-        let s = if done < total {
+        // (-imgnear: those far from the view wait, and aren't counted
+        // as loading)
+        let busy = self.img.is_some() || self.next_image().is_some();
+        let s = if done < total && busy {
             format!("Images {done} of {total}")
         } else if failed > 0 {
             format!("{} images, {failed} not shown", total)
@@ -919,15 +937,19 @@ impl App {
     }
 
     /// Decode and send an image to the server.
-    fn make_image(&mut self, data: &[u8], idx: Option<u32>) -> ImgState {
+    fn make_image(&mut self, data: Vec<u8>, idx: Option<u32>) -> ImgState {
         let want = idx.and_then(|i| {
             let img = &self.page.as_ref()?.doc.images[i as usize];
             Some((img.attr_w?, img.attr_h?))
         });
+        if self.pal.is_none() && self.x.palette_screen() {
+            self.pal = Some(image::Palette::new(self.x.palette()));
+        }
         let lim = image::Limits {
             max_w: self.o.img_w.min(self.view_w() - 2 * layout::MARGIN).max(16),
             max_h: self.o.img_h,
             budget: self.o.img_budget,
+            pal: self.pal.as_ref(),
         };
         let bg = [255, 255, 255];
         match image::decode(data, want, &lim, bg) {
@@ -936,15 +958,60 @@ impl App {
         }
     }
 
-    fn upload(&mut self, img: Img565) -> ImgState {
+    fn upload(&mut self, img: Img) -> ImgState {
+        // the images already on the server: every canvas but the page's
+        let page = self.canvas.map_or(0, |(_, w, h)| self.x.canvas_cost(w, h));
+        let need = self.x.canvas_cost(img.w, img.h);
+        if self.o.img_near {
+            self.evict_far(need + page);
+        }
+        let held = self.x.canvas_bytes().saturating_sub(page);
+        if held + need > self.o.img_keep {
+            return ImgState::Failed("no room".into());
+        }
         let c = self.x.canvas(img.w, img.h);
         self.x.target(Some(c));
-        self.x.image565(0, 0, img.w, img.h, &img.px);
+        if img.indexed {
+            self.x.image8(0, 0, img.w, img.h, &img.px);
+        } else {
+            self.x.image565(0, 0, img.w, img.h, &img.px);
+        }
         self.x.target(None);
         ImgState::Ready {
             canvas: c,
             w: img.w,
             h: img.h,
+        }
+    }
+
+    /// Give back the images out of view, farthest first, until `need`
+    /// more bytes fit in the share of the server they may take.
+    fn evict_far(&mut self, need: usize) {
+        let vh = self.view_h();
+        let Some(p) = self.page.as_mut() else { return };
+        let (top, bottom) = (p.scroll, p.scroll + vh);
+        let mut far: Vec<(i64, u32)> = p
+            .lay
+            .items
+            .iter()
+            .filter_map(|it| match it.item {
+                Item::Image { idx, y, h, .. }
+                    if matches!(p.doc.images[idx as usize].state, ImgState::Ready { .. }) =>
+                {
+                    Some((view_distance(y, h, top, bottom), idx))
+                }
+                _ => None,
+            })
+            .filter(|&(d, _)| d > 0)
+            .collect();
+        far.sort_unstable();
+        while self.x.canvas_bytes() + need > self.o.img_keep {
+            let Some((_, idx)) = far.pop() else { break };
+            let img = &mut p.doc.images[idx as usize];
+            if let ImgState::Ready { canvas, w, h } = img.state {
+                self.x.free_canvas(canvas);
+                img.state = ImgState::Evicted { w, h };
+            }
         }
     }
 
@@ -1039,7 +1106,7 @@ impl App {
                     let st = if r.status != 200 {
                         ImgState::Failed(format!("HTTP {}", r.status))
                     } else {
-                        self.make_image(&r.body, Some(idx))
+                        self.make_image(r.body, Some(idx))
                     };
                     self.image_done(idx, st);
                     self.update_image_status();
@@ -1586,7 +1653,8 @@ impl App {
         let Some(u) = self
             .page
             .as_ref()
-            .and_then(|p| p.doc.links.get(link as usize - 1).cloned())
+            .and_then(|p| p.doc.links.get(link as usize - 1))
+            .and_then(|s| Url::parse(s))
         else {
             return;
         };
@@ -2061,7 +2129,7 @@ impl App {
                             .doc
                             .links
                             .get(*link as usize - 1)
-                            .is_some_and(|u| self.visited.contains(&u.to_string()));
+                            .is_some_and(|u| self.visited.contains(&**u));
                         if visited {
                             self.c.visited
                         } else {
@@ -2848,6 +2916,7 @@ pub fn dump(o: &Opts, addr: &str, images: bool) -> i32 {
             max_w: o.img_w.min(640 - SB_W - 2 * layout::MARGIN),
             max_h: o.img_h,
             budget: o.img_budget,
+            pal: None,
         };
         for (i, img) in doc.images.iter().enumerate() {
             let Some(iu) = &img.url else { continue };
@@ -2868,7 +2937,7 @@ pub fn dump(o: &Opts, addr: &str, images: bool) -> i32 {
             let want = img.attr_w.zip(img.attr_h);
             let res = data.and_then(|d| {
                 let n = d.len();
-                image::decode(&d, want, &ilim, [255, 255, 255]).map(|im| (n, im))
+                image::decode(d, want, &ilim, [255, 255, 255]).map(|im| (n, im))
             });
             match res {
                 Ok((n, im)) => out!(
@@ -2876,7 +2945,7 @@ pub fn dump(o: &Opts, addr: &str, images: bool) -> i32 {
                     n.div_ceil(1024),
                     im.w,
                     im.h,
-                    (im.px.len() * 2).div_ceil(1024),
+                    im.px.len().div_ceil(1024),
                     t.elapsed().as_millis()
                 ),
                 Err(e) => out!("img {i}: {iu}: {e}"),
@@ -2927,5 +2996,17 @@ fn fetch_blocking(
                 }
             }
         }
+    }
+}
+
+/// How far an image at y (h high) is from the view [top, bottom): 0 in
+/// it; above it counts double (reading goes down).
+fn view_distance(y: i32, h: i32, top: i32, bottom: i32) -> i64 {
+    if y + h >= top && y < bottom {
+        0
+    } else if y >= bottom {
+        (y - bottom) as i64
+    } else {
+        (top - y) as i64 * 2
     }
 }

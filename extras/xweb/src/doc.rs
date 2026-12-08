@@ -102,7 +102,18 @@ pub struct Block {
 pub enum ImgState {
     Pending,
     Loading,
-    Ready { canvas: Canvas, w: i32, h: i32 },
+    Ready {
+        canvas: Canvas,
+        w: i32,
+        h: i32,
+    },
+    /// Shown, then given back to make room for images nearer the view
+    /// (-imgnear); loaded again when it comes near. Its size stays, so
+    /// the page doesn't move.
+    Evicted {
+        w: i32,
+        h: i32,
+    },
     Failed(String),
 }
 
@@ -166,7 +177,9 @@ pub struct Doc {
     pub url: Url,
     pub title: String,
     pub blocks: Vec<Block>,
-    pub links: Vec<Url>,
+    /// Where each link goes, as text: parsed when followed (a parsed URL
+    /// is four strings, and a page has hundreds of links)
+    pub links: Vec<Box<str>>,
     pub images: Vec<Image>,
     pub fields: Vec<Field>,
     pub forms: Vec<Form>,
@@ -176,6 +189,35 @@ pub struct Doc {
 }
 
 impl Doc {
+    /// Every list and string no bigger than what it holds: built a push at a
+    /// time, they have up to twice that, and a page is kept as long as it's
+    /// shown (on the board, out of the few MB all programs share).
+    pub fn shrink(&mut self) {
+        for b in &mut self.blocks {
+            for it in &mut b.items {
+                if let Inline::Text { text, .. } = it {
+                    text.shrink_to_fit();
+                }
+            }
+            b.items.shrink_to_fit();
+        }
+        self.blocks.shrink_to_fit();
+        self.links.shrink_to_fit();
+        for i in &mut self.images {
+            i.alt.shrink_to_fit();
+            if let Some(u) = &mut i.url {
+                u.shrink();
+            }
+        }
+        self.images.shrink_to_fit();
+        self.fields.shrink_to_fit();
+        self.forms.shrink_to_fit();
+        for a in &mut self.anchors {
+            a.shrink_to_fit();
+        }
+        self.anchors.shrink_to_fit();
+    }
+
     pub fn empty(url: Url) -> Doc {
         Doc {
             url,

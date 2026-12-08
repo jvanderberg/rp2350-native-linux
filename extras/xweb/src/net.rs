@@ -146,9 +146,27 @@ struct Cookie {
     value: String,
 }
 
+/// No private keys: xweb shows no client certificate, and the provider's
+/// own loader brings in RSA, ECDSA and Ed25519 signing (about 50 KB of
+/// code, held in the memory all the board's programs share).
+#[derive(Debug)]
+struct NoKeys;
+
+impl rustls::crypto::KeyProvider for NoKeys {
+    fn load_private_key(
+        &self,
+        _: rustls::pki_types::PrivateKeyDer<'static>,
+    ) -> Result<Arc<dyn rustls::sign::SigningKey>, rustls::Error> {
+        Err(rustls::Error::General("no client keys".into()))
+    }
+}
+
 impl Net {
     pub fn new(user_agent: &str) -> Net {
-        let provider = Arc::new(rustls_rustcrypto::provider());
+        let provider = Arc::new(rustls::crypto::CryptoProvider {
+            key_provider: &NoKeys,
+            ..rustls_rustcrypto::provider()
+        });
         let roots = rustls::RootCertStore {
             roots: webpki_roots::TLS_SERVER_ROOTS.to_vec(),
         };
@@ -479,6 +497,21 @@ impl Fetch {
 
     /// Move bytes both ways. Ok(true) once something happened.
     fn pump(&mut self) -> Result<bool, String> {
+        let mut any = false;
+        loop {
+            let (progressed, full) = self.pump_step()?;
+            any |= progressed;
+            // a step stops at STEP_MAX: more may be waiting, maybe in
+            // rustls, where polling the socket wouldn't show it
+            if !full || self.phase == Phase::Done {
+                return Ok(any);
+            }
+        }
+    }
+
+    /// `pump`, up to STEP_MAX bytes in: whether something happened, and
+    /// whether it stopped at STEP_MAX.
+    fn pump_step(&mut self) -> Result<(bool, bool), String> {
         let mut progressed = false;
         let mut eof = false;
         let mut buf = [0u8; 4096];
@@ -508,7 +541,7 @@ impl Fetch {
                             }
                             Ok(n) => {
                                 data.extend_from_slice(&buf[..n]);
-                                if data.len() > 256 * 1024 {
+                                if data.len() > STEP_MAX {
                                     break;
                                 }
                             }
@@ -565,13 +598,14 @@ impl Fetch {
                             }
                         }
                         progressed |= moved;
-                        if !moved || eof || data.len() > 256 * 1024 {
+                        if !moved || eof || data.len() > STEP_MAX {
                             break;
                         }
                     }
                 }
             }
         }
+        let full = data.len() > STEP_MAX;
         if !data.is_empty() {
             self.got_any = true;
             self.received += data.len();
@@ -596,7 +630,7 @@ impl Fetch {
         if progressed {
             self.last_activity = Instant::now();
         }
-        Ok(progressed)
+        Ok((progressed, full))
     }
 
     fn feed(&mut self, data: &[u8]) -> Result<(), String> {
@@ -721,6 +755,18 @@ impl Fetch {
 
     fn push_body(&mut self, d: &[u8]) -> Result<(), String> {
         let room = self.req.max_bytes.saturating_sub(self.body.len());
+        // grow by doubling, but never past the limit: Vec's own doubling
+        // could hold twice the limit for a body that is then cut or refused
+        let take = d.len().min(room);
+        let len = self.body.len();
+        if self.body.capacity() - len < take {
+            let want = (self.body.capacity() * 2)
+                .min(self.req.max_bytes)
+                .max(len + take);
+            self.body
+                .try_reserve_exact(want - len)
+                .map_err(|_| "out of memory".to_string())?;
+        }
         if d.len() > room {
             if !self.req.truncate {
                 return Err(format!("bigger than {} KB", self.req.max_bytes / 1024));
@@ -774,6 +820,9 @@ impl Fetch {
             Framing::Chunked
         } else if let Some(n) = h("content-length").and_then(|v| v.trim().parse::<usize>().ok()) {
             self.expected = Some(n);
+            // room for it all at once (growing by doubling needs half as
+            // much again, twice over); if the heap has it
+            let _ = self.body.try_reserve_exact(n.min(self.req.max_bytes));
             let compressed = h("content-encoding").is_some_and(|e| e != "identity");
             if n > self.req.max_bytes && !self.req.truncate && !compressed {
                 return Err(format!(
@@ -790,6 +839,11 @@ impl Fetch {
         Ok(())
     }
 }
+
+/// The most read in one step before what came is looked at: a response
+/// over its limit is turned away at its head, not after it has all been
+/// read in (on the board, a few hundred KB more is enough to fail).
+const STEP_MAX: usize = 32 * 1024;
 
 fn find_head_end(b: &[u8]) -> Option<usize> {
     let crlf = b.windows(4).position(|w| w == b"\r\n\r\n");
@@ -884,7 +938,48 @@ fn gunzip(b: &[u8], limit: usize) -> Result<(Vec<u8>, bool), String> {
     if p > b.len() {
         return Err("bad gzip data".into());
     }
+    // The trailer says how big the data is: decompressed straight into a
+    // buffer that size, not one that doubles as it fills (which needs the
+    // old and the new at once, and on the board a block of that size).
+    if b.len() >= p + 8 {
+        let n = u32::from_le_bytes([
+            b[b.len() - 4],
+            b[b.len() - 3],
+            b[b.len() - 2],
+            b[b.len() - 1],
+        ]) as usize;
+        if n > 0 {
+            if let Some(r) = inflate_sized(&b[p..], n.min(limit), n > limit) {
+                return Ok(r);
+            }
+        }
+    }
     inflate(&b[p..], false, limit)
+}
+
+/// Raw deflate data into a buffer of `size` bytes, which `cut` says is
+/// less than all of it; None if it doesn't come out that size.
+fn inflate_sized(b: &[u8], size: usize, cut: bool) -> Option<(Vec<u8>, bool)> {
+    use miniz_oxide::inflate::core::{
+        decompress, inflate_flags::TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF, DecompressorOxide,
+    };
+    use miniz_oxide::inflate::TINFLStatus;
+    let mut out = Vec::new();
+    out.try_reserve_exact(size).ok()?;
+    out.resize(size, 0);
+    let mut d = Box::<DecompressorOxide>::default();
+    let (st, _, n) = decompress(
+        &mut d,
+        b,
+        &mut out,
+        0,
+        TINFL_FLAG_USING_NON_WRAPPING_OUTPUT_BUF,
+    );
+    match st {
+        TINFLStatus::Done if n == size => Some((out, false)),
+        TINFLStatus::HasMoreOutput if cut && n == size => Some((out, true)),
+        _ => None,
+    }
 }
 
 /// Decompress up to `limit` bytes; true when cut short (at the limit, or

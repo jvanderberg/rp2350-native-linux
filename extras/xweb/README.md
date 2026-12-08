@@ -96,9 +96,16 @@ POST, with in-memory cookies, so logins work until the browser exits.
 | `-imgsize WxH` | 480x360 | the largest an image is shown |
 | `-imgmem N` | 1024 | the memory an image's decoder may use, in KB |
 | `-pagekb N` | 512 | the most of a page kept, in KB; the rest is cut off |
+| `-imgkeep N` | 8192 | the most a page's images may take on the X server, in KB |
+| `-imgnear` | | load only the images within a screen of the view, and let go of those far from it when `-imgkeep` is full |
+| `-imgall` | default | load every image of a page |
 | `-ua STRING` | `xweb/0.1 (X11; RP2350 Linux; Mobile)` | the User-Agent |
 | `-dump URL` | | print the page as text, with its memory use, and exit (no X needed) |
 | `-dumpimages URL` | | the same, and load and measure every image |
+
+On a palette screen (the board's HDMI display, where the X server and xweb
+share a few MB) the options not given default to less: `-imgkb 128
+-imgsize 320x240 -imgmem 448 -imgkeep 256 -pagekb 256 -imgnear`.
 
 The User-Agent says "Mobile" so that sites send their small-screen pages,
 which suit the window better and are smaller. Wikipedia's desktop page,
@@ -139,11 +146,14 @@ Images use memory both while they are decoded and while they are shown. So:
   PNG is never in memory.
 - Each image is shrunk to the `width`/`height` the page gives, then to fit
   `-imgsize` and the window. The shrink averages the pixels. Transparency
-  is put over white. Then the picture is dithered to 16-bit RGB565
-  (Floyd-Steinberg), which looks much better than truncating to 16 bits.
-- The 16-bit picture is sent to the X server once, into a pixmap there, and
+  is put over white. Then the picture is dithered (Floyd-Steinberg) to
+  16-bit RGB565, or on a palette screen straight to the screen's colours,
+  a byte a pixel. A JPEG is reduced in the decoder's own buffer, and its
+  file is let go as soon as it is decoded.
+- The picture is sent to the X server once, into a pixmap there, and
   the program frees its copy. So a page full of pictures costs the board
-  little memory; it costs the X server's machine.
+  little memory; it costs the X server's machine (with `-imgnear`, only
+  the pictures near the view are there).
 - Images load one at a time, the nearest to the view first, after the page
   is shown. As each arrives the page is laid out again, keeping the same
   text in view. Ctrl+I or Escape stops
@@ -180,13 +190,14 @@ the board's clock avoids both.
 
 | File | What it is |
 |---|---|
-| `src/main.rs` | options, and the counting allocator behind `-dump`'s memory figures |
+| `src/main.rs` | options, and the counting allocator behind `-dump`'s memory figures (dlmalloc on Linux) |
 | `src/app.rs` | the window: toolbar, page drawing and scrolling, input, history, loading |
 | `src/net.rs` | HTTP/1.1 and TLS, without blocking, keep-alive, cookies, decompression, the clock |
 | `src/url.rs` | parsing and joining URLs, form encoding |
 | `src/html.rs` | the tokenizer, character sets, entities, and the fixed stylesheet that makes a `Doc` |
 | `src/doc.rs` | the document: blocks of text runs, images and form fields |
 | `src/layout.rs` | word wrapping and positions |
-| `src/image.rs` | PNG, JPEG and GIF decoding, shrinking and dithering to RGB565 |
+| `src/image.rs` | PNG, JPEG and GIF decoding, shrinking and dithering to RGB565 or a palette |
 | `src/x11.rs` | the X11 client (from the x11-direct library), with a 16-bit image upload added |
+| `vendor/jpeg-decoder/` | jpeg-decoder 0.3.2, patched never to start threads (`PATCHED.md`) |
 | `build.sh` | the board build (uses `atrans/atrans-v3-lld.ld` and `atrans/thumbv7em-atrans-linux-musleabi.json`) |

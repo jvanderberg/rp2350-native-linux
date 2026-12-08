@@ -651,6 +651,7 @@ pub fn parse(text: &str, url: &Url) -> Doc {
     b.flush();
     let mut doc = b.doc;
     doc.title = doc.title.split_whitespace().collect::<Vec<_>>().join(" ");
+    doc.shrink();
     doc
 }
 
@@ -726,7 +727,7 @@ impl Builder {
     }
 
     fn add_link(&mut self, u: Url) -> u32 {
-        self.doc.links.push(u);
+        self.doc.links.push(u.to_string().into_boxed_str());
         self.doc.links.len() as u32
     }
 

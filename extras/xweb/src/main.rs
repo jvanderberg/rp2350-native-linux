@@ -14,19 +14,46 @@ mod net;
 mod url;
 mod x11;
 
-use std::alloc::{GlobalAlloc, Layout, System};
+#[cfg(target_os = "linux")]
+use dlmalloc::GlobalDlmalloc as System;
+#[cfg(not(target_os = "linux"))]
+use std::alloc::System;
+use std::alloc::{GlobalAlloc, Layout};
 use std::process::exit;
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
-/// The system allocator, counting the bytes in use and the most ever in use,
-/// for -dump's report.
+/// The heap allocator, counting the bytes in use and the most ever in use,
+/// for -dump's report. On Linux it is dlmalloc rather than musl's mallocng:
+/// on the board a process's heap is one block that grows and shrinks only
+/// at its top, and mallocng (a mapping per group, groups part-used across
+/// its size classes) made it about twice what the page held; dlmalloc's
+/// best fit with coalescing keeps it within about a third more.
 struct Counting;
 static IN_USE: AtomicUsize = AtomicUsize::new(0);
 static PEAK: AtomicUsize = AtomicUsize::new(0);
 
+/// An allocation that fails is tried again for a while before giving up
+/// (Rust ends a program whose allocation fails): on the board the kernel
+/// makes room by swapping idle programs out to the SD card, which takes a
+/// moment (its own wait gives up after 3 s).
+const RETRY_FOR_MS: u32 = 4000;
+const RETRY_STEP_MS: u32 = 50;
+
+fn retry<F: FnMut() -> *mut u8>(mut f: F) -> *mut u8 {
+    let mut p = f();
+    let mut waited = 0;
+    while p.is_null() && waited < RETRY_FOR_MS {
+        // sleeping allocates nothing
+        std::thread::sleep(std::time::Duration::from_millis(RETRY_STEP_MS as u64));
+        waited += RETRY_STEP_MS;
+        p = f();
+    }
+    p
+}
+
 unsafe impl GlobalAlloc for Counting {
     unsafe fn alloc(&self, l: Layout) -> *mut u8 {
-        let p = unsafe { System.alloc(l) };
+        let p = retry(|| unsafe { System.alloc(l) });
         if !p.is_null() {
             let n = IN_USE.fetch_add(l.size(), Relaxed) + l.size();
             PEAK.fetch_max(n, Relaxed);
@@ -38,7 +65,7 @@ unsafe impl GlobalAlloc for Counting {
         IN_USE.fetch_sub(l.size(), Relaxed);
     }
     unsafe fn realloc(&self, p: *mut u8, l: Layout, new: usize) -> *mut u8 {
-        let q = unsafe { System.realloc(p, l, new) };
+        let q = retry(|| unsafe { System.realloc(p, l, new) });
         if !q.is_null() {
             if new >= l.size() {
                 let n = IN_USE.fetch_add(new - l.size(), Relaxed) + new - l.size();
@@ -84,6 +111,11 @@ pub struct Opts {
     pub img_budget: usize,
     /// The most bytes of a page kept (the rest is cut off)
     pub page_bytes: usize,
+    /// The most bytes a page's images may take on the X server
+    pub img_keep: usize,
+    /// Load only the images within a screen of the view (and give back
+    /// those far from it when the server's share is full)
+    pub img_near: bool,
     pub user_agent: String,
 }
 
@@ -95,10 +127,18 @@ const USAGE: &str = "usage: xweb [options] [URL]
   -imgkb N           largest image download, KB (default 200)
   -imgsize WxH       largest image shown (default 480x360)
   -imgmem N          memory an image's decoder may use, KB (default 1024)
+  -imgkeep N         the most a page's images take on the X server, KB
+                     (default 8192)
   -pagekb N          most of a page kept, KB (default 512)
+  -imgnear           load only images within a screen of the view, and let
+                     go of those far from it to make room
+  -imgall            load every image of a page (default)
   -ua STRING         the User-Agent header
   -dump URL          print the page as text and exit (no X needed)
-  -dumpimages URL    the same, and load and measure its images";
+  -dumpimages URL    the same, and load and measure its images
+On a palette display (the board's HDMI screen) the memory defaults are
+smaller, and images load as they come near: -imgkb 128 -imgsize 320x240
+-imgmem 448 -imgkeep 256 -pagekb 256 -imgnear";
 
 fn num(a: Option<String>) -> usize {
     a.and_then(|s| s.parse().ok()).unwrap_or_else(|| {
@@ -119,9 +159,11 @@ fn size(a: Option<String>) -> (i32, i32) {
 
 fn main() {
     // The JPEG decoder runs a thread per colour component for bigger
-    // pictures; Rust's default of 2 MiB of stack each is far too much here.
+    // pictures (the only threads here); Rust's default of 2 MiB of stack
+    // each is far too much on the board, where every stack comes out of
+    // the few MB all programs share. Their loops need little.
     if std::env::var_os("RUST_MIN_STACK").is_none() {
-        std::env::set_var("RUST_MIN_STACK", "65536");
+        std::env::set_var("RUST_MIN_STACK", "32768");
     }
     let mut o = Opts {
         url: None,
@@ -134,10 +176,16 @@ fn main() {
         img_h: 360,
         img_budget: 1024 * 1024,
         page_bytes: 512 * 1024,
+        img_keep: 8192 * 1024,
+        img_near: false,
         // "Mobile": sites send their small-screen pages, which suit 640x480
         user_agent: "xweb/0.1 (X11; RP2350 Linux; Mobile)".into(),
     };
     let mut dump: Option<(String, bool)> = None;
+    // which of the memory options were given: the rest get frugal defaults
+    // on a small server
+    let (mut set_kb, mut set_size, mut set_mem, mut set_keep, mut set_page, mut set_near) =
+        (false, false, false, false, false, false);
     let mut args = std::env::args().skip(1);
     while let Some(a) = args.next() {
         match a.as_str() {
@@ -145,10 +193,30 @@ fn main() {
             "-geometry" | "-g" => (o.width, o.height) = size(args.next()),
             "-images" => o.images = true,
             "-noimages" => o.images = false,
-            "-imgkb" => o.img_bytes = num(args.next()) * 1024,
-            "-imgsize" => (o.img_w, o.img_h) = size(args.next()),
-            "-imgmem" => o.img_budget = num(args.next()) * 1024,
-            "-pagekb" => o.page_bytes = num(args.next()) * 1024,
+            "-imgkb" => {
+                o.img_bytes = num(args.next()) * 1024;
+                set_kb = true;
+            }
+            "-imgsize" => {
+                (o.img_w, o.img_h) = size(args.next());
+                set_size = true;
+            }
+            "-imgmem" => {
+                o.img_budget = num(args.next()) * 1024;
+                set_mem = true;
+            }
+            "-imgkeep" => {
+                o.img_keep = num(args.next()) * 1024;
+                set_keep = true;
+            }
+            "-pagekb" => {
+                o.page_bytes = num(args.next()) * 1024;
+                set_page = true;
+            }
+            "-imgnear" | "-imgall" => {
+                o.img_near = a == "-imgnear";
+                set_near = true;
+            }
             "-ua" => o.user_agent = args.next().unwrap_or_default(),
             "-dump" => dump = Some((args.next().unwrap_or_default(), false)),
             "-dumpimages" => dump = Some((args.next().unwrap_or_default(), true)),
@@ -163,9 +231,9 @@ fn main() {
             }
         }
     }
-    o.img_w = o.img_w.max(16);
-    o.img_h = o.img_h.max(16);
     if let Some((u, imgs)) = dump {
+        o.img_w = o.img_w.max(16);
+        o.img_h = o.img_h.max(16);
         exit(app::dump(&o, &u, imgs));
     }
     let x = match x11::X11::open(o.display.as_deref()) {
@@ -175,5 +243,29 @@ fn main() {
             exit(1)
         }
     };
+    // A palette display is the board's own, whose server and this program
+    // share a few MB: keep what the page holds, here and there, small.
+    if x.palette_screen() {
+        if !set_kb {
+            o.img_bytes = 128 * 1024;
+        }
+        if !set_size {
+            (o.img_w, o.img_h) = (320, 240);
+        }
+        if !set_mem {
+            o.img_budget = 448 * 1024;
+        }
+        if !set_keep {
+            o.img_keep = 256 * 1024;
+        }
+        if !set_near {
+            o.img_near = true;
+        }
+        if !set_page {
+            o.page_bytes = 256 * 1024;
+        }
+    }
+    o.img_w = o.img_w.max(16);
+    o.img_h = o.img_h.max(16);
     app::App::new(x, o).run();
 }

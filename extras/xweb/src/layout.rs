@@ -146,7 +146,7 @@ pub fn image_size(img: &Image, m: &mut dyn Measure, avail: i32, lim: &Limits) ->
     let st = Style::NORMAL;
     let lh = m.ascent(st) + m.descent(st);
     match (&img.state, img.attr_w.zip(img.attr_h)) {
-        (ImgState::Ready { w, h, .. }, _) => (*w, *h),
+        (ImgState::Ready { w, h, .. } | ImgState::Evicted { w, h }, _) => (*w, *h),
         // not here yet: the room its tag asks for
         (ImgState::Pending | ImgState::Loading, Some((w, h))) => fit(w, h, max_w, lim.img_h),
         // a box with its alt text, or why it isn't shown
@@ -604,6 +604,14 @@ pub fn layout(doc: &Doc, width: i32, m: &mut dyn Measure, lim: &Limits) -> Layou
     let mut items = l.out;
     // markers and bars are added after their lines: keep the list in order of top
     items.sort_by_key(|p| p.top);
+    // no room to spare (they were built a push at a time); kept as long as
+    // the page is shown
+    for p in &mut items {
+        if let Item::Text { s, .. } = &mut p.item {
+            s.shrink_to_fit();
+        }
+    }
+    items.shrink_to_fit();
     Layout {
         items,
         height,
