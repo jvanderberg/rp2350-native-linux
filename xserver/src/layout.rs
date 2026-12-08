@@ -172,10 +172,26 @@ impl Server {
         self.note_rows(&changed);
     }
 
-    /// win's pixels, with a buffer: for what of it can't be seen.
+    /// win's pixels, with a buffer: for what of it can't be seen. A dormant
+    /// window's pixels were its background (as `restore` shows them), so
+    /// the new buffer starts as that.
     fn awake_pix(&self, win: u32) -> Option<PixRef> {
         let pix = self.wins.get(&win)?.pix.clone()?;
-        pix.borrow_mut().wake();
+        let mut p = pix.borrow_mut();
+        if !p.awake() {
+            p.wake();
+            if let Some(src) = self.bg_src(win) {
+                let spans: Vec<(i32, i32, i32)> = (0..p.ph).map(|y| (y, 0, p.pw)).collect();
+                Paint {
+                    func: 3,
+                    pm: !0,
+                    src,
+                    clip: Default::default(),
+                }
+                .spans(&mut p, &spans);
+            }
+        }
+        drop(p);
         Some(pix)
     }
 

@@ -547,7 +547,9 @@ static inline int glass_open_format(struct glass *g, uint32_t format, int flags)
     snprintf(path, sizeof path, "/dev/tty%d", g->vt);
     g->tty = open(path, O_RDWR | O_CLOEXEC);
     if (g->away == NULL || g->tty < 0) {
-        fprintf(stderr, "glass: %s: %s\n", path, strerror(errno));
+        fprintf(stderr, "glass: %s: %s\n", path, g->away == NULL ? "out of memory" : strerror(errno));
+        if (g->tty >= 0)
+            goto fail_tty;
         goto fail_map;
     }
     if (ioctl(g->tty, GLASS_KDGKBMODE_, &g->kbmode) < 0) {
@@ -617,11 +619,36 @@ fail_tty:
     close(g->tty);
 fail_map:
     free(g->away);
+    g->away = NULL;
     munmap((void *)g->area, GLASS_MAP_);
 fail_fd:
     close(g->fd);
     g->fd = -1;
     return -1;
+}
+
+/* Whether glass_open_format(format) could have the display: this program
+ * is on one of its consoles, and the display's core 1 and mode can show
+ * format. Takes nothing. 1, or 0 (having said why on stderr if the
+ * display can't show it). */
+static inline int glass_probe(uint32_t format)
+{
+    struct glass g;
+    int ok;
+
+    memset(&g, 0, sizeof g);
+    if (glass_format_(&g, format) < 0 || glass_vt_() <= 0)
+        return 0;
+    g.fd = open("/dev/glass", O_RDWR | O_CLOEXEC);
+    if (g.fd < 0)
+        return 0;
+    g.area = mmap(NULL, GLASS_MAP_, PROT_READ | PROT_WRITE, MAP_SHARED, g.fd, 0);
+    ok = g.area != MAP_FAILED && g.area[0] == GLASS_MAGIC_ &&
+         glass_rd_(&g, GLASS_VERSION_OFF_) == GLASS_VERSION_ && glass_can_show_(&g) == 0;
+    if (g.area != MAP_FAILED)
+        munmap((void *)g.area, GLASS_MAP_);
+    close(g.fd);
+    return ok;
 }
 
 /* The display and the console, 320x200 with 8-bit pixels in two

@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
 #[cfg(unix)]
@@ -136,6 +136,67 @@ pub struct Inherited {
     pub conn: Option<i32>,
 }
 
+/// Held while an inherited socket's accept thread takes a connection and
+/// passes it on; true once the server is ending, so it takes no more. What
+/// is still queued then stays on the socket for glassterm, which listens
+/// again when this process has ended.
+static ACCEPT_GATE: Mutex<bool> = Mutex::new(false);
+
+/// The gate (`ACCEPT_GATE`): with it held, no connection is being taken
+/// that hasn't been sent on as a Msg::Accept.
+pub fn accept_gate() -> MutexGuard<'static, bool> {
+    ACCEPT_GATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Take connections on an inherited listener, through the gate.
+#[cfg(target_os = "linux")]
+fn accept_inherited(l: UnixListener, nt: Notify) {
+    use std::os::fd::AsRawFd;
+    if l.set_nonblocking(true).is_err() {
+        // without it an accept could block holding the gate: no gate
+        spawn(move || {
+            for s in l.incoming().flatten() {
+                accepted(Stream::Unix(s), &nt);
+            }
+        });
+        return;
+    }
+    spawn(move || loop {
+        let mut p = libc::pollfd {
+            fd: l.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one pollfd, alive for the call.
+        if unsafe { libc::poll(&mut p, 1, -1) } < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        let g = accept_gate();
+        if *g {
+            // ending: leave it for glassterm
+            drop(g);
+            thread::sleep(std::time::Duration::from_millis(50));
+            continue;
+        }
+        if let Ok((s, _)) = l.accept() {
+            let _ = s.set_nonblocking(false);
+            accepted(Stream::Unix(s), &nt);
+        }
+    });
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn accept_inherited(l: UnixListener, nt: Notify) {
+    spawn(move || {
+        for s in l.incoming().flatten() {
+            accepted(Stream::Unix(s), &nt);
+        }
+    });
+}
+
 /// Listen on display n's local socket (on Windows, TCP on 127.0.0.1).
 fn listen_local(n: u32, inherited: Inherited, notify: &Notify) -> io::Result<String> {
     #[cfg(unix)]
@@ -150,12 +211,7 @@ fn listen_local(n: u32, inherited: Inherited, notify: &Notify) -> io::Result<Str
         if let Some(fd) = inherited.listener {
             // SAFETY: as above, a listening Unix socket.
             let l = unsafe { UnixListener::from_raw_fd(fd) };
-            let nt = notify.clone();
-            spawn(move || {
-                for s in l.incoming().flatten() {
-                    accepted(Stream::Unix(s), &nt);
-                }
-            });
+            accept_inherited(l, notify.clone());
             return Ok(socket_path(n));
         }
         let dir = "/tmp/.X11-unix";

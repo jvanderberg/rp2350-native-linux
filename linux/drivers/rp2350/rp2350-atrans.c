@@ -1685,7 +1685,10 @@ static void text_put(struct atrans_text *t, bool out)
 		t->out--;
 	if (--t->users) {
 		mutex_unlock(&text_lock);
-		/* the users left may all be out now */
+		/* the users left may all be out now. t outlives this without
+		 * our reference: nothing sleeps (UP, no preemption) until
+		 * text_maybe_evict has load_mutex or has returned, and the
+		 * last put waits for load_mutex before it frees t */
 		text_maybe_evict(t);
 		return;
 	}
@@ -1780,10 +1783,10 @@ static int text_load(struct atrans_text *t)
 	mutex_lock(&t->load_mutex);
 	if (t->kva)
 		goto out;		/* another user read it in */
-	if (i_size_read(t->inode) != t->isize) {
+	{
 		struct timespec64 m = inode_get_mtime(t->inode);
 
-		if (!timespec64_equal(&m, &t->mtime)) {
+		if (i_size_read(t->inode) != t->isize || !timespec64_equal(&m, &t->mtime)) {
 			pr_warn_ratelimited("rp2350-atrans: inode %lu changed since it was run: its text can't be read in again\n",
 					    t->inode->i_ino);
 			err = -EIO;
@@ -2408,10 +2411,13 @@ int rp2350_atrans_access(struct mm_struct *mm, unsigned long addr, void *buf, in
 	    addr < ATRANS_TEXT + mm_tsize(mm)) {
 		/* text is never dirty in the cache: read its block uncached */
 		struct atrans_text *t = mm->context.atrans->text;
+		/* read once: nothing below sleeps (UP, no preemption), so no
+		 * eviction or pool move of the block runs during the copy */
+		unsigned long tkva = READ_ONCE(t->kva);
 
 		len = min_t(unsigned long, len, ATRANS_TEXT + t->size - addr);
-		if (t->kva)
-			memcpy(buf, notrans(t->kva) + (addr - ATRANS_TEXT), len);
+		if (tkva)
+			memcpy(buf, notrans(tkva) + (addr - ATRANS_TEXT), len);
 		else
 			len = 0;	/* evicted: all its users are swapped out */
 	} else if (!kva || len <= 0 || addr < ATRANS_WINDOW + (write ? ATRANS_TPSIZE : 0) ||

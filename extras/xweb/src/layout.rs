@@ -146,7 +146,12 @@ pub fn image_size(img: &Image, m: &mut dyn Measure, avail: i32, lim: &Limits) ->
     let st = Style::NORMAL;
     let lh = m.ascent(st) + m.descent(st);
     match (&img.state, img.attr_w.zip(img.attr_h)) {
-        (ImgState::Ready { w, h, .. } | ImgState::Evicted { w, h }, _) => (*w, *h),
+        (
+            ImgState::Ready { w, h, .. }
+            | ImgState::Evicted { w, h }
+            | ImgState::Reloading { w, h },
+            _,
+        ) => (*w, *h),
         // not here yet: the room its tag asks for
         (ImgState::Pending | ImgState::Loading, Some((w, h))) => fit(w, h, max_w, lim.img_h),
         // a box with its alt text, or why it isn't shown

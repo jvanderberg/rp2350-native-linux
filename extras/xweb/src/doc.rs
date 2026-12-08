@@ -114,6 +114,11 @@ pub enum ImgState {
         w: i32,
         h: i32,
     },
+    /// Evicted, and loading again: its size stays meanwhile.
+    Reloading {
+        w: i32,
+        h: i32,
+    },
     Failed(String),
 }
 

@@ -162,6 +162,8 @@ struct Board {
     /// End with the last client, once there was one.
     once: bool,
     had_client: bool,
+    /// Quitting because the last client closed (not for a signal).
+    last_closed: bool,
 }
 
 /// Handle one message from the network, stdin, a signal or an input
@@ -192,6 +194,7 @@ fn handle(srv: &mut Server, board: &mut Board, msg: Msg, notify: &Notify) -> boo
                 srv.close_client(cid);
             }
             if board.once && srv.conns.is_empty() {
+                board.last_closed = true;
                 return false;
             }
         }
@@ -286,6 +289,8 @@ fn main() {
         input::start(notify.clone());
     }
     let mut check = std::env::var_os("CRYSTALX_DAMAGECHECK").map(|_| (Vec::new(), 0u64));
+    // held from the decision to end until the process exits (`accept_gate`)
+    let mut gate = None;
     loop {
         // a draw waiting: no longer than until it's due
         let due = board_due(&board);
@@ -310,6 +315,24 @@ fn main() {
                 }
             }
             if !handle(&mut srv, &mut board, m, &notify) {
+                if board.last_closed && args.inherited.listener.is_some() {
+                    // a client may have connected meanwhile: the gate
+                    // held, every connection taken is in rx, and the rest
+                    // are left for glassterm
+                    let mut g = net::accept_gate();
+                    *g = true;
+                    let pending: Vec<Msg> = rx.try_iter().collect();
+                    if pending.iter().any(|m| matches!(m, Msg::Accept(..))) {
+                        *g = false;
+                        drop(g);
+                        board.last_closed = false;
+                        for m in pending {
+                            notify(m);
+                        }
+                        continue;
+                    }
+                    gate = Some(g);
+                }
                 break;
             }
         }
@@ -338,6 +361,10 @@ fn main() {
     // the console back as it was (Glass's drop)
     #[cfg(target_os = "linux")]
     drop(board);
+    if gate.is_some() {
+        // exit with it held: no accept between here and the end
+        std::process::exit(0);
+    }
 }
 
 /// Debug: a copy of the screen kept by its noted rows only, checked

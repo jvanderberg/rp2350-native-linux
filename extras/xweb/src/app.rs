@@ -28,6 +28,8 @@ const LINE_STEP: i32 = 40;
 
 const ACCEPT_HTML: &str = "text/html,application/xhtml+xml,text/plain;q=0.9,*/*;q=0.5";
 const ACCEPT_IMG: &str = "image/png,image/jpeg,image/gif;q=0.9,*/*;q=0.1";
+/// An image the share of the server (-imgkeep) had no room for.
+const NO_ROOM: &str = "no room";
 
 const START: &str = r#"<html><head><title>xweb</title></head><body>
 <h1>xweb</h1>
@@ -572,8 +574,12 @@ impl App {
         self.cancel_loads();
         if let Some(p) = self.page.as_mut() {
             for i in &mut p.doc.images {
-                if matches!(i.state, ImgState::Pending | ImgState::Loading) {
-                    i.state = ImgState::Failed("stopped".into());
+                match i.state {
+                    ImgState::Pending | ImgState::Loading => {
+                        i.state = ImgState::Failed("stopped".into())
+                    }
+                    ImgState::Reloading { w, h } => i.state = ImgState::Evicted { w, h },
+                    _ => {}
                 }
             }
         }
@@ -864,7 +870,11 @@ impl App {
             let referer = Some(p.doc.url.without_fragment().to_string());
             let img = &mut p.doc.images[idx as usize];
             let Some(u) = img.url.clone() else { continue };
-            img.state = ImgState::Loading;
+            // an evicted one keeps its size while it loads again
+            img.state = match img.state {
+                ImgState::Evicted { w, h } => ImgState::Reloading { w, h },
+                _ => ImgState::Loading,
+            };
             if u.scheme == "data" {
                 let st = match net::data_url(&u) {
                     Some((_, b)) if b.len() <= self.o.img_bytes => self.make_image(b, Some(idx)),
@@ -962,12 +972,17 @@ impl App {
         // the images already on the server: every canvas but the page's
         let page = self.canvas.map_or(0, |(_, w, h)| self.x.canvas_cost(w, h));
         let need = self.x.canvas_cost(img.w, img.h);
+        if need > self.o.img_keep {
+            return ImgState::Failed("too big".into());
+        }
         if self.o.img_near {
-            self.evict_far(need + page);
+            self.evict_far(need, page);
         }
         let held = self.x.canvas_bytes().saturating_sub(page);
         if held + need > self.o.img_keep {
-            return ImgState::Failed("no room".into());
+            // the share is full of images near the view: tried again
+            // when the view moves (`set_scroll`)
+            return ImgState::Failed(NO_ROOM.into());
         }
         let c = self.x.canvas(img.w, img.h);
         self.x.target(Some(c));
@@ -984,9 +999,11 @@ impl App {
         }
     }
 
-    /// Give back the images out of view, farthest first, until `need`
-    /// more bytes fit in the share of the server they may take.
-    fn evict_far(&mut self, need: usize) {
+    /// Give back the images far from the view (farther than `next_image`
+    /// loads, so they aren't loaded again at once), farthest first, until
+    /// `need` more bytes fit in the share of the server they may take
+    /// (the page's own canvas, `page` bytes, isn't in it).
+    fn evict_far(&mut self, need: usize, page: usize) {
         let vh = self.view_h();
         let Some(p) = self.page.as_mut() else { return };
         let (top, bottom) = (p.scroll, p.scroll + vh);
@@ -1002,10 +1019,10 @@ impl App {
                 }
                 _ => None,
             })
-            .filter(|&(d, _)| d > 0)
+            .filter(|&(d, _)| d > (bottom - top) as i64)
             .collect();
         far.sort_unstable();
-        while self.x.canvas_bytes() + need > self.o.img_keep {
+        while self.x.canvas_bytes().saturating_sub(page) + need > self.o.img_keep {
             let Some((_, idx)) = far.pop() else { break };
             let img = &mut p.doc.images[idx as usize];
             if let ImgState::Ready { canvas, w, h } = img.state {
@@ -1132,6 +1149,15 @@ impl App {
             let ns = s.clamp(0, max);
             changed = ns != p.scroll;
             p.scroll = ns;
+            if changed && self.o.img_near {
+                // what didn't fit may now: those near the view were given
+                // room by moving it
+                for i in &mut p.doc.images {
+                    if matches!(i.state, ImgState::Failed(ref s) if s == NO_ROOM) {
+                        i.state = ImgState::Pending;
+                    }
+                }
+            }
         }
         if changed {
             self.refresh_hover();
@@ -1704,7 +1730,11 @@ impl App {
         } else {
             if let Some((_, idx)) = self.img.take() {
                 if let Some(p) = self.page.as_mut() {
-                    p.doc.images[idx as usize].state = ImgState::Pending;
+                    let st = &mut p.doc.images[idx as usize].state;
+                    *st = match *st {
+                        ImgState::Reloading { w, h } => ImgState::Evicted { w, h },
+                        _ => ImgState::Pending,
+                    };
                 }
             }
             self.set_status("Images off", false);

@@ -164,6 +164,7 @@ const DMA_CH_READ_ADDR: u32 = 0x00;
 const DMA_CH_WRITE_ADDR: u32 = 0x04;
 const DMA_CH_CTRL_TRIG: u32 = 0x0c;
 const DMA_BUSY: u32 = 1 << 26;
+const DMA_EN: u32 = 1;
 /// Flash and PSRAM, every alias: 0x10000000-0x1fffffff.
 #[inline(always)]
 const fn in_xip(a: u32) -> bool {
@@ -171,7 +172,8 @@ const fn in_xip(a: u32) -> bool {
 }
 
 /// Whether anything but the CPUs still reads or writes flash or PSRAM: the
-/// XIP stream running, or a DMA channel busy with an address there. The
+/// XIP stream running, or a DMA channel busy with an address there (and
+/// enabled: one paused, EN cleared, keeps BUSY but starts nothing more). The
 /// bootrom's flash functions never return if the QMI is fetched from in
 /// direct mode, which hangs the whole chip (Linux's RAM is that PSRAM), so
 /// a caller that left one running gets -EBUSY instead. Linux stops its
@@ -185,7 +187,7 @@ fn xip_in_use() -> bool {
     let mut ch = 0;
     while ch < DMA_CHANNELS {
         let base = DMA + 0x40 * ch;
-        if rd(base + DMA_CH_CTRL_TRIG) & DMA_BUSY != 0
+        if rd(base + DMA_CH_CTRL_TRIG) & (DMA_BUSY | DMA_EN) == DMA_BUSY | DMA_EN
             && (in_xip(rd(base + DMA_CH_READ_ADDR)) || in_xip(rd(base + DMA_CH_WRITE_ADDR)))
         {
             return true;
