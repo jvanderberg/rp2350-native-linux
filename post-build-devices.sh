@@ -475,6 +475,25 @@ esac
 # htop's box lines). Those clients all speak UTF-8.
 [ -n "$LC_ALL$LC_CTYPE$LANG" ] || export LANG=C.UTF-8
 S
+# X on the HDMI display: a login in glassterm on console N gets DISPLAY=:N,
+# glassterm's socket, which starts the console's X server for the first
+# client (extras/glassterm). login clears the environment, so it is set
+# here, from glassterm's /run/glassterm.N ("PID PTY on|off").
+cat > "$T/etc/profile.d/glass-x.sh" <<'S'
+if [ -z "$DISPLAY" ]; then
+  _gx_tty=$(tty 2>/dev/null)
+  for _gx_m in /run/glassterm.*; do
+    _gx_n=${_gx_m##*.}
+    case $_gx_n in ''|*[!0-9]*) continue ;; esac
+    read -r _gx_pid _gx_pty _gx_on < "$_gx_m" 2>/dev/null || continue
+    if [ "$_gx_pty" = "$_gx_tty" ] && [ -S "/tmp/.X11-unix/X$_gx_n" ]; then
+      export DISPLAY=":$_gx_n"
+      break
+    fi
+  done
+  unset _gx_tty _gx_m _gx_n _gx_pid _gx_pty _gx_on
+fi
+S
 # The console's getty (Buildroot's inittab line for "console") with the
 # terminal type of what /dev/console is: the HDMI display (the kernel's
 # last console= is tty0 when the USB port takes keyboards, boot/src/fdt.rs)

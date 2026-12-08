@@ -34,10 +34,13 @@
  * - Switching consoles: glassterm lets go of the display when you switch
  *   away (VT_PROCESS) and draws it all again when you come back. Started
  *   on a console not on view, it draws nothing until switched to.
- * - X: /run/glassterm.N (N its console) says "PID PTY on|off" (off: it
+ * - X: display :N (N its console) is glassterm's socket, and a login in
+ *   it gets DISPLAY=:N; the first client starts the console's X server
+ *   (x_start, below), so any X program runs on the display.
+ *   /run/glassterm.N says "PID PTY on|off" (off: it
  *   has let go of the display), for an X program
- *   run in it to find its console (../lib/x11.h) and the X server it
- *   starts to find glassterm (xserver/src/glass.rs). The server takes the
+ *   run in it to find its console (../lib/x11.h, with no DISPLAY) and the X server
+ *   to find glassterm (xserver/src/glass.rs). The server takes the
  *   console with SIGUSR1, as a switch away would, and gives it back with
  *   SIGUSR2 when it ends; glassterm then asks for the console's switches
  *   again (the server had them) and draws if its console is on view. A
@@ -64,6 +67,9 @@
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/mman.h>
+#include <sys/socket.h>
+#include <sys/stat.h>
+#include <sys/un.h>
 #include <sys/wait.h>
 #include <termios.h>
 #include <unistd.h>
@@ -467,6 +473,9 @@ static int saved_kd = KD_TEXT;
 static int my_vt;                       /* the console's number, 0: unknown */
 static char mark[32];                   /* /run/glassterm.N, once written */
 static char mark_pts[64];
+static int x_listen = -1;               /* display :N's socket, while ours */
+static char x_path[sizeof ((struct sockaddr_un *)0)->sun_path];  /* /tmp/.X11-unix/XN */
+static pid_t x_pid;                     /* its X server, while it runs */
 
 static void on_signal(int sig)
 {
@@ -996,6 +1005,165 @@ static void mark_write(const char *pts, int on)
     rename(tmp, mark);                  /* readers see all of it or none */
 }
 
+/* ---------- X: the console's display ---------- */
+
+/*
+ * Display :N (N this console) is glassterm's socket, /tmp/.X11-unix/XN,
+ * and a login on it gets DISPLAY=:N (/etc/profile.d/glass-x.sh). The
+ * console's X server starts when a client first connects: glassterm
+ * accepts that connection, reads the client's GLASS (the screen it asks
+ * for, as ../lib/x11.h takes it), and starts `crystalx :N --glass N` (or
+ * $CRYSTALX) with the socket and the connection. The server serves them
+ * and ends with its last client; glassterm then listens again. A display
+ * something else already serves is left to it.
+ */
+static void x_listen_open(void)
+{
+    struct sockaddr_un a;
+    int fd;
+
+    if (my_vt <= 0)
+        return;
+    if (mkdir("/tmp/.X11-unix", 01777) == 0)
+        chmod("/tmp/.X11-unix", 01777);
+    memset(&a, 0, sizeof a);
+    a.sun_family = AF_UNIX;
+    snprintf(a.sun_path, sizeof a.sun_path, "/tmp/.X11-unix/X%d", my_vt);
+    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return;
+    if (connect(fd, (struct sockaddr *)&a, sizeof a) == 0) {
+        close(fd);                      /* a server has it already */
+        return;
+    }
+    close(fd);
+    unlink(a.sun_path);
+    fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
+    if (fd < 0)
+        return;
+    if (bind(fd, (struct sockaddr *)&a, sizeof a) != 0 || listen(fd, 8) != 0) {
+        close(fd);
+        return;
+    }
+    x_listen = fd;
+    snprintf(x_path, sizeof x_path, "%s", a.sun_path);
+}
+
+/* A connection waiting on the socket, or -1. The socket stays blocking for
+ * the server (Rust's accept loop), so only this accept is not. */
+static int x_accept(void)
+{
+    int fl = fcntl(x_listen, F_GETFL), c;
+
+    fcntl(x_listen, F_SETFL, fl | O_NONBLOCK);
+    c = accept4(x_listen, NULL, NULL, SOCK_CLOEXEC);
+    fcntl(x_listen, F_SETFL, fl & ~O_NONBLOCK);
+    return c;
+}
+
+/* The client's GLASS (WxH or WxHxDEPTH): the new server's screen. */
+static void x_screen(int c, char *size, size_t sn, char *depth, size_t dn)
+{
+    struct ucred cr;
+    socklen_t len = sizeof cr;
+    char path[32], env[4096];
+    int fd, w, h, d;
+    ssize_t n;
+
+    if (getsockopt(c, SOL_SOCKET, SO_PEERCRED, &cr, &len) != 0 || cr.pid <= 0)
+        return;
+    snprintf(path, sizeof path, "/proc/%d/environ", (int)cr.pid);
+    fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0)
+        return;
+    n = read(fd, env, sizeof env - 1);
+    close(fd);
+    if (n <= 0)
+        return;
+    env[n] = '\0';
+    for (char *p = env; p < env + n; p += strlen(p) + 1) {
+        if (strncmp(p, "GLASS=", 6) != 0)
+            continue;
+        if (sscanf(p + 6, "%dx%d", &w, &h) == 2) {
+            snprintf(size, sn, "%dx%d", w, h);
+            if (sscanf(p + 6, "%dx%dx%d", &w, &h, &d) == 3)
+                snprintf(depth, dn, "%d", d);
+        }
+        return;
+    }
+}
+
+/* The first client: start the console's server with it. */
+static void x_start(void)
+{
+    char disp[16], vtn[16], lfd[16], cfd[16], size[16] = "640x480", depth[4] = "4";
+    char logp[32];
+    const char *server = getenv("CRYSTALX");
+    int c = x_accept();
+
+    if (c < 0)
+        return;
+    x_screen(c, size, sizeof size, depth, sizeof depth);
+    if (server == NULL || *server == '\0')
+        server = "crystalx";
+    snprintf(disp, sizeof disp, ":%d", my_vt);
+    snprintf(vtn, sizeof vtn, "%d", my_vt);
+    snprintf(lfd, sizeof lfd, "%d", x_listen);
+    snprintf(cfd, sizeof cfd, "%d", c);
+    snprintf(logp, sizeof logp, "/run/crystalx.%d.log", my_vt);
+    x_pid = fork();
+    if (x_pid == 0) {
+        int null = open("/dev/null", O_RDWR), log;
+
+        setsid();
+        log = open(logp, O_WRONLY | O_CREAT | O_TRUNC, 0644);
+        if (null >= 0)
+            dup2(null, 0);
+        /* its messages in the log: on the console they would show when it
+         * goes back to text */
+        dup2(log >= 0 ? log : null, 1);
+        dup2(log >= 0 ? log : null, 2);
+        for (int fd = 3; fd < 256; fd++)
+            if (fd != x_listen && fd != c)
+                close(fd);
+        fcntl(x_listen, F_SETFD, 0);
+        fcntl(c, F_SETFD, 0);
+        signal(SIGPIPE, SIG_DFL);
+        execlp(server, server, disp, "--glass", vtn, "--size", size, "--depth", depth,
+               "--listen-fd", lfd, "--conn-fd", cfd, (char *)NULL);
+        fprintf(stderr, "glassterm: can't run the X server %s: %s\n", server, strerror(errno));
+        _exit(127);
+    }
+    if (x_pid < 0)
+        x_pid = 0;
+    close(c);                           /* the server's, or dropped */
+}
+
+/* After SIGCHLD: whether the server has ended. One that failed leaves its
+ * clients' connections, which get an end instead of starting it again and
+ * again. */
+static void x_reap(void)
+{
+    int status, c;
+
+    if (x_pid <= 0 || waitpid(x_pid, &status, WNOHANG) != x_pid)
+        return;
+    x_pid = 0;
+    if (!WIFEXITED(status) || WEXITSTATUS(status) != 0)
+        while ((c = x_accept()) >= 0)
+            close(c);
+}
+
+static void x_listen_close(void)
+{
+    if (x_listen < 0)
+        return;
+    close(x_listen);
+    x_listen = -1;
+    if (x_pid <= 0)                     /* a running server still serves it */
+        unlink(x_path);
+}
+
 /*
  * -c N: console N as this process's own (its session's controlling
  * terminal), on view. Returns the console that was on view before (0:
@@ -1141,11 +1309,12 @@ static int run(char **cmd, int console)
         return GT_FAIL;
     }
     mark_write(ptsname(ptm), active);
+    x_listen_open();
     mouse_fd = mouse_open();
     redraw();
 
     while (!got_quit) {
-        struct pollfd p[4];
+        struct pollfd p[5];
         unsigned char buf[1024];
         int dirty = 0;
 
@@ -1158,10 +1327,19 @@ static int run(char **cmd, int console)
         p[3].fd = mouse_fd;             /* -1: none, poll skips it */
         p[3].events = POLLIN;
         p[3].revents = 0;
-        if (poll(p, 4, -1) < 0 && errno != EINTR)
+        p[4].fd = x_pid > 0 ? -1 : x_listen;   /* the server's while it runs */
+        p[4].events = POLLIN;
+        p[4].revents = 0;
+        if (poll(p, 5, -1) < 0 && errno != EINTR)
             break;
         while (read(sigpipe_fd[0], buf, sizeof buf) > 0)
             ;
+        if (got_chld) {
+            got_chld = 0;
+            x_reap();
+        }
+        if (p[4].revents & POLLIN)
+            x_start();
         if (got_rel) {
             got_rel = 0;
             active = 0;
@@ -1222,6 +1400,7 @@ static int run(char **cmd, int console)
     }
     if (mark[0])
         unlink(mark);
+    x_listen_close();
     console_restore();
     if (console && back > 0 && back != console)
         ioctl(tty, VT_ACTIVATE, back);
