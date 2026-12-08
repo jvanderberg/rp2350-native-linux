@@ -75,8 +75,12 @@ sed 's/\. = ALIGN(ALIGNOF(NEXT_SECTION));/. = ALIGN(8);/' "$REPO/atrans/atrans-v
 # The target spec gives the rest of the link (crt objects, -lgcc); rustc
 # finds the crt objects on the -L native paths.
 export RUSTC_BOOTSTRAP=1
-export RUSTFLAGS="-L native=$L -L native=$W -C link-arg=-T$REPO/atrans/atrans-v3-lld.ld"
-cargo +"$TC" build --release -Z build-std=std,panic_abort -Z json-target-spec \
+# A 64 KiB main stack, not the default 128: the deepest the server goes is
+# about 20 KiB, and the rest would come out of the memory every program on
+# the board shares.
+export RUSTFLAGS="-L native=$L -L native=$W -C link-arg=--defsym=__atrans_stack=0x10000 -C link-arg=-T$REPO/atrans/atrans-v3-lld.ld"
+cargo +"$TC" build --release -Z build-std=std,panic_abort \
+	-Z build-std-features=optimize_for_size -Z json-target-spec \
 	--target "$REPO/atrans/thumbv7em-atrans-linux-musleabi.json"
 B=$H/target/thumbv7em-atrans-linux-musleabi/release/crystalx
 if command -v arm-none-eabi-objdump > /dev/null; then

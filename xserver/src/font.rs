@@ -140,12 +140,19 @@ struct Bitmap {
     ymin: i32,
     w: i32,
     h: i32,
+    /// the advance, in device pixels (a monospaced glyph is centred by it)
+    adv: f32,
     a: Vec<u8>,
 }
+
+/// The glyph cache's most, in coverage bytes: past it the cache starts
+/// again (the board's server has a few hundred KiB for everything).
+const GLYPHS_MAX: usize = 96 * 1024;
 
 pub struct Catalog {
     faces: Vec<crate::face::Face>,
     glyphs: RefCell<HashMap<(u8, u32, u32), Rc<Bitmap>>>,
+    glyph_bytes: std::cell::Cell<usize>,
 }
 
 fn pt10(px: i32, res: i32) -> i32 {
@@ -158,6 +165,7 @@ impl Catalog {
         Catalog {
             faces,
             glyphs: RefCell::new(HashMap::new()),
+            glyph_bytes: std::cell::Cell::new(0),
         }
     }
 
@@ -451,14 +459,23 @@ impl Catalog {
             return g.clone();
         }
         let (m, a) = self.faces[FACE_OF[face as usize]].rasterize(c, em);
+        let size = a.len() + 64;
         let g = Rc::new(Bitmap {
             xmin: m.xmin,
             ymin: m.ymin,
             w: m.width as i32,
             h: m.height as i32,
+            adv: m.advance_width,
             a,
         });
-        self.glyphs.borrow_mut().insert(key, g.clone());
+        let mut glyphs = self.glyphs.borrow_mut();
+        if self.glyph_bytes.get() + size > GLYPHS_MAX {
+            glyphs.clear();
+            glyphs.shrink_to_fit();
+            self.glyph_bytes.set(0);
+        }
+        self.glyph_bytes.set(self.glyph_bytes.get() + size);
+        glyphs.insert(key, g.clone());
         g
     }
 
@@ -480,10 +497,9 @@ impl Catalog {
                     let off = if sp.spacing == 'p' {
                         0.0
                     } else {
-                        let adv = self.faces[FACE_OF[face as usize]]
-                            .metrics(c, em)
-                            .advance_width;
-                        ((sp.cell_w * s) as f32 - adv) / 2.0
+                        // the cached glyph's: metrics() would parse the
+                        // outline again, in soft floats, every time
+                        ((sp.cell_w * s) as f32 - g.adv) / 2.0
                     };
                     let gx = pen * s + off.round() as i32 + g.xmin;
                     let gy = y * s - (g.ymin + g.h);

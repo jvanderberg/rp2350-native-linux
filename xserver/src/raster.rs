@@ -117,7 +117,39 @@ fn px_set(v: &mut [u8], bits: u8, i: usize, x: u32) {
     v[b] = (v[b] & !(m << sh)) | ((x as u8 & m) << sh);
 }
 
+/// n zeroes, or None if the heap hasn't room (a request for a big pixmap
+/// is then refused instead of ending the server).
+fn zeroed<T: Clone + Default>(n: usize) -> Option<Vec<T>> {
+    let mut v = Vec::new();
+    v.try_reserve_exact(n).ok()?;
+    v.resize(n, T::default());
+    Some(v)
+}
+
 impl Buf {
+    /// `new`, or None if the heap hasn't room for it.
+    pub fn try_new(depth: u8, n: usize) -> Option<Buf> {
+        Some(match depth {
+            1 => Buf::Packed {
+                bits: 1,
+                n,
+                v: Mem::Own(zeroed(n.div_ceil(8))?),
+            },
+            2 => Buf::Packed {
+                bits: 2,
+                n,
+                v: Mem::Own(zeroed(n.div_ceil(4))?),
+            },
+            3..=4 => Buf::Packed {
+                bits: 4,
+                n,
+                v: Mem::Own(zeroed(n.div_ceil(2))?),
+            },
+            5..=8 => Buf::B8(zeroed(n)?),
+            _ => Buf::B32(zeroed(n)?),
+        })
+    }
+
     pub fn new(depth: u8, n: usize) -> Buf {
         match depth {
             1 => Buf::Packed {
@@ -346,6 +378,14 @@ impl Buf {
             Buf::Packed { n, .. } => *n,
             Buf::B8(v) => v.len(),
             Buf::B32(v) => v.len(),
+        }
+    }
+    /// The bytes its pixels take.
+    pub fn bytes(&self) -> usize {
+        match self {
+            Buf::Packed { bits, n, .. } => (n * *bits as usize).div_ceil(8),
+            Buf::B8(v) => v.len(),
+            Buf::B32(v) => v.len() * 4,
         }
     }
 }
@@ -617,6 +657,54 @@ impl Pix {
     pub fn new_ref(w: i32, h: i32, depth: u8, s: i32) -> PixRef {
         Rc::new(RefCell::new(Pix::new(w, h, depth, s)))
     }
+    /// A window's pixels while all of it is on the screen: its size, but
+    /// no buffer (`wake` makes one when part of it can't be seen).
+    pub fn dormant(w: i32, h: i32, depth: u8, s: i32) -> Pix {
+        let (w, h) = (w.max(1), h.max(1));
+        Pix {
+            w,
+            h,
+            s,
+            pw: w * s,
+            ph: h * s,
+            depth,
+            d: Buf::new(depth, 0),
+        }
+    }
+    pub fn dormant_ref(w: i32, h: i32, depth: u8, s: i32) -> PixRef {
+        Rc::new(RefCell::new(Pix::dormant(w, h, depth, s)))
+    }
+    /// Has a buffer (isn't `dormant`).
+    pub fn awake(&self) -> bool {
+        self.d.len() == (self.pw * self.ph) as usize
+    }
+    /// A buffer for a dormant one (zeroes: black).
+    pub fn wake(&mut self) {
+        if !self.awake() {
+            self.d = Buf::new(self.depth, (self.pw * self.ph) as usize);
+        }
+    }
+    /// The buffer given back: dormant.
+    pub fn sleep(&mut self) {
+        if self.awake() {
+            self.d = Buf::new(self.depth, 0);
+        }
+    }
+    /// `new_ref`, or None if the heap hasn't room for its pixels.
+    pub fn try_new_ref(w: i32, h: i32, depth: u8, s: i32) -> Option<PixRef> {
+        let (w, h) = (w.max(1), h.max(1));
+        let (pw, ph) = (w * s, h * s);
+        let d = Buf::try_new(depth, (pw as usize).checked_mul(ph as usize)?)?;
+        Some(Rc::new(RefCell::new(Pix {
+            w,
+            h,
+            s,
+            pw,
+            ph,
+            depth,
+            d,
+        })))
+    }
     #[inline]
     pub fn at(&self, x: i32, y: i32) -> u32 {
         if x < 0 || y < 0 || x >= self.pw || y >= self.ph {
@@ -628,6 +716,10 @@ impl Pix {
 
     /// A new size, what was here moved by (dx, dy) X pixels.
     pub fn resize_at(&mut self, w: i32, h: i32, fill: u32, dx: i32, dy: i32) {
+        if !self.awake() {
+            *self = Pix::dormant(w, h, self.depth, self.s);
+            return;
+        }
         let mut n = Pix::new(w, h, self.depth, self.s);
         let len = n.d.len();
         n.d.fill(0..len, fill);

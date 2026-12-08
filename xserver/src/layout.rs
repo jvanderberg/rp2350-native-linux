@@ -11,7 +11,8 @@
 //!   is kept in the window's own pixels, `Win::pix`, which are right only
 //!   there: a drawing request paints the screen where the window can be
 //!   seen and its pixels where it can't (`paint_win`). A window all on view
-//!   costs nothing more than the screen.
+//!   costs nothing more than the screen: its pixels are then `dormant`, a
+//!   size with no buffer, which is made when part of it can't be seen.
 //! - **When that changes** (`refresh`, after any request that maps, moves,
 //!   stacks or resizes windows): what each window can no longer be seen in
 //!   is copied from the screen to its pixels, then what it can now be seen
@@ -158,8 +159,24 @@ impl Server {
                 changed.extend(border);
             }
         }
+        // a window all on view keeps no copy of its pixels: the screen has
+        // them (a copy is made again when part of it is covered)
+        for (&win, n) in &new {
+            if n.hidden.is_empty() && win != ROOT {
+                if let Some(p) = self.wins.get(&win).and_then(|w| w.pix.as_ref()) {
+                    p.borrow_mut().sleep();
+                }
+            }
+        }
         self.shown = new;
         self.note_rows(&changed);
+    }
+
+    /// win's pixels, with a buffer: for what of it can't be seen.
+    fn awake_pix(&self, win: u32) -> Option<PixRef> {
+        let pix = self.wins.get(&win)?.pix.clone()?;
+        pix.borrow_mut().wake();
+        Some(pix)
     }
 
     /// Screen rects (`lost`, win's) to its pixels; `at` where it was.
@@ -172,6 +189,7 @@ impl Server {
         if (p.pw, p.ph) != at.size {
             return; // resized since: its pixels were made right then (`pull`)
         }
+        p.wake();
         let (ax, ay) = at.at;
         let ppw = p.pw;
         for r in lost {
@@ -196,6 +214,27 @@ impl Server {
             for r in gained {
                 scr.fill_rect_raw(r[0], r[1], r[2], r[3], black);
             }
+            return;
+        };
+        // dormant: nothing drawn in it off the screen, so its background
+        if !pix.borrow().awake() {
+            let src = self
+                .bg_src(win)
+                .unwrap_or(crate::raster::Src::Solid(crate::visual::get().black()));
+            let paint = Paint {
+                func: 3,
+                pm: !0,
+                src,
+                clip: Default::default(),
+            }
+            .shifted(at.at.0, at.at.1)
+            .clipped(gained);
+            let (y0, y1) = region::rows(gained);
+            let (x0, x1) = gained
+                .iter()
+                .fold((i32::MAX, i32::MIN), |(a, b), r| (a.min(r[0]), b.max(r[2])));
+            let spans: Vec<(i32, i32, i32)> = (y0..y1).map(|y| (y, x0, x1)).collect();
+            paint.spans(&mut scr, &spans);
             return;
         };
         let p = pix.borrow();
@@ -253,15 +292,16 @@ impl Server {
     /// Paint on win (its device pixels): the screen where it can be seen,
     /// its pixels where it can't.
     pub fn paint_win(&mut self, win: u32, paint: Paint, what: Marks) {
-        let pix = self.wins.get(&win).and_then(|w| w.pix.clone());
         let Some(sh) = self.shown.get(&win).cloned() else {
-            if let Some(pix) = &pix {
-                what.paint(paint, pix, 0, 0);
+            if let Some(pix) = self.awake_pix(win) {
+                what.paint(paint, &pix, 0, 0);
             }
             return;
         };
-        if let Some(pix) = pix.as_ref().filter(|_| !sh.hidden.is_empty()) {
-            what.paint(paint.clone().clipped(&sh.hidden), pix, 0, 0);
+        if !sh.hidden.is_empty() {
+            if let Some(pix) = self.awake_pix(win) {
+                what.paint(paint.clone().clipped(&sh.hidden), &pix, 0, 0);
+            }
         }
         if sh.vis.is_empty() {
             return;
@@ -294,7 +334,7 @@ impl Server {
             }
         }
         self.pull(win);
-        Some((self.wins.get(&win)?.pix.clone()?, 0, 0))
+        Some((self.awake_pix(win)?, 0, 0))
     }
 
     /// Where on win a plain copy lands: the screen (with win's (0, 0)
@@ -302,11 +342,11 @@ impl Server {
     /// (None: anywhere).
     pub fn win_dests(&self, win: u32) -> Vec<(PixRef, i32, i32, Option<Vec<R>>)> {
         let mut out = Vec::new();
-        let pix = self.wins.get(&win).and_then(|w| w.pix.clone());
         match self.shown.get(&win) {
-            None => out.extend(pix.map(|p| (p, 0, 0, None))),
+            None => out.extend(self.awake_pix(win).map(|p| (p, 0, 0, None))),
             Some(sh) => {
                 if !sh.hidden.is_empty() {
+                    let pix = self.awake_pix(win);
                     out.extend(pix.map(|p| (p, 0, 0, Some(sh.hidden.to_vec()))));
                 }
                 if !sh.vis.is_empty() {

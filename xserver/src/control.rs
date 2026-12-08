@@ -138,6 +138,33 @@ pub fn run(srv: &mut Server, line: &str) -> bool {
         "mem" => {
             let (now, peak) = crate::mem::usage();
             println!("heap {} KiB, peak {} KiB", now / 1024, peak / 1024);
+            // the biggest parts: pixels, and what clients have queued
+            let kib = |b: usize| b.div_ceil(1024);
+            let pm: usize = srv.pixmaps.values().map(|p| p.borrow().d.bytes()).sum();
+            let (mut wn, mut wb) = (0, 0);
+            for w in srv.wins.values() {
+                if let Some(p) = &w.pix {
+                    let b = p.borrow().d.bytes();
+                    if b > 0 {
+                        wn += 1;
+                        wb += b;
+                    }
+                }
+            }
+            let cb: usize = srv
+                .clients
+                .values()
+                .map(|c| c.out.capacity() + c.inbuf.capacity())
+                .sum();
+            println!(
+                "screen {} KiB, {} pixmaps {} KiB, {} windows with pixels {} KiB, client buffers {} KiB",
+                kib(srv.screen.borrow().d.bytes()),
+                srv.pixmaps.len(),
+                kib(pm),
+                wn,
+                kib(wb),
+                kib(cb)
+            );
         }
         "list" => {
             let tops: Vec<u32> = srv.wins[&ROOT].children.clone();

@@ -259,7 +259,10 @@ impl Server {
                 {
                     return Err(err(BAD_VALUE, depth as u32));
                 }
-                self.pixmaps.insert(pid, Pix::new_ref(w, h, depth, s));
+                // out of memory: BadAlloc for this request, and the
+                // server (and its other clients) go on
+                let p = Pix::try_new_ref(w, h, depth, s).ok_or(err(BAD_ALLOC, 0))?;
+                self.pixmaps.insert(pid, p);
                 Ok(())
             }
             54 => {

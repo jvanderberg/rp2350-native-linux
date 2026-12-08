@@ -41,6 +41,9 @@ const USAGE: &str =
                   console stdin is), input from /dev/input; ends with its
                   last client
   --once          end with the last client
+  --listen-fd FD  the display's socket, already listening (from glassterm)
+                  instead of binding /tmp/.X11-unix/XN
+  --conn-fd FD    a client already accepted on it: the first
   --tcp [ADDR]    also listen on TCP port 6000+N at ADDR (default 127.0.0.1)
   --depth N       the screen's depth: 4 (the 16 VGA colours, the default),
                   2 (four greys) or 24 (TrueColor)
@@ -55,6 +58,8 @@ struct Args {
     glass: Option<u32>,
     once: bool,
     tcp: Option<String>,
+    /// The display's socket and a first client, handed over (`net::Inherited`).
+    inherited: net::Inherited,
     size: (i32, i32),
     verbose: bool,
     trace: bool,
@@ -71,6 +76,7 @@ fn parse_args() -> Args {
         glass: None,
         once: false,
         tcp: None,
+        inherited: net::Inherited::default(),
         size: (640, 480),
         verbose: false,
         trace: false,
@@ -99,6 +105,20 @@ fn parse_args() -> Args {
                 a.once = true;
             }
             "--once" => a.once = true,
+            "--listen-fd" => {
+                a.inherited.listener = Some(
+                    next(&mut i)
+                        .and_then(|x| x.parse().ok())
+                        .unwrap_or_else(|| die(USAGE)),
+                )
+            }
+            "--conn-fd" => {
+                a.inherited.conn = Some(
+                    next(&mut i)
+                        .and_then(|x| x.parse().ok())
+                        .unwrap_or_else(|| die(USAGE)),
+                )
+            }
             "--tcp" => a.tcp = Some(next(&mut i).unwrap_or_else(|| "127.0.0.1".into())),
             "--depth" => {
                 depth = next(&mut i)
@@ -223,7 +243,12 @@ fn main() {
     }
     srv.verbose = args.verbose;
     srv.trace = args.trace;
-    match net::listen(args.display, args.tcp.clone(), notify.clone()) {
+    match net::listen(
+        args.display,
+        args.tcp.clone(),
+        args.inherited,
+        notify.clone(),
+    ) {
         Ok(at) => eprintln!(
             "crystalx: display :{} at {} ({}x{}, depth {})",
             args.display,

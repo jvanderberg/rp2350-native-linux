@@ -15,6 +15,9 @@ ab_glyph = { version = "0.2", default-features = false, features = ["std"] }
 [target.'cfg(target_os = "linux")'.dependencies]
 # the glass display's system calls (std links musl already)
 libc = "0.2"
+# the heap: best fit with coalescing, in a few 64 KiB segments (musl's
+# mallocng held about twice what was in use on the board)
+dlmalloc = { version = "0.2", features = ["global"] }
 
 [profile.release]
 opt-level = "z"

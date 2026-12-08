@@ -125,10 +125,39 @@ pub fn socket_path(n: u32) -> String {
     format!("/tmp/.X11-unix/X{n}")
 }
 
+/// Display n's socket and a first client on it, handed over by the
+/// process that listened (glassterm: the console's display, which starts
+/// its server when a client connects).
+#[derive(Default, Clone, Copy)]
+pub struct Inherited {
+    /// a listening Unix socket, for display n's
+    pub listener: Option<i32>,
+    /// a connection accepted on it
+    pub conn: Option<i32>,
+}
+
 /// Listen on display n's local socket (on Windows, TCP on 127.0.0.1).
-fn listen_local(n: u32, notify: &Notify) -> io::Result<String> {
+fn listen_local(n: u32, inherited: Inherited, notify: &Notify) -> io::Result<String> {
     #[cfg(unix)]
     {
+        use std::os::fd::FromRawFd;
+        if let Some(fd) = inherited.conn {
+            // SAFETY: the parent gave this process the descriptor, a
+            // connected Unix socket, and nothing else here owns it.
+            let s = unsafe { UnixStream::from_raw_fd(fd) };
+            accepted(Stream::Unix(s), notify);
+        }
+        if let Some(fd) = inherited.listener {
+            // SAFETY: as above, a listening Unix socket.
+            let l = unsafe { UnixListener::from_raw_fd(fd) };
+            let nt = notify.clone();
+            spawn(move || {
+                for s in l.incoming().flatten() {
+                    accepted(Stream::Unix(s), &nt);
+                }
+            });
+            return Ok(socket_path(n));
+        }
         let dir = "/tmp/.X11-unix";
         if std::fs::metadata(dir).is_err() {
             std::fs::create_dir_all(dir)?;
@@ -154,6 +183,7 @@ fn listen_local(n: u32, notify: &Notify) -> io::Result<String> {
     }
     #[cfg(not(unix))]
     {
+        let _ = inherited;
         listen_tcp(n, "127.0.0.1", notify)
     }
 }
@@ -171,8 +201,13 @@ fn listen_tcp(n: u32, addr: &str, notify: &Notify) -> io::Result<String> {
 }
 
 /// Listen for display n: the local socket, and TCP if addr is given.
-pub fn listen(n: u32, tcp: Option<String>, notify: Notify) -> io::Result<Vec<String>> {
-    let mut said = vec![listen_local(n, &notify)?];
+pub fn listen(
+    n: u32,
+    tcp: Option<String>,
+    inherited: Inherited,
+    notify: Notify,
+) -> io::Result<Vec<String>> {
+    let mut said = vec![listen_local(n, inherited, &notify)?];
     if let Some(addr) = tcp {
         #[cfg(unix)]
         said.push(listen_tcp(n, &addr, &notify)?);
