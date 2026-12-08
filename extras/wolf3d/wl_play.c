@@ -1096,16 +1096,22 @@ void UpdatePaletteShifts (void)
         red = 0;
 
 #ifdef XWOLF
-    // A palette change would mean sending every pixel again: xwolf.c tints
-    // the picture with a dither of the same colour and strength instead.
-    if (red)
-        XW_Tint (255, 0, 0, red, REDSTEPS);
-    else if (white)
-        XW_Tint (255, 248, 0, white, WHITESTEPS);
+    // A palette change would mean sending every pixel again: over X,
+    // xwolf.c tints the picture with a dither of the same colour and
+    // strength instead. The display (xw_glass) takes the palette, as the
+    // original did.
+    if (!xw_glass)
+    {
+        if (red)
+            XW_Tint (255, 0, 0, red, REDSTEPS);
+        else if (white)
+            XW_Tint (255, 248, 0, white, WHITESTEPS);
+        else
+            XW_Tint (0, 0, 0, 0, 1);
+        palshifted = red || white;
+    }
     else
-        XW_Tint (0, 0, 0, 0, 1);
-    palshifted = red || white;
-#else
+#endif
     if (red)
     {
         VL_SetPalette (redshifts[red - 1], false);
@@ -1121,7 +1127,6 @@ void UpdatePaletteShifts (void)
         VL_SetPalette (gamepal, false);        // back to normal
         palshifted = false;
     }
-#endif
 }
 
 
@@ -1141,11 +1146,14 @@ void FinishPaletteShifts (void)
     {
         palshifted = false;
 #ifdef XWOLF
-        XW_Tint (0, 0, 0, 0, 1);
-        VH_UpdateScreen (screenBuffer);
-#else
-        VL_SetPalette (gamepal, true);
+        if (!xw_glass)
+        {
+            XW_Tint (0, 0, 0, 0, 1);
+            VH_UpdateScreen (screenBuffer);
+            return;
+        }
 #endif
+        VL_SetPalette (gamepal, true);
     }
 }
 
