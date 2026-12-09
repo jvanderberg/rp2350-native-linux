@@ -226,15 +226,10 @@ The project's own code is MIT ([LICENSE](LICENSE)), with these exceptions:
     ([boot/LICENSE-cyw43-pio](boot/LICENSE-cyw43-pio)), the patched copy of
     embassy's cyw43 crate in `boot/cyw43`
     ([boot/cyw43/LICENSE-MIT](boot/cyw43/LICENSE-MIT)), rp-hal's `memory.x`
-    ([boot/LICENSE-rp-hal](boot/LICENSE-rp-hal)), the pico-sdk's
+    ([boot/LICENSE-rp-hal](boot/LICENSE-rp-hal)), and the pico-sdk's
     `vreg_set_voltage` in `board.rs`
-    ([boot/LICENSE-BSD-3-Clause](boot/LICENSE-BSD-3-Clause)), and the
-    PSRAM bring-up in `board.rs`, derived from FanPico's `psram.c` under
-    GPL-3.0-or-later ([boot/LICENSE-GPL-3.0](boot/LICENSE-GPL-3.0)). Note:
-    redistribution of a combined `nativeboot` binary containing both GPL-3.0
-    code and the Infineon firmware blobs (`boot/firmware/`) requires either
-    replacing the PSRAM bring-up under a permissive license or storing the
-    firmware blobs separately from the stub binary.
+    ([boot/LICENSE-BSD-3-Clause](boot/LICENSE-BSD-3-Clause)). All `boot/`
+    source code is permissively licensed (MIT / BSD-3-Clause / Apache-2.0).
   - `boot/firmware`: the CYW43439 firmware blobs, under the Infineon
     Permissive Binary License
     ([boot/firmware/README.md](boot/firmware/README.md)).
