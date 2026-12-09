@@ -55,12 +55,19 @@ const HALF_SHIFT: u32 = 10;
 const IDLE_HALVES_BEFORE_STANDBY: u8 = 125;
 
 /// 2048-byte aligned double buffer on core 1's stack (DMA `RING_SIZE = 11`).
+/// Wrapped in `UnsafeCell` because DMA ch 6 continuously reads one half while
+/// core 1 renders the other.
 #[repr(align(2048))]
-pub struct DmaBuf([u32; BUF_FRAMES]);
+pub struct DmaBuf(core::cell::UnsafeCell<[u32; BUF_FRAMES]>);
 
 impl DmaBuf {
     pub const fn new() -> Self {
-        Self([0; BUF_FRAMES])
+        Self(core::cell::UnsafeCell::new([0; BUF_FRAMES]))
+    }
+
+    #[inline(always)]
+    fn base_ptr(&self) -> *mut u32 {
+        self.0.get().cast::<u32>()
     }
 }
 
@@ -85,7 +92,7 @@ pub fn reset_hw(resets: &mut hal::pac::RESETS) {
 }
 
 pub struct SoundService<'a> {
-    buf: &'a mut DmaBuf,
+    buf: &'a DmaBuf,
     synth: Synth,
     pins: [u8; 3],
     sys_hz: u32,
@@ -102,9 +109,11 @@ impl<'a> SoundService<'a> {
     /// Initialize PIO2 SM0 in paused standby (`BCLK = LRC = DIN = 0`) so
     /// MAX98357A draws zero speaker current until audio is actually played.
     #[inline(never)]
-    pub fn start(buf: &'a mut DmaBuf, cfg: SoundCfg, sys_hz: u32) -> Self {
-        buf.0.fill(0);
-        let buf_base = buf.0.as_ptr() as u32;
+    pub fn start(buf: &'a DmaBuf, cfg: SoundCfg, sys_hz: u32) -> Self {
+        let ptr = buf.base_ptr();
+        // SAFETY: DMA ch 6 is not running yet; `ptr` points to `BUF_FRAMES` u32s.
+        unsafe { core::ptr::write_bytes(ptr, 0, BUF_FRAMES) };
+        let buf_base = ptr as u32;
         fence(Ordering::SeqCst);
 
         i2s::setup_sm0(PIO2, pins::FUNC_PIO2, sys_hz, cfg.pins);
@@ -139,9 +148,12 @@ impl<'a> SoundService<'a> {
 
     /// Wake PIO2 SM0 + DMA ch 6 from standby when audio starts.
     fn start_stream(&mut self, read_u8: &impl Fn(u32) -> u8) {
-        self.synth.render(&mut self.buf.0[..HALF_FRAMES], read_u8);
-        self.synth
-            .render(&mut self.buf.0[HALF_FRAMES..BUF_FRAMES], read_u8);
+        let ptr = self.buf.base_ptr();
+        // SAFETY: DMA ch 6 is stopped; core 1 owns both halves exclusively.
+        let half0 = unsafe { core::slice::from_raw_parts_mut(ptr, HALF_FRAMES) };
+        let half1 = unsafe { core::slice::from_raw_parts_mut(ptr.add(HALF_FRAMES), HALF_FRAMES) };
+        self.synth.render(half0, read_u8);
+        self.synth.render(half1, read_u8);
         fence(Ordering::SeqCst);
 
         i2s::setup_sm0(PIO2, pins::FUNC_PIO2, self.sys_hz, self.pins);
@@ -240,8 +252,12 @@ impl<'a> SoundService<'a> {
             self.last_half = cur_half;
             let start = fill_half * HALF_FRAMES;
             let audible = self.synth.is_audible();
-            self.synth
-                .render(&mut self.buf.0[start..start + HALF_FRAMES], &read_u8);
+            // SAFETY: DMA ch 6 is reading the other half (`cur_half`); this half
+            // is within `BUF_FRAMES` and only touched by core 1.
+            let half = unsafe {
+                core::slice::from_raw_parts_mut(self.buf.base_ptr().add(start), HALF_FRAMES)
+            };
+            self.synth.render(half, &read_u8);
             fence(Ordering::Release);
 
             // Detect if rendering ran past the 8 ms half-buffer boundary.

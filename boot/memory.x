@@ -1,7 +1,8 @@
 /* From rp-hal's rp235x-hal-examples/memory.x (https://github.com/rp-rs/rp-hal).
- * Changed: RAM is the top 32 KiB of SRAM0-7 only. Linux uses the rest
- * (0x20000000-0x20077FFF): kernel data with CONFIG_RP2350_SRAM_DATA, and
- * the sram-text MTD (rp2350.dts). License text: LICENSE-rp-hal.
+ * Changed: RAM is the top 80 KiB of SRAM0-7 only (0x2006C000-0x2007FFFF).
+ * Linux uses 0x20000000-0x20067FFF (kernel data/sram-text/glass), and
+ * 0x20068000-0x2006BFFF is the shared Core-0/Core-1 I/O area. License text:
+ * LICENSE-rp-hal.
  * SPDX-FileCopyrightText: Copyright (c) 2021-2024 The rp-rs Developers
  * SPDX-License-Identifier: MIT OR Apache-2.0
  */

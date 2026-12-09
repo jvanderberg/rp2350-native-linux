@@ -35,8 +35,9 @@ const KEEP_FREE: u32 = 1024;
 const STALL_US: u32 = 500_000;
 const TIMERAWL: usize = 0x400b_0028;
 
+#[unsafe(link_section = ".text.cold.boot")]
 pub fn ring_init() {
-    for a in (RING..RING + 0x100).step_by(4) {
+    for a in (RING..IN_BUF + IN_SIZE as usize).step_by(4) {
         wr(a, 0);
     }
     wr(OUT_SIZE_R, OUT_SIZE);
@@ -46,6 +47,7 @@ pub fn ring_init() {
 }
 
 /// Core 0 output before Linux (drops what doesn't fit).
+#[unsafe(link_section = ".text.cold.boot")]
 pub fn ring_print(s: &str) {
     for &b in s.as_bytes() {
         if b == b'\n' {
@@ -55,6 +57,7 @@ pub fn ring_print(s: &str) {
     }
 }
 /// Core 0, before Linux (the setup screen): bytes as they are.
+#[unsafe(link_section = ".text.cold.boot")]
 pub fn ring_write(s: &[u8]) {
     for &b in s {
         ring_putc(b);
@@ -62,6 +65,7 @@ pub fn ring_write(s: &[u8]) {
 }
 
 /// Core 0, before Linux: the next byte typed on the terminal, if any.
+#[unsafe(link_section = ".text.cold.boot")]
 pub fn ring_getc() -> Option<u8> {
     let head = rd(IN_HEAD);
     if head == rd(IN_TAIL) {
@@ -74,9 +78,14 @@ pub fn ring_getc() -> Option<u8> {
     Some(b)
 }
 
-/// Core 0, before Linux: forget what was typed, so Linux doesn't get it.
+/// Core 0, before Linux: forget what was typed, and zero the input ring so
+/// passwords typed in setup do not remain in SRAM8 across boot or reboot.
+#[unsafe(link_section = ".text.cold.boot")]
 pub fn ring_drain_input() {
     wr(IN_HEAD, rd(IN_TAIL));
+    for a in (IN_BUF..IN_BUF + IN_SIZE as usize).step_by(4) {
+        wr(a, 0);
+    }
 }
 
 /// Whether a terminal has the port open (DTR, as `Console::poll` last saw it).
@@ -101,6 +110,7 @@ pub fn out_empty() -> bool {
     rd(OUT_HEAD) == rd(OUT_TAIL)
 }
 
+#[unsafe(link_section = ".text.cold.boot")]
 fn ring_putc(b: u8) {
     let tail = rd(OUT_TAIL);
     if tail.wrapping_sub(rd(OUT_HEAD)) >= OUT_SIZE {
@@ -119,6 +129,7 @@ pub struct Console {
 }
 
 impl Console {
+    #[unsafe(link_section = ".text.cold.boot")]
     pub fn new(usb_bus: &'static UsbBusAllocator<hal::usb::UsbBus>) -> Self {
         let serial = SerialPort::new(usb_bus);
         let usb = UsbDeviceBuilder::new(usb_bus, UsbVidPid(0x2e8a, 0x000a))
@@ -143,7 +154,7 @@ impl Console {
         self.usb.poll(&mut [serial]);
         // input: only while there is room for a whole packet
         let in_tail = rd(IN_TAIL);
-        if IN_SIZE - in_tail.wrapping_sub(rd(IN_HEAD)) >= 64 {
+        if IN_SIZE.saturating_sub(in_tail.wrapping_sub(rd(IN_HEAD))) >= 64 {
             let mut buf = [0u8; 64];
             if let Ok(n) = self.serial.read(&mut buf) {
                 for (i, &b) in buf[..n].iter().enumerate() {

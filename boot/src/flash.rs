@@ -41,7 +41,9 @@
 use core::ptr::{read_volatile, write_volatile};
 use core::sync::atomic::{AtomicBool, Ordering};
 
-use crate::io::{self, FL_END, FL_PAGE_BUF, FL_STACK_TOP, FL_START, PARK_ACK, PARK_REQ};
+use crate::io::{
+    self, FL_END, FL_PAGE_BUF, FL_STACK_LIMIT, FL_STACK_TOP, FL_START, PARK_ACK, PARK_REQ,
+};
 use rp235x_hal::rom_data;
 
 pub const REGION_START: u32 = 0x1010_0000;
@@ -147,7 +149,11 @@ core::arch::global_asm!(
     "mov r4, sp",
     "ldr r6, ={top}",
     "mov sp, r6",
+    "ldr r6, ={limit}",
+    "msr msplim, r6",
     "bl nb_flash_body",
+    "movs r6, #0",
+    "msr msplim, r6",
     "mov sp, r4",
     "msr msplim, r7",
     "msr primask, r5",
@@ -155,6 +161,7 @@ core::arch::global_asm!(
     ".ltorg",
     ".size nb_flash_entry, . - nb_flash_entry",
     top = const FL_STACK_TOP,
+    limit = const FL_STACK_LIMIT,
 );
 
 const XIP_STREAM_CTR: u32 = 0x400c_8018;
@@ -245,13 +252,17 @@ extern "C" fn nb_flash_body(op: u32, addr: u32, _len: u32) -> i32 {
     }
     // core 1 into its SRAM loop (if it runs yet)
     let park = CORE1_UP.load(Ordering::SeqCst);
+    let mut park_epoch = 0u32;
     if park {
-        PARK_REQ.store(true, Ordering::SeqCst);
+        // Advance to the next odd epoch so a late PARK_ACK from a prior
+        // timed-out attempt can never satisfy this handshake.
+        park_epoch = (PARK_REQ.load(Ordering::Relaxed) & !1).wrapping_add(1);
+        PARK_REQ.store(park_epoch, Ordering::SeqCst);
         wr(0xd000_0180, crate::io::BELL1_PARK); // SIO DOORBELL_OUT_SET
         let t0 = rd(TIMERAWL);
-        while !PARK_ACK.load(Ordering::SeqCst) {
+        while PARK_ACK.load(Ordering::SeqCst) != park_epoch {
             if rd(TIMERAWL).wrapping_sub(t0) > PARK_TIMEOUT_US {
-                PARK_REQ.store(false, Ordering::SeqCst);
+                PARK_REQ.store(park_epoch.wrapping_add(1), Ordering::SeqCst);
                 return -16;
             }
         }
@@ -259,8 +270,8 @@ extern "C" fn nb_flash_body(op: u32, addr: u32, _len: u32) -> i32 {
     // core 1 parked (its loop starts no transfer now): what still runs
     if xip_in_use() {
         if park {
-            PARK_REQ.store(false, Ordering::SeqCst);
-            while PARK_ACK.load(Ordering::SeqCst) {
+            PARK_REQ.store(park_epoch.wrapping_add(1), Ordering::SeqCst);
+            while PARK_ACK.load(Ordering::SeqCst) == park_epoch {
                 core::hint::spin_loop();
             }
         }
@@ -338,8 +349,8 @@ extern "C" fn nb_flash_body(op: u32, addr: u32, _len: u32) -> i32 {
     let dt = rd(TIMERAWL).wrapping_sub(t1);
 
     if park {
-        PARK_REQ.store(false, Ordering::SeqCst);
-        while PARK_ACK.load(Ordering::SeqCst) {
+        PARK_REQ.store(park_epoch.wrapping_add(1), Ordering::SeqCst);
+        while PARK_ACK.load(Ordering::SeqCst) == park_epoch {
             core::hint::spin_loop();
         }
     }

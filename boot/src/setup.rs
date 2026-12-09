@@ -1363,18 +1363,91 @@ fn root_password(st: &mut State, mut e: Edit) {
             format_args!("The two didn't match: the root password is as it was."),
         );
     }
-    f.buf.fill(0);
-    e.buf.fill(0);
+    wipe(&mut f.buf);
+    wipe(&mut e.buf);
 }
 
-/// A salt for the root password: the key times (`State::noise`) and the
-/// time now, spread over its bytes (splitmix64). It only has to differ
-/// from board to board and from one password to the next.
+/// Zero a secret buffer with volatile writes so LLVM cannot elide the scrub.
+#[inline(never)]
+fn wipe(buf: &mut [u8]) {
+    for b in buf {
+        // SAFETY: `b` is a valid, aligned mutable reference inside `buf`.
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Read up to 192 bits from the RP2350 hardware TRNG (0x400f0000), returning
+/// 0s on timeout so setup never hangs if the block fails its self-tests.
+#[inline(never)]
+fn trng_words() -> [u32; 6] {
+    const RESETS_CLR: usize = 0x4002_3000;
+    const RESETS_DONE: usize = 0x4002_0008;
+    const RST_TRNG: u32 = 1 << 25;
+    const TRNG: usize = 0x400f_0000;
+    const RNG_IMR: usize = TRNG + 0x100;
+    const RNG_ISR: usize = TRNG + 0x104;
+    const RNG_ICR: usize = TRNG + 0x108;
+    const TRNG_CONFIG: usize = TRNG + 0x10c;
+    const EHR_DATA0: usize = TRNG + 0x114;
+    const RND_SOURCE_ENABLE: usize = TRNG + 0x12c;
+    const SAMPLE_CNT1: usize = TRNG + 0x130;
+    const TRNG_DEBUG_CONTROL: usize = TRNG + 0x138;
+    const TRNG_SW_RESET: usize = TRNG + 0x140;
+    const RST_BITS_COUNTER: usize = TRNG + 0x1bc;
+
+    io::wr(RESETS_CLR, RST_TRNG);
+    let t0 = io::now_us();
+    while io::rd(RESETS_DONE) & RST_TRNG == 0 {
+        if io::now_us().wrapping_sub(t0) > 10_000 {
+            return [0; 6];
+        }
+    }
+    io::wr(RND_SOURCE_ENABLE, 0);
+    io::wr(TRNG_SW_RESET, 1);
+    for _ in 0..1000 {
+        io::wr(SAMPLE_CNT1, 100);
+        if io::rd(SAMPLE_CNT1) == 100 {
+            break;
+        }
+    }
+    io::wr(RNG_IMR, 0xf);
+    io::wr(TRNG_CONFIG, 0);
+    io::wr(TRNG_DEBUG_CONTROL, 0);
+    io::wr(RNG_ICR, 0xf);
+    io::wr(RST_BITS_COUNTER, 1);
+    io::wr(RND_SOURCE_ENABLE, 1);
+
+    let mut out = [0u32; 6];
+    let deadline = io::now_us().wrapping_add(50_000);
+    while io::now_us() < deadline {
+        let isr = io::rd(RNG_ISR);
+        if isr & 1 != 0 {
+            for (i, w) in out.iter_mut().enumerate() {
+                *w = io::rd(EHR_DATA0 + 4 * i);
+            }
+            io::wr(RNG_ICR, 0xf);
+            break;
+        }
+        if isr & 0xe != 0 {
+            io::wr(RNG_ICR, isr & 0xe);
+            io::wr(RST_BITS_COUNTER, 1);
+        }
+    }
+    io::wr(RND_SOURCE_ENABLE, 0);
+    out
+}
+
+/// A salt for the root password: RP2350 hardware TRNG output mixed with key
+/// timestamps (`State::noise`) and the current timer.
 fn salt(noise: u64) -> [u8; rootpw::SALT_BYTES] {
+    let hw = trng_words();
     let mut x = noise ^ io::now_us();
     let mut s = [0u8; rootpw::SALT_BYTES];
-    for chunk in s.chunks_mut(8) {
-        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    for (idx, chunk) in s.chunks_mut(8).enumerate() {
+        let h =
+            u64::from(hw[(idx * 2) % hw.len()]) | (u64::from(hw[(idx * 2 + 1) % hw.len()]) << 32);
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15) ^ h;
         let mut z = x;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -1674,6 +1747,7 @@ fn reboot(hw: &mut Hw, st: &mut State, req: u32) {
     console::ring_write(b"\x1b[0m\x1b[2J\x1b[H\x1b[?25h");
     console::ring_print("nativeboot: rebooting\n");
     flush(hw);
+    console::ring_drain_input();
     wait_us(hw, 100_000);
     // the boot after counts from the start: this one was setup's
     boot::set_failed_boots(0);
@@ -1833,12 +1907,18 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: Option<Config>, why: Why) -> ! {
                     e.buf[e.len] = c;
                     e.len += 1;
                 }
-                Key::Back => e.len = e.len.saturating_sub(1),
+                Key::Back => {
+                    if e.len > 0 {
+                        e.len -= 1;
+                        // SAFETY: `e.len < e.buf.len()`.
+                        unsafe { core::ptr::write_volatile(&mut e.buf[e.len], 0) };
+                    }
+                }
                 Key::Enter => finish_edit(&mut st),
                 Key::Esc => {
                     // nothing typed for the root password stays behind
                     for e in [st.edit.take(), st.pw_first.take()].iter_mut().flatten() {
-                        e.buf.fill(0);
+                        wipe(&mut e.buf);
                     }
                     status(&mut st, format_args!(""));
                 }

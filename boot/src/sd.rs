@@ -161,9 +161,10 @@ const RD_SLOT_LEN: usize = 512;
 const SRAM_START: u32 = 0x2000_0000;
 const SRAM_END: u32 = 0x2008_2000;
 
-/// Linux's RAM: the only place request buffers may be.
+/// Linux's RAM base and architectural window ceiling (at most 8 MiB direct-mapped
+/// in ATRANS5/6). Actual bounds are enforced per-board by `SdService::ram_end`.
 const RAM_START: u32 = 0x1140_0000;
-const RAM_END: u32 = 0x11c0_0000;
+const RAM_MAX_END: u32 = 0x11c0_0000;
 
 /// The card's pins: MISO, CS, SCK, MOSI (config.rs `sd`).
 #[derive(Clone, Copy)]
@@ -721,7 +722,7 @@ impl BoardSd {
     /// through the slots
     fn slot_block(&self, buf: &[u8]) -> bool {
         buf.len() == RD_SLOT_LEN
-            && (RAM_START..RAM_END).contains(&(buf.as_ptr() as u32))
+            && (RAM_START..RAM_MAX_END).contains(&(buf.as_ptr() as u32))
             && rd(BLK_RD_ON) == 1
     }
 }
@@ -826,7 +827,7 @@ impl sdcard::SdBus for BoardSd {
             while self.rd_filled.wrapping_sub(rd(BLK_RD_COPIED)) >= BLK_RD_SLOTS as u32 {
                 // Linux writes flash with interrupts off, and waits for
                 // core 1 to park: it can't copy until then
-                if io::PARK_REQ.load(core::sync::atomic::Ordering::Acquire) {
+                if io::park_requested() {
                     io::serve_park();
                 }
             }
@@ -887,11 +888,13 @@ fn xfer_end(t0: u64) {
 
 pub struct SdService {
     card: SdCard<BoardSd>,
+    ram_end: u32,
     media_gen: u32,
     bad_requests: u32,
 }
 
 /// `DBG_SD_LAST_ERR`: the kind, and the byte some kinds carry, << 8.
+#[unsafe(link_section = ".text.sd_cold.err")]
 fn err_code(e: Option<SdError>) -> u32 {
     match e {
         None => 0,
@@ -909,11 +912,13 @@ fn err_code(e: Option<SdError>) -> u32 {
 impl SdService {
     /// Looks for a card at once (core 0, at boot), so one that is in is there
     /// when Linux probes; it runs at up to `hz` (`Config::sd_hz`).
-    pub fn new(bus: BoardSd, hz: u32) -> Self {
+    #[unsafe(link_section = ".text.cold.boot")]
+    pub fn new(bus: BoardSd, hz: u32, ram_size: u32) -> Self {
         let mut card = SdCard::new(bus, hz);
         card.start();
         let mut s = SdService {
             card,
+            ram_end: RAM_START.saturating_add(ram_size),
             media_gen: 0,
             bad_requests: 0,
         };
@@ -921,6 +926,7 @@ impl SdService {
         s
     }
 
+    #[unsafe(link_section = ".text.sd_cold.publish")]
     fn publish(&mut self) {
         let n = self.card.sectors();
         wr(BLK_SECTORS_LO, n as u32);
@@ -992,27 +998,52 @@ impl SdService {
             self.bad_requests += 1;
             return false;
         }
-        let mut segs: [&mut [u8]; BLK_MAX_SEGS] = Default::default();
-        for (i, s) in segs.iter_mut().enumerate().take(nseg) {
+        let mut raw = [(core::ptr::null_mut::<u8>(), 0usize); BLK_MAX_SEGS];
+        let mut total = 0u32;
+        for i in 0..nseg {
             let a = rd(BLK_SEGS + 8 * i);
             let l = rd(BLK_SEGS + 8 * i + 4);
-            if a < RAM_START
+            let bad = a < RAM_START
                 || l == 0
                 || !l.is_multiple_of(512)
-                || a.checked_add(l).is_none_or(|e| e > RAM_END)
-            {
+                || a.checked_add(l).is_none_or(|end| {
+                    end > self.ram_end
+                        || (op == 1
+                            && raw[..i].iter().any(|&(p, pl)| {
+                                let pa = p as u32;
+                                a < pa + pl as u32 && pa < end
+                            }))
+                });
+            if bad {
                 self.bad_requests += 1;
                 return false;
             }
-            // SAFETY: a buffer in Linux's RAM (checked above) that Linux
-            // leaves alone until the request is done.
-            *s = unsafe { core::slice::from_raw_parts_mut(a as *mut u8, l as usize) };
-            wr(BLK_BYTES, rd(BLK_BYTES).wrapping_add(l));
+            raw[i] = (a as *mut u8, l as usize);
+            total = total.wrapping_add(l);
         }
+        wr(BLK_BYTES, rd(BLK_BYTES).wrapping_add(total));
         match op {
-            1 => self.card.read_segs(sector, &mut segs[..nseg]),
+            1 => {
+                let mut segs: [&mut [u8]; BLK_MAX_SEGS] = core::array::from_fn(|i| {
+                    if i < nseg {
+                        // SAFETY: non-overlapping buffers in Linux's RAM (checked
+                        // above) that Linux leaves alone until the request is done.
+                        unsafe { core::slice::from_raw_parts_mut(raw[i].0, raw[i].1) }
+                    } else {
+                        &mut []
+                    }
+                });
+                self.card.read_segs(sector, &mut segs[..nseg])
+            }
             2 => {
-                let ro: [&[u8]; BLK_MAX_SEGS] = core::array::from_fn(|i| &*segs[i]);
+                let ro: [&[u8]; BLK_MAX_SEGS] = core::array::from_fn(|i| {
+                    if i < nseg {
+                        // SAFETY: validated buffers in Linux's RAM (read-only).
+                        unsafe { core::slice::from_raw_parts(raw[i].0, raw[i].1) }
+                    } else {
+                        &[]
+                    }
+                });
                 self.card.write_segs(sector, &ro[..nseg])
             }
             _ => false,
