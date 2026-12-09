@@ -49,8 +49,20 @@ struct fd_tag {
 
 static void reap_children(void)
 {
-    while (waitpid(-1, NULL, WNOHANG) > 0)
-        ;
+    pid_t pid;
+    int i, j;
+
+    while ((pid = waitpid(-1, NULL, WNOHANG)) > 0) {
+        for (i = 0; i < MAX_WS; i++) {
+            struct ws_session *s = g_ws[i];
+            if (!s)
+                continue;
+            for (j = 0; j < MAX_TERMS; j++) {
+                if (s->terms[j].active && s->terms[j].pid == pid)
+                    s->terms[j].pid = -1;
+            }
+        }
+    }
 }
 
 static void detect_asset_dir(const char *argv0)
@@ -263,6 +275,7 @@ int main(int argc, char **argv)
         }
 
         reap_children();
+        http_reap_idle();
 
         for (k = 0; k < nfds && rc > 0; k++) {
             short rev = pfds[k].revents;

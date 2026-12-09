@@ -199,7 +199,7 @@ static void sample_cpu(void)
     ncore = ncpu < MAXCPU ? ncpu : MAXCPU;
 
     for (int i = 0; i < 8; i++) {
-        d[i] = cpu_cur[i] - cpu_prev[i];
+        d[i] = cpu_cur[i] >= cpu_prev[i] ? cpu_cur[i] - cpu_prev[i] : 0;
         tot += d[i];
     }
     cpu_delta = tot;
@@ -318,7 +318,8 @@ static void sample_disk(void)
             *nl = 0;
         if (sscanf(line, "%*u %*u %31s %*u %*u %llu %*u %*u %*u %llu %*u %*u %llu",
                    name, &rd, &wr, &busy) == 4 &&
-            strncmp(name, "loop", 4) != 0 && strncmp(name, "ram", 3) != 0) {
+            strncmp(name, "loop", 4) != 0 && strncmp(name, "ram", 3) != 0 &&
+            strncmp(name, "mtdblock", 8) != 0) {
             snprintf(disk_name, sizeof disk_name, "%s", name);
             rd_cur = rd * 512;
             wr_cur = wr * 512;
@@ -434,7 +435,7 @@ static void sample_procs(void)
             continue;
         lp = strchr(buf, '(');
         rp = strrchr(buf, ')');
-        if (lp == NULL || rp == NULL || rp < lp)
+        if (lp == NULL || rp == NULL || rp < lp || rp[1] == '\0')
             continue;
         if (sscanf(rp + 2,
                    "%c %d %*d %*d %*d %*d %*u %*u %*u %*u %*u %lu %lu "

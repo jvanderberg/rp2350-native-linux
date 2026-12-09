@@ -59,10 +59,10 @@ int main(int argc, char **argv)
 			if (!strcmp(now, last[i]))
 				continue;
 			strcpy(last[i], now);
-			snprintf(cmd, sizeof(cmd), "%s '%s'", argv[3 + 2 * i], now);
+			snprintf(cmd, sizeof(cmd), "%s \"$1\"", argv[3 + 2 * i]);
 			pid = vfork();
 			if (pid == 0) {
-				execl("/bin/sh", "sh", "-c", cmd, (char *)0);
+				execl("/bin/sh", "sh", "-c", cmd, "watchd", now, (char *)0);
 				_exit(127);
 			}
 			if (pid > 0)

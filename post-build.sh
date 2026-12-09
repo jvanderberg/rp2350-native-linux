@@ -92,11 +92,24 @@ fi
 # unless that is already under way
 grep -q ' /mnt/sd ' /proc/mounts || exit 0
 [ -e $f.off ] && exit 0
-[ -f $lock ] && kill -0 "$(cat $lock)" 2>/dev/null && exit 0
+lockdir=/run/atrans-swapon.lockdir
+if ! mkdir "$lockdir" 2>/dev/null; then
+  if [ -f "$lock" ] && kill -0 "$(cat "$lock" 2>/dev/null)" 2>/dev/null; then
+    exit 0
+  fi
+  rm -rf "$lockdir"
+  mkdir "$lockdir" 2>/dev/null || exit 0
+fi
 room=$(df -k /mnt/sd | awk 'NR == 2 { print $4 }')
-[ "${room:-0}" -ge $((80 * 1024)) ] || exit 0
-"$0" --make < /dev/null > /dev/null 2>&1 &
-echo $! > $lock
+if [ "${room:-0}" -lt $((80 * 1024)) ]; then
+  rmdir "$lockdir" 2>/dev/null
+  exit 0
+fi
+(
+  trap 'rm -rf "$lock" "$lockdir"' EXIT
+  "$0" --make
+) < /dev/null > /dev/null 2>&1 &
+echo $! > "$lock"
 echo "atrans-swapon: making $f (64 MiB) in the background"
 exit 0
 SWAPON

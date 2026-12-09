@@ -13,6 +13,9 @@
 #include <sys/socket.h>
 #include <sys/stat.h>
 #include <sys/un.h>
+#ifdef __linux__
+#include <sys/random.h>
+#endif
 #include <time.h>
 #include <unistd.h>
 
@@ -270,27 +273,61 @@ int file_exists(const char *path)
     return stat(path, &st) == 0 && S_ISREG(st.st_mode);
 }
 
-void random_bytes(uint8_t *dst, size_t n)
+long monotonic_sec(void)
 {
-    int fd = open("/dev/urandom", O_RDONLY);
+    struct timespec ts;
+    if (clock_gettime(CLOCK_MONOTONIC, &ts) == 0)
+        return (long)ts.tv_sec;
+    return (long)time(NULL);
+}
+
+int random_bytes(uint8_t *dst, size_t n)
+{
     size_t got = 0;
 
-    if (fd >= 0) {
-        while (got < n) {
-            ssize_t r = read(fd, dst + got, n - got);
-            if (r <= 0)
-                break;
-            got += (size_t)r;
+#ifdef __linux__
+    while (got < n) {
+        ssize_t r = getrandom(dst + got, n - got, 0);
+        if (r < 0) {
+            if (errno == EINTR)
+                continue;
+            break;
         }
-        close(fd);
+        got += (size_t)r;
     }
+#endif
     if (got < n) {
-        uint32_t s = (uint32_t)time(NULL) ^ ((uint32_t)getpid() * 2654435761u);
-        while (got < n) {
-            s = s * 1664525u + 1013904223u;
-            dst[got++] = (uint8_t)(s >> 16);
+        int fd = open("/dev/urandom", O_RDONLY | O_CLOEXEC);
+        if (fd >= 0) {
+            while (got < n) {
+                ssize_t r = read(fd, dst + got, n - got);
+                if (r < 0 && errno == EINTR)
+                    continue;
+                if (r <= 0)
+                    break;
+                got += (size_t)r;
+            }
+            close(fd);
         }
     }
+    return got == n ? 0 : -1;
+}
+
+static int write_all_fd(int fd, const uint8_t *buf, size_t len)
+{
+    size_t off = 0;
+    while (off < len) {
+        ssize_t w = write(fd, buf + off, len - off);
+        if (w < 0) {
+            if (errno == EINTR)
+                continue;
+            return -1;
+        }
+        if (w == 0)
+            return -1;
+        off += (size_t)w;
+    }
+    return 0;
 }
 
 static int write_xauth_entry(int fd, const char *disp_str)
@@ -312,21 +349,29 @@ static int write_xauth_entry(int fd, const char *disp_str)
     memcpy(rec + off, proto, 18); off += 18;
     rec[off++] = 0x00; rec[off++] = 16;
     memcpy(rec + off, g_cookie, 16); off += 16;
-    return write(fd, rec, off) == (ssize_t)off ? 0 : -1;
+    return write_all_fd(fd, rec, off);
 }
 
 int write_xauthority(void)
 {
     int fd, d;
+    mode_t old_umask;
 
-    random_bytes(g_cookie, sizeof g_cookie);
-    snprintf(g_xauth_path, sizeof g_xauth_path,
-             "/tmp/crystalx-web-%ld.xauth", (long)getpid());
-    unlink(g_xauth_path);
-
-    fd = open(g_xauth_path, O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0)
+    if (random_bytes(g_cookie, sizeof g_cookie) < 0)
         return -1;
+    old_umask = umask(0077);
+    snprintf(g_xauth_path, sizeof g_xauth_path, "/run/crystalx-web-XXXXXX");
+    fd = mkstemp(g_xauth_path);
+    if (fd < 0) {
+        snprintf(g_xauth_path, sizeof g_xauth_path, "/tmp/crystalx-web-XXXXXX");
+        fd = mkstemp(g_xauth_path);
+    }
+    umask(old_umask);
+    if (fd < 0) {
+        g_xauth_path[0] = '\0';
+        return -1;
+    }
+    (void)fchmod(fd, 0600);
     /* Write explicit entries for :10..:99 (required by lib/x11.h) plus "" wildcard */
     for (d = 10; d < 100; d++) {
         char num[8];

@@ -460,8 +460,8 @@ class _Block:
             raise OSError(28)  # ENOSPC
         for i in range(n):
             ins = code[i]
-            if ins >> 13 == 0:  # JMP: relative to the program's start
-                ins += off
+            if ins >> 13 == 0:  # JMP: relative to the program's start (5-bit target)
+                ins = (ins & ~0x1F) | ((ins + off) & 0x1F)
             self.wr(_INSTR_MEM + 4 * i + 4 * off, ins)
         self.used |= mask << off
         self.progs[k] = (prog, off)
@@ -485,9 +485,10 @@ class _Block:
             flags = ints >> 8 & 0xFF
             self.wr(_IRQ, flags)
             for f in range(8):
-                if flags >> f & 1 and f in self.handlers:
-                    h, o = self.handlers[f]
-                    h(o)
+                if flags >> f & 1:
+                    pair = self.handlers.get(f)
+                    if pair is not None:
+                        pair[0](pair[1])
 
     def set_handler(self, flag, handler, obj):
         if handler is None:
@@ -652,7 +653,17 @@ class StateMachine:
         pins = {}
         in_base, out_base, set_base = _pin(in_base), _pin(out_base), _pin(set_base)
         jmp_pin, sideset_base = _pin(jmp_pin), _pin(sideset_base)
-        used = [p for p in (in_base, out_base, set_base, jmp_pin, sideset_base) if p is not None]
+        used = []
+        for p, cnt in (
+            (in_base, 1),
+            (out_base, max(len(outs), 1)),
+            (set_base, max(len(sets), 1)),
+            (jmp_pin, 1),
+            (sideset_base, max(len(sides), 1)),
+        ):
+            if p is not None:
+                used.append(p)
+                used.append(p + cnt - 1)
         # GPIOBASE: 16 for pins above 31, else 0; a machine without pins
         # leaves it as it is
         base = b.rd(_GPIOBASE) & 16
@@ -945,7 +956,9 @@ class DMA:
         if p:
             buf, from_sm, view = p
             if from_sm:
-                n = min(len(bytes(buf)), len(view))
+                if isinstance(buf, bytes):
+                    raise TypeError("DMA write target must be writable (not bytes)")
+                n = min(len(memoryview(buf)), len(view))
                 uctypes.bytearray_at(uctypes.addressof(buf), n)[:] = view[:n]
             self._pending = None
 
@@ -958,7 +971,7 @@ class DMA:
     def _stop(self):
         d = bytearray(struct.pack(_DMA_FMT, self.channel, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
         fcntl.ioctl(self._b.fd, _IOC_DMA_STOP, d)
-        self._done()
+        self._pending = None
         self.channel = None
 
     def irq(self, handler=None, hard=False):

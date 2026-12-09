@@ -396,8 +396,15 @@ fn png(data: &[u8], want: Option<(i32, i32)>, lim: &Limits, bg: [u8; 3]) -> Resu
         drop(buf);
         Ok(s.finish(out))
     } else {
-        if sw * ch * 3 + out_bytes > lim.budget {
-            return Err(too_big(sw * ch * 3, lim));
+        let row_need = sw
+            .checked_mul(ch)
+            .and_then(|v| v.checked_mul(3))
+            .ok_or_else(|| too_big(usize::MAX, lim))?;
+        let total = row_need
+            .checked_add(out_bytes)
+            .ok_or_else(|| too_big(usize::MAX, lim))?;
+        if total > lim.budget {
+            return Err(too_big(row_need, lim));
         }
         let mut out = out_buf(tw, th, lim)?;
         let mut y = 0;
@@ -427,9 +434,20 @@ fn jpeg(data: Vec<u8>, want: Option<(i32, i32)>, lim: &Limits, bg: [u8; 3]) -> R
     // the decoder's buffers: the scaled planes and the output (the picture
     // is reduced into the output); a progressive image also keeps every
     // coefficient at full size
-    let mut need = ow * oh * comps * 2;
+    let mut need = ow
+        .checked_mul(oh)
+        .and_then(|v| v.checked_mul(comps))
+        .and_then(|v| v.checked_mul(2))
+        .ok_or_else(|| too_big(usize::MAX, lim))?;
     if info.coding_process != CodingProcess::DctSequential {
-        need += sw as usize * sh as usize * comps * 2;
+        let full = (sw as usize)
+            .checked_mul(sh as usize)
+            .and_then(|v| v.checked_mul(comps))
+            .and_then(|v| v.checked_mul(2))
+            .ok_or_else(|| too_big(usize::MAX, lim))?;
+        need = need
+            .checked_add(full)
+            .ok_or_else(|| too_big(usize::MAX, lim))?;
     }
     if need > lim.budget {
         return Err(too_big(need, lim));
@@ -485,7 +503,15 @@ fn gif(data: &[u8], want: Option<(i32, i32)>, lim: &Limits, bg: [u8; 3]) -> Resu
         .map_err(|e| format!("GIF: {e}"))?;
     let (sw, sh) = (d.width() as usize, d.height() as usize);
     let (tw, th) = target_size(sw as i32, sh as i32, want, lim.max_w, lim.max_h);
-    let need = sw * sh + tw as usize * th as usize * lim.bpp();
+    let need = sw
+        .checked_mul(sh)
+        .and_then(|a| {
+            (tw as usize)
+                .checked_mul(th as usize)
+                .and_then(|b| b.checked_mul(lim.bpp()))
+                .and_then(|b| a.checked_add(b))
+        })
+        .ok_or_else(|| too_big(usize::MAX, lim))?;
     if need > lim.budget {
         return Err(too_big(need, lim));
     }

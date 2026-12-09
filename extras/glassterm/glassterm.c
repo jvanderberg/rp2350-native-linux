@@ -533,7 +533,7 @@ static int read_shape(void)
     rows = (int)(s >> 16);
     cw = (int)(c & 0xff);
     ch = (int)(c >> 8 & 0xff);
-    return cols > 0 && rows > 0 && cols * rows <= A_GRID_CELLS;
+    return cols > 0 && rows > 0 && cw > 0 && ch > 0 && cols * rows <= A_GRID_CELLS;
 }
 
 /* ---------- the mouse pointer ---------- */
@@ -815,6 +815,10 @@ static void mouse_read(void)
             }
             dx = dy = wheel = npress = 0;
         }
+    }
+    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
+        close(mouse_fd);
+        mouse_fd = -1;
     }
 }
 
@@ -1380,8 +1384,12 @@ static int run(char **cmd, int console)
                 }
             }
         }
-        if (p[3].revents & POLLIN)
+        if (p[3].revents & (POLLHUP | POLLERR)) {
+            close(mouse_fd);
+            mouse_fd = -1;
+        } else if (p[3].revents & POLLIN) {
             mouse_read();
+        }
         if (p[1].revents & (POLLIN | POLLHUP | POLLERR)) {
             if (!pump())
                 break;

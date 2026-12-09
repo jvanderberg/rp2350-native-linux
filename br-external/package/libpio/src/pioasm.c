@@ -5,6 +5,8 @@
 #include "pio.h"
 #include "pioasm.h"
 #include <ctype.h>
+#include <limits.h>
+#include <math.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -292,8 +294,12 @@ static double binary(asm_t *a, int level)
         case '-': l = l - r; break;
         case '*': l = l * r; break;
         case '/':
-            if (r == 0) {
+            if (r == 0 || ri == 0) {
                 fail(a, "division by zero");
+                return 0;
+            }
+            if (li == INT64_MIN && ri == -1) {
+                fail(a, "integer overflow in division");
                 return 0;
             }
             l = (double)(li / ri);
