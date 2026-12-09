@@ -64,7 +64,7 @@ kernel() {
   if grep -q '^CONFIG_RP2350_SRAM_DATA=y' .config; then
     end=$(awk '$3 == "_end" {print $1}' System.map)
   elif grep -q '^CONFIG_RP2350_HOT_TEXT=y' .config; then
-    end=$(awk '$3 == "__sram_text_end" {print $1}' System.map)
+    end=$(awk '$3 == "__sram_bss_end" {b = $1} $3 == "__sram_text_end" {t = $1} END {print b ? b : t}' System.map)
   fi
   [[ -z $end ]] || sram=$(printf '0x%x' $(( (0x$end + 0xfff) & ~0xfff )))
   # the HDMI display's area (boot/glass/src/area.rs: 0x2003D000 up) needs

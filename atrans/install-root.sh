@@ -35,15 +35,10 @@ find "$ROOT" -xtype l -delete
 cp -a "$TGT/usr/share/terminfo" "$ROOT/usr/share/"
 # lua's modules directory, tmux and nano data if any
 for d in lua nano; do [ -d "$TGT/usr/share/$d" ] && cp -a "$TGT/usr/share/$d" "$ROOT/usr/share/"; done
-# SSH: Buildroot's S50dropbear, host keys in /home/dropbear so they last
-# across reboots
-install -m 755 /src/buildroot/package/dropbear/S50dropbear "$ROOT/etc/init.d/S50dropbear"
+# SSH: host keys in /home/dropbear so they last across reboots.
+# post-build-devices.sh runs dropbear -i -R on demand through S47inetd
+# (instead of keeping 280 KiB of dropbear text + 92 KiB data resident at idle).
 ln -sfn /home/dropbear "$ROOT/etc/dropbear"
-mkdir -p "$ROOT/etc/default"
-cat > "$ROOT/etc/default/dropbear" <<'D'
-# read by /etc/init.d/S50dropbear
-mkdir -p -m 700 /home/dropbear
-D
 
 # xauth, the ATRANS tests and busybox (build-extras.sh)
 cp -a "$EX/usr" "$ROOT/"
