@@ -17,7 +17,7 @@
 	interrupt-parent = <&nvic>;
 
 	chosen {
-		bootargs = "console=ttyRC0 earlycon root=/dev/mtdblock1 rootfstype=squashfs ro init=/sbin/overlay-init";
+		bootargs = "console=ttyRC0 earlycon root=/dev/mtdblock1 rootfstype=squashfs ro init=/sbin/overlay-init slub_max_order=0 thash_entries=256";
 		stdout-path = &rcon;
 		/* the kernel feeds the watchdog the stub starts, until init runs
 		 * (linux/mach-rp2350/board.c, boot/src/boot.rs) */

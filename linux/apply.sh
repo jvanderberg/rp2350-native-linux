@@ -21,8 +21,8 @@ FILES="mm/slub.c mm/slab.h drivers/mtd/maps/physmap-core.c arch/arm/kernel/vmlin
 FILES="$FILES kernel/sched/core.c include/linux/resume_user_mode.h"
 # memory: iomap's bioset reserve
 FILES="$FILES fs/iomap/buffered-io.c fs/squashfs/squashfs_fs.h"
-# memory: tmpfs (ramfs) size=, tty buffers, kernel stacks
-FILES="$FILES fs/ramfs/inode.c fs/ramfs/file-nommu.c fs/ramfs/internal.h include/linux/tty.h drivers/tty/tty_buffer.c include/linux/thread_info.h"
+# memory: tmpfs (ramfs) size=, tty buffers, kernel stacks, VT count
+FILES="$FILES fs/ramfs/inode.c fs/ramfs/file-nommu.c fs/ramfs/internal.h include/linux/tty.h drivers/tty/tty_buffer.c include/linux/thread_info.h include/uapi/linux/vt.h"
 # memory: the OOM killer's sysctls on nommu, protected daemons
 FILES="$FILES mm/oom_kill.c fs/exec.c"
 # memory reporting: free memory and swap with the ATRANS pool and swap
@@ -139,6 +139,9 @@ done
 # whose reader, tmux, is swapped out): 16 KiB, then the writer waits.
 perl -0pi -e 's/#define N_TTY_BUF_SIZE 4096\n/#ifdef CONFIG_ARCH_RP2350\n#define N_TTY_BUF_SIZE 1024\n#else\n#define N_TTY_BUF_SIZE 4096\n#endif\n/' include/linux/tty.h$N
 perl -0pi -e 's/#define TTYB_DEFAULT_MEM_LIMIT\t\(640 \* 1024UL\)\n/#ifdef CONFIG_ARCH_RP2350\n#define TTYB_DEFAULT_MEM_LIMIT\t(16 * 1024UL)\n#else\n#define TTYB_DEFAULT_MEM_LIMIT\t(640 * 1024UL)\n#endif\n/' drivers/tty/tty_buffer.c$N
+# 8 virtual consoles instead of 63 (the board uses tty1-4): drops 55 unused
+# ttyN/vcsN devices, ~300 sysfs kernfs nodes, and 55 devtmpfs inodes (~130 KiB).
+perl -0pi -e 's/#define MAX_NR_CONSOLES\t63\t\/\* serial lines start at 64 \*\/\n/#ifdef CONFIG_ARCH_RP2350\n#define MAX_NR_CONSOLES\t8\t\/* rp2350: was 63 *\/\n#else\n$&#endif\n/' include/uapi/linux/vt.h$N
 # fork's kernel stack (8 KiB, order 1) may fail: fork returns ENOMEM to the
 # caller instead of the OOM killer taking a running process
 perl -0pi -e 's/#define THREADINFO_GFP\t\t\(GFP_KERNEL_ACCOUNT \| __GFP_ZERO\)\n/#ifdef CONFIG_ARCH_RP2350\n#define THREADINFO_GFP\t\t(GFP_KERNEL_ACCOUNT | __GFP_ZERO | __GFP_RETRY_MAYFAIL)\n#else\n$&#endif\n/' include/linux/thread_info.h$N
@@ -162,7 +165,7 @@ perl -0pi -e 's/(\t\t__set_task_comm\(me, kbasename\(bprm->filename\), true\);\n
 for f in mm/oom_kill.c:'oom_score_adj > OOM_SCORE_ADJ_MIN + 1) {' fs/exec.c:'-999: the daemon only'; do
   grep -qF -e "${f#*:}" "${f%%:*}$N" || { echo "apply.sh: patching ${f%%:*} (oom) failed" >&2; exit 1; }
 done
-for f in include/linux/tty.h:'#define N_TTY_BUF_SIZE 1024' drivers/tty/tty_buffer.c:'(16 * 1024UL)' include/linux/thread_info.h:'__GFP_ZERO | __GFP_RETRY_MAYFAIL)'; do
+for f in include/linux/tty.h:'#define N_TTY_BUF_SIZE 1024' drivers/tty/tty_buffer.c:'(16 * 1024UL)' include/linux/thread_info.h:'__GFP_ZERO | __GFP_RETRY_MAYFAIL)' include/uapi/linux/vt.h:'#define MAX_NR_CONSOLES	8'; do
   grep -qF "${f#*:}" "${f%%:*}$N" || { echo "apply.sh: patching ${f%%:*} failed" >&2; exit 1; }
 done
 

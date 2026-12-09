@@ -40,6 +40,14 @@ EOF
   # static-only is all there is here: lrzsz's objection is a uClibc clash
   # (musl has no error()), htop's dlopen is only for libsensors (disabled)
   sed -i '/depends on !BR2_STATIC_LIBS/d' $BRSRC/package/lrzsz/Config.in $BRSRC/package/htop/Config.in
+  # musl: use oldmalloc instead of mallocng. mallocng is a segregated-page MMU
+  # allocator relying on demand paging and MADV_FREE (a no-op on nommu), which
+  # holds ~96 KiB of mmap'd slab groups per shell/daemon plus a 4 KiB PROT_NONE
+  # guard page; oldmalloc packs small heaps tightly on contiguous brk().
+  sed -i 's|--disable-gcc-wrapper \\|--disable-gcc-wrapper \\\n\t\t\t--with-malloc=oldmalloc \\|' $BRSRC/package/musl/musl.mk
+  grep -q -- '--with-malloc=oldmalloc' $BRSRC/package/musl/musl.mk || { echo "atrans/build.sh: musl.mk patch failed" >&2; exit 1; }
+  # dropbear: 64 KiB stack instead of default 128 KiB (saves 64 KiB per daemon/session)
+  printf '\nDROPBEAR_CONF_ENV += LDFLAGS="$(TARGET_LDFLAGS) -Wl,--defsym=__atrans_stack=0x10000"\n' >> $BRSRC/package/dropbear/dropbear.mk
 }
 
 toolchain() {

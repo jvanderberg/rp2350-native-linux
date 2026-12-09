@@ -20,6 +20,12 @@ cc() { echo "  CC $*" | cut -c1-120; $CC $CFLAGS "$@" $LDFLAGS; }
 # xauth (atrans/xauth.c): dropbear runs it to store an X11 forwarding's cookie
 cc -o "$OUT/usr/bin/xauth" /native/atrans/xauth.c
 
+# watchd & mdnsd: small persistent daemons moved out of FDPIC low kernel RAM
+# (where libuClibc's RW data + stack cost 64-80 KiB each) into ATRANS with a
+# 16 KiB stack (their largest stack frames are < 2 KiB).
+cc -Wl,--defsym=__atrans_stack=0x4000 -o "$OUT/usr/sbin/watchd" /native/tests/watchd.c
+cc -Wl,--defsym=__atrans_stack=0x4000 -o "$OUT/usr/sbin/mdnsd" /native/tests/mdnsd.c
+
 # glassterm (extras/glassterm): the HDMI console's terminal, 256 colours;
 # 32 KiB of stack (it runs all the time: the default 128 KiB is most of it)
 V=/native/extras/lib/vt

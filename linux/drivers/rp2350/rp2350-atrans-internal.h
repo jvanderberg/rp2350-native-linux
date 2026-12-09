@@ -27,9 +27,9 @@
 #define ATRANS_MAX	(4 * 1024 * 1024UL)
 #define ATRANS_WEND	(ATRANS_WINDOW + ATRANS_MAX)
 #define ATRANS_PAGES	(ATRANS_MAX >> PAGE_SHIFT)
-#define ATRANS_HEAP0	(64 * 1024UL)	/* heap room at exec */
-#define ATRANS_SLACK	(32 * 1024UL)	/* extra room on growth and in a fork child */
-#define ATRANS_SHRINK	(64 * 1024UL)	/* shrink only when this much (and 1/4) is free */
+#define ATRANS_HEAP0	(16 * 1024UL)	/* heap room at exec */
+#define ATRANS_SLACK	(16 * 1024UL)	/* extra room on growth and in a fork child */
+#define ATRANS_SHRINK	(32 * 1024UL)	/* shrink only when this much (and 1/4) is free */
 #define ATRANS_MINSTACK	(8 * 1024UL)	/* smallest stack region accepted */
 #define ATRANS_TP	ATRANS_WINDOW	/* thread pointer, read-only for user mode */
 #define ATRANS_TPSIZE	32		/* one MPU granule */
