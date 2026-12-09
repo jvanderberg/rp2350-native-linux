@@ -21,7 +21,7 @@
 //! | 24 | SSID length, passphrase length, 0, 0 |
 //! | 28 | SSID (32 bytes) |
 //! | 60 | passphrase (64 bytes) |
-//! | 124 | display (0: off; else `glass::mode::MODES` index + 1), USB port (`USB_*`), 0, 0 |
+//! | 124 | display (0: off; else `glass::mode::MODES` index + 1), USB port (`USB_*`), Wi-Fi off (0: on, 1: off), 0 |
 //! | 128 | HDMI: the + pins of CK, D0, D1, D2 (all 0: the DVI Sock's) |
 //! | 132 | PSRAM past 8 MiB (0: unused; 1: Linux's ATRANS high pool), flash and PSRAM clock (`QMI_*`), SD card clock (`SD_*`, a signed byte), 0 |
 //! | 136 | system name length (0: `NAME_DEFAULT`), 0, 0, 0 |

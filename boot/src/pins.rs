@@ -146,8 +146,8 @@ pub fn get(pin: u8) -> bool {
 pub fn release(pin: u8) {
     let (o, bit) = bank(pin);
     wr(SIO_OE_CLR + o, bit);
-    set_function(pin, FUNC_NULL);
     set_pull(pin, false, true);
+    set_function(pin, FUNC_NULL);
 }
 
 /// An SIO output pin as an embedded-hal `OutputPin` (the radio's power line,

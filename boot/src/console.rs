@@ -154,6 +154,14 @@ impl Console {
         }
     }
 
+    pub fn dev_mac(&self) -> [u8; 6] {
+        self.ecm.dev_mac()
+    }
+
+    pub fn rx_backpressured(&self) -> bool {
+        self.ecm.rx_backpressured()
+    }
+
     /// One pass on core 0 (countdown / setup): console only; any incoming ECM
     /// frames are drained without touching `io::RX`/`io::TX`.
     pub fn poll(&mut self) {
@@ -165,7 +173,7 @@ impl Console {
     pub fn poll_with_net(&mut self, net_active: bool) {
         let now = rd(TIMERAWL);
         crate::usb_ecm::poll_usb(&mut self.usb, &mut self.serial, &mut self.ecm);
-        self.ecm.poll_io(net_active);
+        self.ecm.poll_io(net_active, self.usb.state());
         // input: only while there is room for a whole packet
         let in_tail = rd(IN_TAIL);
         if IN_SIZE.saturating_sub(in_tail.wrapping_sub(rd(IN_HEAD))) >= 64 {

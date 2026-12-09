@@ -268,19 +268,33 @@ mkdir -p "$T/usr/share/udhcpc/default.script.d"
 cat > "$T/usr/share/udhcpc/default.script.d/50-linklocal" <<'S'
 #!/bin/sh
 # RFC 3927 IPv4 link-local fallback (169.254.1.0 - 169.254.254.255) when DHCP
-# gets no reply on an active link (e.g. USB CDC-ECM plugged directly into a
-# host without Internet Sharing / DHCP). udhcpc keeps retrying in the
-# background and replaces this address if a DHCP lease later arrives.
+# gets no reply on USB CDC-ECM Ethernet (plugged directly into a host without
+# Internet Sharing / DHCP). Restricted to USB transport so slow Wi-Fi DHCP
+# never assigns a link-local address. udhcpc keeps retrying in the background
+# and replaces this address if a DHCP lease later arrives.
 [ "$1" = "leasefail" ] || exit 0
 [ -n "${interface:-}" ] || exit 0
+[ "$(cat "/sys/class/net/$interface/transport" 2>/dev/null)" = "usb" ] || exit 0
 [ "$(cat "/sys/class/net/$interface/carrier" 2>/dev/null)" = "1" ] || exit 0
 ip -4 addr show dev "$interface" 2>/dev/null | grep -q "inet " && exit 0
 mac=$(cat "/sys/class/net/$interface/address" 2>/dev/null)
 h1=${mac%:*}; h1=${h1##*:}
 h2=${mac##*:}
-a=$(( $(printf '%d' "0x${h1:-50}" 2>/dev/null || echo 80) % 254 + 1 ))
-b=$(( $(printf '%d' "0x${h2:-02}" 2>/dev/null || echo 2) % 254 + 1 ))
-/sbin/ifconfig "$interface" "169.254.$a.$b" netmask 255.255.0.0 broadcast 169.254.255.255 up
+case "$h1" in [0-9a-fA-F][0-9a-fA-F]) ;; *) h1=50 ;; esac
+case "$h2" in [0-9a-fA-F][0-9a-fA-F]) ;; *) h2=02 ;; esac
+a=$(( $(printf '%d' "0x$h1") % 254 + 1 ))
+b=$(( $(printf '%d' "0x$h2") % 254 + 1 ))
+i=0
+while [ "$i" -lt 8 ]; do
+  ip="169.254.$a.$b"
+  if ! command -v arping >/dev/null 2>&1 || arping -D -q -c 2 -w 2 -I "$interface" "$ip"; then
+    /sbin/ifconfig "$interface" "$ip" netmask 255.255.0.0 broadcast 169.254.255.255 up
+    exit 0
+  fi
+  a=$(( (a + 37) % 254 + 1 ))
+  b=$(( (b + 73) % 254 + 1 ))
+  i=$((i + 1))
+done
 S
 chmod 755 "$T/usr/share/udhcpc/default.script.d/50-linklocal"
 # When the link comes back after a loss (core 1 rejoined), ask udhcpc to

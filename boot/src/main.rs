@@ -96,6 +96,7 @@ static mut CONFIG: config::Config = config::Config::DEFAULT;
 static CORE1_STACK: hal::multicore::Stack<6016> = hal::multicore::Stack::new();
 
 const NVIC_ISER0: usize = 0xe000_e100;
+const NVIC_ICER0: usize = 0xe000_e180;
 const NVIC_ICPR0: usize = 0xe000_e280;
 const NVIC_ISPR0: usize = 0xe000_e200;
 const ICSR_PENDSTSET: u32 = 1 << 26;
@@ -207,7 +208,8 @@ fn core1_loop(io: Io, sys_hz: u32) -> ! {
                 keyboard_loop(radio.as_mut(), &mut sd, &mut sound);
             }
         }
-        sleep(io.display);
+        let mask_usb = con.as_ref().is_some_and(|c| c.rx_backpressured());
+        sleep(io.display, mask_usb);
     }
 }
 
@@ -249,25 +251,40 @@ fn keyboard_loop<F: core::future::Future<Output = ()>>(
             s.poll();
         }
         video::poll();
-        sleep(true);
+        sleep(true, false);
     }
 }
 
 /// Core 1 waits for its next wake (USB, the doorbell, the tick), unless core
 /// 0 is waiting for it to park. With the display on, the NMI ends a `wfi`
-/// too, every eight lines: that alone goes back to sleep.
+/// too, every eight lines: that alone goes back to sleep. When `mask_usb` is
+/// true (`io::RX` is transiently full and `read_ep` is left unread for USB
+/// NAK backpressure), disable `IRQ_USBCTRL` across `wfi` so the level-active
+/// USB interrupt does not spin core 1; Linux's `IRQ_SIO_BELL` or the 1 ms
+/// SysTick wakes it instead.
 #[inline(always)]
-fn sleep(display: bool) {
+fn sleep(display: bool, mask_usb: bool) {
+    if mask_usb {
+        wr(NVIC_ICER0, 1 << IRQ_USBCTRL);
+        wr(NVIC_ICPR0, 1 << IRQ_USBCTRL);
+    }
+    let wake_mask = if mask_usb {
+        1 << IRQ_SIO_BELL
+    } else {
+        1 << IRQ_USBCTRL | 1 << IRQ_SIO_BELL
+    };
     loop {
         if io::park_requested() {
-            return;
+            break;
         }
         cortex_m::asm::wfi();
-        let woken = rd(NVIC_ISPR0) & (1 << IRQ_USBCTRL | 1 << IRQ_SIO_BELL) != 0
-            || rd(ICSR) & ICSR_PENDSTSET != 0;
+        let woken = rd(NVIC_ISPR0) & wake_mask != 0 || rd(ICSR) & ICSR_PENDSTSET != 0;
         if !display || woken {
-            return;
+            break;
         }
+    }
+    if mask_usb {
+        wr(NVIC_ISER0, 1 << IRQ_USBCTRL);
     }
 }
 
@@ -647,10 +664,12 @@ fn boot_linux(r: Rest) -> ! {
         use hal::pio::PIOExt;
         let _ = pio0.split(resets);
         wr(0x5020_0168, u32::from(cfg.pio0_base()));
+        // Hold CYW43439 powered off so a warm reset doesn't leave the radio on.
+        pins::output(cfg.wifi[0], false);
         if !usb_net {
             // Keyboard mode with Wi-Fi off: report radio absent immediately so
             // Linux's rp2350-net doesn't wait 10 s for a bring-up.
-            wr(io::NET_RADIO, 2);
+            wr(io::NET_RADIO, io::RADIO_ABSENT);
         }
         None
     };
@@ -680,7 +699,7 @@ fn boot_linux(r: Rest) -> ! {
     }
 
     if usb_net {
-        let m = usb_ecm::DEV_MAC;
+        let m = con.dev_mac();
         say(format_args!(
             "nativeboot: USB Ethernet (CDC-ECM): eth0 ({:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})\n",
             m[0], m[1], m[2], m[3], m[4], m[5]
@@ -693,7 +712,12 @@ fn boot_linux(r: Rest) -> ! {
             ));
         }
     } else {
-        say(format_args!("nativeboot: network: off (Wi-Fi disabled)\n"));
+        let why = if cfg.wifi_off != 0 {
+            "Wi-Fi disabled"
+        } else {
+            "no Wi-Fi network set"
+        };
+        say(format_args!("nativeboot: network: off ({})\n", why));
     }
 
     // the device tree for Linux, before core 1 runs (the copy is in its RAM)

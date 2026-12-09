@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: GPL-2.0
 /*
- * RP2350 Wi-Fi as Ethernet: eth0 over the frame rings in the I/O area
- * (rp2350-io.h). Core 1 runs the CYW43439 radio (boot/src/wifi.rs), joins the network in the board config (set in the boot stub's setup screen) and
- * passes whole Ethernet frames; this driver is a plain Ethernet device on
- * top. Core 1 rings the doorbell (RPIO_BELL_NET) when it received a frame,
- * when the link changed and when a full transmit ring got room; Linux rings
- * core 1's when it queued a frame or freed a receive slot.
+ * RP2350 Ethernet over core 1: eth0 over the frame rings in the I/O area
+ * (rp2350-io.h). Core 1 runs either the CYW43439 Wi-Fi radio (boot/src/wifi.rs)
+ * or composite USB CDC-ECM Ethernet (boot/src/usb_ecm.rs) and passes whole
+ * Ethernet frames; this driver is a plain Ethernet device on top. Core 1 rings
+ * the doorbell (RPIO_BELL_NET) when it received a frame, when the link changed
+ * and when a full transmit ring got room; Linux rings core 1's when it queued
+ * a frame or freed a receive slot.
  *
  * Transmit is scatter-gather with checksum offload, done here: the frame is
  * gathered from its pieces into its ring slot (SRAM), and the TCP/UDP
@@ -174,6 +175,11 @@ static netdev_tx_t rpnet_xmit(struct sk_buff *skb, struct net_device *dev)
 	return NETDEV_TX_OK;
 }
 
+static bool rpnet_ready(u32 state)
+{
+	return state == RPIO_RADIO_UP || state == RPIO_RADIO_USB;
+}
+
 static int rpnet_open(struct net_device *dev)
 {
 	struct rpnet *p = netdev_priv(dev);
@@ -184,9 +190,10 @@ static int rpnet_open(struct net_device *dev)
 		msleep(50);
 	switch (readl(p->io + RPIO_NET_RADIO)) {
 	case RPIO_RADIO_UP:
+	case RPIO_RADIO_USB:
 		break;
 	case RPIO_RADIO_ABSENT:
-		netdev_err(dev, "the radio did not come up\n");
+		netdev_info(dev, "network interface disabled (no radio)\n");
 		return -ENODEV;
 	default:
 		netdev_err(dev, "the radio is still starting\n");
@@ -244,6 +251,8 @@ static ssize_t rejoin_store(struct device *d, struct device_attribute *attr,
 {
 	struct rpnet *p = netdev_priv(to_net_dev(d));
 
+	if (readl(p->io + RPIO_NET_RADIO) != RPIO_RADIO_UP)
+		return -EOPNOTSUPP;
 	if (!sysfs_streq(buf, "1"))
 		return -EINVAL;
 	writel(RPIO_NET_CMD_REJOIN, p->io + RPIO_NET_CMD);
@@ -251,6 +260,26 @@ static ssize_t rejoin_store(struct device *d, struct device_attribute *attr,
 	return count;
 }
 static DEVICE_ATTR_WO(rejoin);
+
+static ssize_t transport_show(struct device *d, struct device_attribute *attr, char *buf)
+{
+	struct rpnet *p = netdev_priv(to_net_dev(d));
+	const char *name;
+
+	switch (readl(p->io + RPIO_NET_RADIO)) {
+	case RPIO_RADIO_USB:
+		name = "usb";
+		break;
+	case RPIO_RADIO_ABSENT:
+		name = "none";
+		break;
+	default:
+		name = "wifi";
+		break;
+	}
+	return sysfs_emit(buf, "%s\n", name);
+}
+static DEVICE_ATTR_RO(transport);
 
 /* core 1: loop passes, wakes by USB, PIO0, doorbell, tick; last join error;
  * gSPI transfers abandoned; SD bus time; Wi-Fi RX FIFO found full, words read */
@@ -281,7 +310,7 @@ static DEVICE_ATTR_RO(radio_stats);
 
 static struct attribute *rpnet_attrs[] = {
 	&dev_attr_rejoins.attr, &dev_attr_joins.attr, &dev_attr_core1_stats.attr,
-	&dev_attr_radio_stats.attr,
+	&dev_attr_radio_stats.attr, &dev_attr_transport.attr,
 	&dev_attr_rejoin.attr, NULL
 };
 static const struct attribute_group rpnet_group = { .attrs = rpnet_attrs };
@@ -318,7 +347,10 @@ static int rpnet_probe(struct platform_device *pdev)
 	/* the pieces are gathered and the checksum summed in rpnet_xmit */
 	dev->hw_features = NETIF_F_SG | NETIF_F_HW_CSUM;
 	dev->features = dev->hw_features;
-	if (readl(p->io + RPIO_NET_RADIO) == RPIO_RADIO_UP) {
+	u32 radio;
+
+	radio = readl(p->io + RPIO_NET_RADIO);
+	if (rpnet_ready(radio)) {
 		rpnet_get_mac(p, mac);
 		eth_hw_addr_set(dev, mac);
 	} else {
@@ -333,8 +365,21 @@ static int rpnet_probe(struct platform_device *pdev)
 	ret = devm_register_netdev(&pdev->dev, dev);
 	if (ret)
 		return ret;
-	netdev_info(dev, "Wi-Fi via core 1, radio %s\n",
-		    readl(p->io + RPIO_NET_RADIO) == RPIO_RADIO_UP ? "up" : "starting");
+	radio = readl(p->io + RPIO_NET_RADIO);
+	switch (radio) {
+	case RPIO_RADIO_USB:
+		netdev_info(dev, "USB Ethernet (CDC-ECM) via core 1\n");
+		break;
+	case RPIO_RADIO_ABSENT:
+		netdev_info(dev, "network disabled (no radio)\n");
+		break;
+	case RPIO_RADIO_UP:
+		netdev_info(dev, "Wi-Fi via core 1, radio up\n");
+		break;
+	default:
+		netdev_info(dev, "Wi-Fi via core 1, radio starting\n");
+		break;
+	}
 	return 0;
 }
 

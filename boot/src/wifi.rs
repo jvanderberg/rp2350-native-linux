@@ -871,9 +871,7 @@ fn dhcp_ack(f: &[u8]) -> Option<([u8; 4], [u8; 4])> {
 
 // ------------------------------------------------------------------ Linux's link (shared with core0)
 
-pub const RADIO_STARTING: u32 = 0;
-pub const RADIO_UP: u32 = 1;
-pub const RADIO_ABSENT: u32 = 2;
+pub use crate::io::{RADIO_ABSENT, RADIO_STARTING, RADIO_UP};
 /// `RADIO_*`, mirrored at `io::NET_RADIO`; the MAC there is valid once it
 /// is `RADIO_UP`.
 pub static RADIO: AtomicU32 = AtomicU32::new(RADIO_STARTING);

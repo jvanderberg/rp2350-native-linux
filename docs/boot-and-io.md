@@ -294,14 +294,26 @@ with no console. A change that makes rustc inline more into
 `STUB_CARGO_FLAGS=--no-default-features ./load.sh` builds the stub with all
 of core 1's code in flash.
 
-### Console
+### Console and USB Ethernet
 
-The console is a USB CDC-ACM port (`/dev/cu.usbmodemnative1` on a Mac), and
-the kernel's tty, console and earlycon over the SRAM rings
-(`rp2350-ringcon.c`, `ttyRC0`). Opening the port at 1200 baud and then
-closing it reboots the board into BOOTSEL; `load.sh` uses this. When the
-USB port takes keyboards there is no console there under Linux (the HDMI
-display is the console): `reboot bootsel` or `reboot config` brings it back.
+The USB port in console mode enumerates as a composite CDC-ACM serial port
+(`/dev/cu.usbmodemnative1` on a Mac) plus a CDC-ECM Ethernet adapter
+(`boot/src/usb_ecm.rs`). The serial port backs the kernel's tty, console and
+earlycon over the SRAM rings (`rp2350-ringcon.c`, `ttyRC0`); opening it at
+1200 baud and then closing it reboots the board into BOOTSEL (`load.sh` uses
+this).
+
+When Wi-Fi is turned off in setup (or no Wi-Fi network is configured), core 1
+keeps the radio powered off and bridges Ethernet frames directly between the
+USB CDC-ECM bulk endpoints and `rp2350-net.c` (`eth0`) using per-chip MACs
+derived from RP2350 OTP `CHIPID`. If no DHCP server answers on USB Ethernet,
+`udhcpc` assigns an `arping`-probed RFC 3927 `169.254.x.y/16` link-local
+address so `ssh root@rp2350.local` works over USB without host configuration.
+When Wi-Fi is enabled with a configured network, USB Ethernet reports link
+disconnected so the host leaves the USB interface inactive and Wi-Fi backs
+`eth0`. When the USB port takes keyboards there is no USB console or USB
+Ethernet under Linux (the HDMI display is the console): `reboot bootsel` or
+`reboot config` brings setup back.
 
 ### Wi-Fi
 

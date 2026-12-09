@@ -38,7 +38,7 @@
 #define RPIO_SIZE		0x4000
 
 /* network control (0x040) */
-#define RPIO_NET_RADIO		0x040	/* 0 starting, 1 up, 2 absent */
+#define RPIO_NET_RADIO		0x040	/* 0 starting, 1 Wi-Fi up, 2 absent, 3 USB */
 #define RPIO_NET_LINK		0x044
 #define RPIO_NET_MAC_LO		0x048
 #define RPIO_NET_MAC_HI		0x04c
@@ -60,6 +60,7 @@
 #define RPIO_RADIO_STARTING	0
 #define RPIO_RADIO_UP		1
 #define RPIO_RADIO_ABSENT	2
+#define RPIO_RADIO_USB		3
 
 /* SD card control (0x080) */
 #define RPIO_BLK_SECTORS_LO	0x080	/* core 1: 0 while no card */

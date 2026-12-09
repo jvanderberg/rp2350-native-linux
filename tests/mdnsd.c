@@ -34,9 +34,10 @@
  * Left out, as a responder for one board: probing for name conflicts,
  * known-answer suppression and the random response delay.
  *
- * The chip passes the mDNS group's frames only because core 1 puts its
- * address in the chip's multicast filter (boot/src/wifi.rs). With
- * CONFIG_IP_MULTICAST off the kernel still joins groups and delivers their
+ * On Wi-Fi, the radio passes the mDNS group's frames because core 1 puts its
+ * address in the chip's multicast filter (boot/src/wifi.rs); on USB CDC-ECM
+ * Ethernet (boot/src/usb_ecm.rs), core 1 passes all frames straight through.
+ * With CONFIG_IP_MULTICAST off the kernel still joins groups and delivers their
  * datagrams; it only sends no IGMP reports, which 224.0.0.x doesn't need.
  */
 #include <arpa/inet.h>

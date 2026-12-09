@@ -546,12 +546,14 @@ fn sd_clock_name(v: i8) -> &'static str {
 }
 
 fn wifi_enable_text(l: &mut Line, c: &Config, off: u8) {
-    let _ = l.write_str(if off != 0 {
-        "off (USB Ethernet in console mode)"
-    } else if c.ssid_len == 0 {
-        "on (no network set: USB Ethernet)"
-    } else {
-        "on (USB Ethernet disabled)"
+    let console = c.usb == USB_CONSOLE;
+    let _ = l.write_str(match (off != 0, c.ssid_len == 0, console) {
+        (true, _, true) => "off (USB Ethernet in console mode)",
+        (true, _, false) => "off (no network in keyboard mode)",
+        (false, true, true) => "on (no network set: USB Ethernet)",
+        (false, true, false) => "on (no network set)",
+        (false, false, true) => "on (USB Ethernet disabled)",
+        (false, false, false) => "on",
     });
 }
 
@@ -1973,7 +1975,13 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: Option<Config>, why: Why) -> ! {
                         unsafe { core::ptr::write_volatile(&mut e.buf[e.len], 0) };
                     }
                 }
-                Key::Enter => finish_edit(&mut st),
+                Key::Enter => {
+                    finish_edit(&mut st);
+                    if row == Row::Ssid {
+                        draw(hw, &st);
+                        continue;
+                    }
+                }
                 Key::Esc => {
                     // nothing typed for the root password stays behind
                     clear_edit(&mut st.edit);
@@ -2088,7 +2096,7 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: Option<Config>, why: Why) -> ! {
             }
             _ => continue,
         }
-        if row == Row::Display {
+        if matches!(row, Row::Display | Row::Usb) {
             draw(hw, &st);
             continue;
         }
