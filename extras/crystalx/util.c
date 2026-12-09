@@ -53,7 +53,15 @@ void buf_compact(struct buf *b)
         return;
     if (b->off >= b->len) {
         b->off = b->len = 0;
-        if (b->cap > BUF_SHRINK_AT && !b->keep) {
+        if (b->keep) {
+            if (b->cap > WS_OUT_KEEP) {
+                uint8_t *p = (uint8_t *)realloc(b->data, WS_OUT_KEEP);
+                if (p) {
+                    b->data = p;
+                    b->cap = WS_OUT_KEEP;
+                }
+            }
+        } else if (b->cap > BUF_SHRINK_AT) {
             free(b->data);
             b->data = NULL;
             b->cap = 0;
@@ -390,6 +398,22 @@ fail:
     return -1;
 }
 
+static int display_in_use(uint32_t d)
+{
+    int i, j;
+
+    for (i = 0; i < MAX_WS; i++) {
+        struct ws_session *s = g_ws[i];
+        if (!s)
+            continue;
+        for (j = 0; j < MAX_TERMS; j++) {
+            if (s->terms[j].active && s->terms[j].display == d)
+                return 1;
+        }
+    }
+    return 0;
+}
+
 int bind_x11_listener(uint32_t *out_display, char *out_path, size_t path_cap)
 {
     uint32_t d;
@@ -399,6 +423,9 @@ int bind_x11_listener(uint32_t *out_display, char *out_path, size_t path_cap)
     for (d = 10; d < 100; d++) {
         struct sockaddr_un sa;
         int fd;
+
+        if (display_in_use(d))
+            continue;
 
         snprintf(out_path, path_cap, "/tmp/.X11-unix/X%u", (unsigned)d);
         memset(&sa, 0, sizeof sa);
@@ -412,16 +439,16 @@ int bind_x11_listener(uint32_t *out_display, char *out_path, size_t path_cap)
         if (bind(fd, (struct sockaddr *)&sa, sizeof sa) < 0) {
             if (errno == EADDRINUSE) {
                 int probe = socket(AF_UNIX, SOCK_STREAM, 0);
-                int live = 0;
+                int stale = 0;
                 if (probe >= 0) {
                     set_nonblock_cloexec(probe);
-                    if (connect(probe, (struct sockaddr *)&sa, sizeof sa) == 0 ||
-                        errno == EINPROGRESS || errno == EAGAIN) {
-                        live = 1;
+                    if (connect(probe, (struct sockaddr *)&sa, sizeof sa) < 0 &&
+                        (errno == ECONNREFUSED || errno == ENOENT)) {
+                        stale = 1;
                     }
                     close(probe);
                 }
-                if (!live) {
+                if (stale) {
                     unlink(out_path);
                     if (bind(fd, (struct sockaddr *)&sa, sizeof sa) == 0)
                         goto bound;

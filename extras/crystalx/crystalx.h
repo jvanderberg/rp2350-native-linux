@@ -25,12 +25,12 @@
 #define S_X11_DATA    0x85  /* [u32 conn_id][bytes...] */
 #define S_X11_CLOSE   0x86  /* [u32 conn_id] */
 
-#define MAX_HTTP      6
+#define MAX_HTTP      8
 #define HTTP_TIMEOUT_S 15
 #define PEER_OUT_MAX  (256 * 1024)
-#define MAX_WS        2
-#define MAX_TERMS     8
-#define MAX_X11       32
+#define MAX_WS        8
+#define MAX_TERMS     4
+#define MAX_X11       16
 #define HTTP_REQ_MAX  2048
 #define FILE_CHUNK    4096
 #define IO_CHUNK      4096
@@ -42,8 +42,8 @@
  * waiting goes in a buffer of WS_OUT_KEEP, made when the session opens
  * and kept, so a busy session never asks for memory: when a game holds
  * nearly all of it, the buffer couldn't grow, and the session would close. */
-#define WS_HIGH_WATER (32 * 1024)
-#define WS_OUT_KEEP   (64 * 1024)
+#define WS_HIGH_WATER (16 * 1024)
+#define WS_OUT_KEEP   (32 * 1024)
 #define BUF_SHRINK_AT 32768
 #define AUTH_TOKEN_HEX 32
 

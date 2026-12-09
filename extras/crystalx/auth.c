@@ -24,7 +24,7 @@
 #include <time.h>
 #include <unistd.h>
 
-#define MAX_AUTH_TOKENS 8
+#define MAX_AUTH_TOKENS 32
 #define SHADOW_HASH_MAX 128
 
 struct auth_token {

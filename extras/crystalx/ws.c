@@ -212,7 +212,8 @@ static void handle_open_term(struct ws_session *s, uint32_t term_id,
     }
 
     m = posix_openpt(O_RDWR | O_NOCTTY);
-    if (m < 0 || grantpt(m) != 0 || unlockpt(m) != 0 || ptsname(m) == NULL) {
+    if (m < 0 || fcntl(m, F_SETFD, FD_CLOEXEC) < 0 ||
+        grantpt(m) != 0 || unlockpt(m) != 0 || ptsname(m) == NULL) {
         if (m >= 0) close(m);
         close(xfd);
         unlink(x_path);
@@ -237,6 +238,7 @@ static void handle_open_term(struct ws_session *s, uint32_t term_id,
     }
     if (pid == 0) {
         int sl, fd;
+        long maxfd;
 
         setsid();
         sl = open(pts_name, O_RDWR);
@@ -249,7 +251,14 @@ static void handle_open_term(struct ws_session *s, uint32_t term_id,
         dup2(sl, 0);
         dup2(sl, 1);
         dup2(sl, 2);
-        for (fd = 3; fd < 256; fd++)
+        if (sl > 2)
+            close(sl);
+        maxfd = sysconf(_SC_OPEN_MAX);
+        if (maxfd < 256)
+            maxfd = 256;
+        else if (maxfd > 1024)
+            maxfd = 1024;
+        for (fd = 3; fd < (int)maxfd; fd++)
             close(fd);
 
         signal(SIGCHLD, SIG_DFL);

@@ -1,16 +1,18 @@
-# crystalx - crystalX X11 server and tabbed terminal in a browser
+# crystalx - crystalX X11 server and terminal in browser tabs
 
 The board image builds `crystalx-web` into `/usr/sbin/crystalx-web`, bundles
 the WebAssembly client (`index.html`, `app.js`, `crystalx.wasm.gz`, built from
 the `crystalx/` submodule) in `/usr/share/crystalx/`, and starts it at boot via
 `/etc/init.d/S55crystalx` on port `8080`.
 
-Open `http://BOARD.local:8080/` in a browser on another machine. Every browser
-terminal tab gets its own PTY, `/tmp/.X11-unix/X<N>` socket, `DISPLAY=:N`, and
-`XAUTHORITY` cookie (including explicit `:10`..`:99` entries for
-`../lib/x11.h`), so X11 programs (`xmaze`, `xpulse`, `xmc`, `xeyes`, `xterm`,
-`xedit`, `mmbasic`) open directly as tabs in the browser with no `DISPLAY`,
-`xhost`, X11 server, or SSH client setup needed.
+Open `http://BOARD.local:8080/` in a browser on another machine. Each browser
+tab runs a full-viewport terminal with its own PTY, `/tmp/.X11-unix/X<N>`
+socket, `DISPLAY=:N`, and `XAUTHORITY` cookie (including explicit `:10`..`:99`
+entries for `../lib/x11.h`). Open another browser tab for another shell; X11
+programs (`xmaze`, `xpulse`, `xmc`, `xeyes`, `xterm`, `xedit`, `mmbasic`) open
+in their own browser tab (or show a one-click banner offering "Open in tab" /
+"Show here" if popups are blocked), with no `DISPLAY`, `xhost`, X11 server, or
+SSH client setup needed.
 
 Control the service on the board:
 
