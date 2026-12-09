@@ -11,7 +11,7 @@ members = ["sdcard", "glass", "usbhost", "rootpw", "synth"]
 [dependencies]
 rp235x-hal = { version = "0.4", features = ["rt", "critical-section-impl", "binary-info"] }
 cortex-m = "0.7"
-usb-device = "0.3"
+usb-device = { version = "0.3", features = ["control-buffer-256"] }
 usbd-serial = "0.2"
 rtt-target = "0.6"
 panic-rtt-target = "0.2"

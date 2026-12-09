@@ -46,7 +46,7 @@ use core::fmt::Write as _;
 use crate::board::{self, CPU_PRESETS, Mhz};
 use crate::config::{
     self, CS_AUTO, Config, PSRAM_HIGH_POOL, QMI_REDUCED, SD_CLOCK_NAMES, SD_MISO, SD_SAFE,
-    USB_CONSOLE, USB_KEYBOARD, WL_CLK, WL_DIO,
+    USB_CONSOLE, USB_CONSOLE_NET, USB_KEYBOARD, WL_CLK, WL_DIO,
 };
 use crate::console::{self, Console};
 use crate::{boards, boot, flash, i2s, io, pins, sd, wifi};
@@ -545,6 +545,7 @@ fn sd_clock_name(v: i8) -> &'static str {
 fn usb_text(l: &mut Line, usb: u8) {
     let _ = l.write_str(match usb {
         USB_KEYBOARD => "keyboards under Linux (the console is the display)",
+        USB_CONSOLE_NET => "the console + USB Ethernet (eth0)",
         _ => "the console",
     });
 }
@@ -556,7 +557,7 @@ fn choices(row: Row) -> usize {
     match row {
         Row::Cpu => CPU_PRESETS.len(),
         Row::Display => 1 + MODES.len(),
-        Row::Usb => 2,
+        Row::Usb => 3,
         Row::Board => boards::BOARDS.len(),
         Row::PsramHigh => 2,
         Row::Qmi => 2,

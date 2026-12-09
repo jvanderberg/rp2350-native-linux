@@ -56,6 +56,7 @@ pub const COUNTDOWN_MAX: u8 = 60;
 /// countdown and setup) always has the console there.
 pub const USB_CONSOLE: u8 = 0;
 pub const USB_KEYBOARD: u8 = 1;
+pub const USB_CONSOLE_NET: u8 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Config {
@@ -74,7 +75,7 @@ pub struct Config {
     pub pass_len: u8,
     /// 0: no display; else the mode, `glass::mode::MODES` index + 1.
     pub display: u8,
-    /// `USB_CONSOLE` or `USB_KEYBOARD`.
+    /// `USB_CONSOLE`, `USB_KEYBOARD`, or `USB_CONSOLE_NET`.
     pub usb: u8,
     /// The + pins of the HDMI CK, D0, D1 and D2 pairs; all 0: the DVI Sock's.
     pub hdmi: [u8; 4],
@@ -454,7 +455,7 @@ impl Config {
             glass::hstx::check_pins(self.hdmi)?;
         }
         match self.usb {
-            USB_CONSOLE => {}
+            USB_CONSOLE | USB_CONSOLE_NET => {}
             USB_KEYBOARD if self.display == 0 => {
                 return Err("a USB keyboard needs the HDMI display (it is the console then)");
             }

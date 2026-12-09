@@ -324,4 +324,44 @@ impl Ring {
         wr(self.head, h.wrapping_add(1));
         Some(r)
     }
+    /// Producer: copy `data` into the free tail slot at byte offset `off`,
+    /// returning the slot's `tail` index. Call `commit_tail` once complete.
+    pub fn write_tail(&self, off: usize, data: &[u8]) -> Option<u32> {
+        if !self.has_room() || off + data.len() > NET_FRAME_MAX {
+            return None;
+        }
+        fence(Ordering::Acquire);
+        let t = rd(self.tail);
+        let slot = self.base + (t % NET_SLOTS) as usize * NET_SLOT;
+        // SAFETY: free ring slot; consumer does not read until `tail` advances.
+        let buf = unsafe { core::slice::from_raw_parts_mut((slot + 4) as *mut u8, NET_FRAME_MAX) };
+        buf[off..off + data.len()].copy_from_slice(data);
+        Some(t)
+    }
+    /// Producer: publish `len` bytes previously written into `tail_slot_mut`.
+    pub fn commit_tail(&self, t: u32, len: usize) {
+        let slot = self.base + (t % NET_SLOTS) as usize * NET_SLOT;
+        wr(slot, len.min(NET_FRAME_MAX) as u32);
+        fence(Ordering::SeqCst);
+        wr(self.tail, t.wrapping_add(1));
+    }
+    /// Consumer: borrow the oldest published frame for incremental reads
+    /// (e.g. 64-byte USB bulk packets). Call `release_head` once fully sent.
+    pub fn head_slot(&self) -> Option<(&[u8], u32)> {
+        let h = rd(self.head);
+        if rd(self.tail) == h {
+            return None;
+        }
+        fence(Ordering::SeqCst);
+        let slot = self.base + (h % NET_SLOTS) as usize * NET_SLOT;
+        let n = (rd(slot) as usize).min(NET_FRAME_MAX);
+        // SAFETY: published ring slot; producer does not overwrite until `head` advances.
+        let buf = unsafe { core::slice::from_raw_parts((slot + 4) as *const u8, n) };
+        Some((buf, h))
+    }
+    /// Consumer: release the head slot borrowed from `head_slot`.
+    pub fn release_head(&self, h: u32) {
+        fence(Ordering::SeqCst);
+        wr(self.head, h.wrapping_add(1));
+    }
 }
