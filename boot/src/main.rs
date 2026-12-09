@@ -45,6 +45,7 @@ mod flash;
 mod i2s;
 mod io;
 mod pins;
+mod psram;
 mod sd;
 mod setup;
 mod sound;

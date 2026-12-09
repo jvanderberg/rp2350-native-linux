@@ -2,4 +2,5 @@
 name = "synth"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "Core-1 audio engine for RP2350 native Linux: OPL2 (YM3812) FM synth, 8 waveform voices, 8-channel PCM mixer, and IMF/AdLib/PC-Speaker sequencers"
