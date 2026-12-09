@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: GPL-3.0-or-later AND BSD-3-Clause
 //! RP2350 board support: clocks, PSRAM, TIMER0, BOOTSEL.
 //!
 //! - Clocks: one of `CPU_PRESETS` (the board config picks it): voltage
@@ -10,6 +10,8 @@
 //!   halts a core.
 //!
 //! Licensing & attribution:
+//! - Original Rust integration and RP2350 clock/boot support:
+//!   Copyright (c) 2026 Josh Vanderberg (modified 2026-12-09).
 //! - The PSRAM bring-up code here (`CMD_*` and `KGD_*` constants, `csr_*`
 //!   and `direct_mode_*` helpers, `psram_read_id`, `psram_qmi_setup`,
 //!   `psram_init`'s timing arithmetic, and `detect_size`) is derived from

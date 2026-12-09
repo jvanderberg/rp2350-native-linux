@@ -1047,10 +1047,10 @@ static u8 bounce[BOUNCE] __aligned(32);
 static __always_inline void psram_chunk_copy(void *dst, const void *src, unsigned long c)
 {
 #ifdef CONFIG_CPU_V7M
-	if (likely(c && (((unsigned long)dst | (unsigned long)src | c) & 31) == 0)) {
+	if (likely(c >= 32 && (((unsigned long)dst | (unsigned long)src) & 3) == 0)) {
 		void *d = dst;
 		const void *s = src;
-		unsigned long rem = c;
+		unsigned long rem = c & ~31UL;
 
 		asm volatile (
 			"1:\n\t"
@@ -1062,6 +1062,10 @@ static __always_inline void psram_chunk_copy(void *dst, const void *src, unsigne
 			:
 			: "r3", "r4", "r5", "r6", "r8", "r9", "r10", "ip", "cc", "memory"
 		);
+		c &= 31UL;
+		if (likely(!c))
+			return;
+		memcpy(d, s, c);
 		return;
 	}
 #endif

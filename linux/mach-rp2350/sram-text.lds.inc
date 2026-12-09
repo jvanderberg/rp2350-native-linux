@@ -4,7 +4,6 @@
 *(.text.xip_flush_all)
 *(.text.entity_eligible)
 *(.text.raw_spin_rq_lock)
-*(.text.psram_copy)
 *(.text.fdget)
 *(.text.clocksource_mmio_readl_up)
 *(.text.irq_gc_noop)

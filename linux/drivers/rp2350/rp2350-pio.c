@@ -223,39 +223,55 @@ static struct rp_pio *rp_of(struct file *f)
 
 /* ------------------------------------------------------------ DMA */
 
-static void rp_dma_hw_stop(unsigned int ch)
+static int rp_dma_hw_stop(unsigned int ch)
 {
 	u32 bit = BIT(DMA_CH0 + ch), c = readl(DMA_REG(ch, DMA_CTRL_TRIG));
 	int k;
 
 	/*
-	 * Clear EN (AL1_CTRL doesn't trigger) first, and only write
-	 * DMA_CHAN_ABORT if the channel is actually still BUSY: on RP2350,
-	 * DMA_CHAN_ABORT stalls other DMA channels (including core 1's HSTX
-	 * HDMI chain on ch 0/1) while active, so aborting an already-idle
-	 * channel whose EN bit merely remained set can break HDMI sync.
+	 * Disable EN and unconditionally enforce CHAIN_TO = self (RP2350-E5)
+	 * via AL1_CTRL (non-triggering). Give naturally completing beats a
+	 * short drain window before invoking DMA_CHAN_ABORT, because on
+	 * RP2350 DMA_CHAN_ABORT stalls other active DMA channels (including
+	 * core 1's HSTX HDMI chain on ch 0/1).
 	 */
-	if (c & DMA_EN)
-		writel(c & ~DMA_EN, DMA_REG(ch, DMA_AL1_CTRL));
+	if (c & (DMA_EN | DMA_BUSY)) {
+		writel((DMA_CH0 + ch) << 13, DMA_REG(ch, DMA_AL1_CTRL));
+		for (k = 0; k < 2048 && (readl(DMA_REG(ch, DMA_CTRL_TRIG)) & DMA_BUSY); k++)
+			cpu_relax();
+	}
 	if (readl(DMA_REG(ch, DMA_CTRL_TRIG)) & DMA_BUSY) {
 		writel(bit, DMA_CHAN_ABORT);
 		for (k = 0; k < 100000 && (readl(DMA_CHAN_ABORT) & bit); k++)
 			cpu_relax();
+		for (k = 0; k < 100000 && (readl(DMA_REG(ch, DMA_CTRL_TRIG)) & DMA_BUSY); k++)
+			cpu_relax();
 	}
 	writel(bit, DMA_INTR);
+	if (WARN_ON_ONCE(readl(DMA_REG(ch, DMA_CTRL_TRIG)) & DMA_BUSY))
+		return -ETIMEDOUT;
+	return 0;
 }
 
-static void rp_dma_stop(unsigned int ch)
+static int rp_dma_stop(unsigned int ch)
 {
 	unsigned long flags;
+	int ret;
 
-	rp_dma_hw_stop(ch);
+	/* Mask IRQ before aborting so an abort does not raise a spurious IRQ */
 	spin_lock_irqsave(&rp_dma.lock, flags);
 	writel(BIT(DMA_CH0 + ch), DMA_INTE3 + RP_ALIAS_CLR);
-	rp_dma.owner[ch] = NULL;
+	spin_unlock_irqrestore(&rp_dma.lock, flags);
+
+	ret = rp_dma_hw_stop(ch);
+
+	spin_lock_irqsave(&rp_dma.lock, flags);
+	if (!ret)
+		rp_dma.owner[ch] = NULL;
 	spin_unlock_irqrestore(&rp_dma.lock, flags);
 	/* a DMA_WAIT on it is over */
 	wake_up_interruptible(&rp_dma.wq);
+	return ret;
 }
 
 u32 rp2350_pio_dma_pause(void)
@@ -287,14 +303,16 @@ void rp2350_pio_dma_resume(u32 on)
 }
 EXPORT_SYMBOL_GPL(rp2350_pio_dma_resume);
 
-/* Every channel of p's, stopped and given back. */
-static void rp_dma_release(struct rp_pio *p)
+/* Every channel of p's, stopped and given back. Returns 0 if all stopped. */
+static int rp_dma_release(struct rp_pio *p)
 {
 	unsigned int ch;
+	int ret = 0;
 
 	for (ch = 0; ch < DMA_NCH; ch++)
-		if (READ_ONCE(rp_dma.owner[ch]) == p)
-			rp_dma_stop(ch);
+		if (READ_ONCE(rp_dma.owner[ch]) == p && rp_dma_stop(ch))
+			ret = -ETIMEDOUT;
+	return ret;
 }
 
 static bool rp_dma_owns(struct rp_pio *p, u32 ch)
@@ -383,7 +401,8 @@ static int rp_dma_start(struct rp_pio *p, struct rp2350_pio_dma *d)
 	writel(BIT(DMA_CH0 + ch), DMA_INTE3 + RP_ALIAS_CLR);
 	spin_unlock_irqrestore(&rp_dma.lock, flags);
 
-	rp_dma_hw_stop(ch);
+	if (rp_dma_hw_stop(ch))
+		return -ETIMEDOUT;
 	mem = (u32)(unsigned long)page_address(p->dma_page) + d->offset;
 	fifo = (u32)p->phys + (from ? PIO_RXF(d->sm) : PIO_TXF(d->sm));
 	dreq = DREQ_PIO0_TX0 + 8 * p->block + (from ? 4 : 0) + d->sm;
@@ -515,15 +534,17 @@ static int rp_release(struct inode *inode, struct file *f)
 {
 	struct rp_pio *p = rp_of(f);
 	unsigned int n;
+	int dma_err;
 
 	mutex_lock(&p->lock);
 	/* the channels first: they feed the block */
-	rp_dma_release(p);
+	dma_err = rp_dma_release(p);
 	rp_reset(p);
 	for (n = 0; n < NPINS; n++)
 		rp_release_pin(p, n);
 	if (p->dma_page) {
-		__free_pages(p->dma_page, get_order(p->dma_size));
+		if (!dma_err)
+			__free_pages(p->dma_page, get_order(p->dma_size));
 		p->dma_page = NULL;
 		p->dma_size = 0;
 	}

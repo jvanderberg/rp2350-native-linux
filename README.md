@@ -230,7 +230,11 @@ The project's own code is MIT ([LICENSE](LICENSE)), with these exceptions:
     `vreg_set_voltage` in `board.rs`
     ([boot/LICENSE-BSD-3-Clause](boot/LICENSE-BSD-3-Clause)), and the
     PSRAM bring-up in `board.rs`, derived from FanPico's `psram.c` under
-    GPL-3.0-or-later ([boot/LICENSE-GPL-3.0](boot/LICENSE-GPL-3.0)).
+    GPL-3.0-or-later ([boot/LICENSE-GPL-3.0](boot/LICENSE-GPL-3.0)). Note:
+    redistribution of a combined `nativeboot` binary containing both GPL-3.0
+    code and the Infineon firmware blobs (`boot/firmware/`) requires either
+    replacing the PSRAM bring-up under a permissive license or storing the
+    firmware blobs separately from the stub binary.
   - `boot/firmware`: the CYW43439 firmware blobs, under the Infineon
     Permissive Binary License
     ([boot/firmware/README.md](boot/firmware/README.md)).

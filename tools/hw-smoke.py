@@ -2,10 +2,10 @@
 # SPDX-License-Identifier: MIT
 """One-command hardware-in-the-loop smoke validation suite for RP2350 native Linux.
 
-Validates an attached board across kernel hygiene, memory footprint, ATRANS
-tests, direct device mmap permissions, MicroPython rp2.DMA, ATRANS swap,
-persistent /home JFFS2, inetd / SSH / crystalx-web, and HDMI / vt-watch
-(with optional USB HDMI capture verification via ffmpeg).
+Validates an attached board across kernel hygiene, memory footprint (8 MiB or
+16 MiB PSRAM), ATRANS tests, direct device mmap permissions, MicroPython
+rp2.DMA, ATRANS swap, persistent /home JFFS2, inetd / SSH / telnet /
+crystalx-web, and HDMI / vt-watch (with optional USB HDMI capture via ffmpeg).
 
 Usage:
   tools/hw-smoke.py [--port /dev/cu.usbmodemnative1] [--ssh root@IP]
@@ -15,6 +15,8 @@ Usage:
 import argparse
 import os
 import re
+import shlex
+import signal
 import subprocess
 import sys
 import tempfile
@@ -25,9 +27,10 @@ ROOT = Path(__file__).resolve().parent.parent
 BOARD_LOCK = ROOT / "tools" / "board-lock.sh"
 BOARD_CMD = ROOT / "tools" / "board-cmd.py"
 
+# Do not put \b after non-word ':' — colon-terminated kernel tags precede space/EOL.
 DMESG_BAD = re.compile(
-    r"\b(BUG:|Oops:|WARNING:|Call trace:|BusFault|MemManage|HardFault|"
-    r"Unable to handle kernel|Internal error:|Kernel panic)\b"
+    r"(?:\b(?:BUG|Oops|WARNING|Call trace|Internal error):|"
+    r"\b(?:BusFault|MemManage|HardFault|Unable to handle kernel|Kernel panic)\b)"
 )
 
 
@@ -42,7 +45,12 @@ class Board:
         if self.port:
             argv += ["--port", self.port]
         argv += [cmd]
-        r = subprocess.run(argv, check=False, capture_output=True, text=True, timeout=t + 15)
+        try:
+            r = subprocess.run(argv, check=False, capture_output=True, text=True, timeout=t + 15)
+        except subprocess.TimeoutExpired:
+            if check:
+                raise
+            return 124, "", f"board-cmd timeout after {t + 15}s"
         if check and r.returncode != 0:
             raise RuntimeError(f"cmd failed (rc={r.returncode}): {cmd}\n{r.stdout}\n{r.stderr}")
         return r.returncode, r.stdout, r.stderr
@@ -87,7 +95,10 @@ def parse_meminfo(text):
 
 
 def check_dmesg(board, res, label):
-    _, out, _ = board.run("dmesg")
+    rc, out, err = board.run("dmesg", check=False)
+    if rc != 0:
+        res.fail(label, err or f"rc={rc}")
+        return
     bad = [line for line in out.splitlines() if DMESG_BAD.search(line)]
     res.check(label, len(bad) == 0, "; ".join(bad[:3]) if bad else "clean")
 
@@ -103,6 +114,7 @@ def run_ssh_cmd(target, cmd, timeout=30):
                 "-o", "StrictHostKeyChecking=no",
                 "-o", "UserKnownHostsFile=/dev/null",
                 "-o", "LogLevel=ERROR",
+                "--",
                 target,
                 cmd,
             ],
@@ -138,11 +150,25 @@ def check_hdmi_capture(device, res, label):
             timeout=15,
         )
         size = os.path.getsize(out_png) if os.path.exists(out_png) else 0
-        # No-signal SMPTE color bars compress to ~4 KiB; real console/glassterm is >6 KiB
+        # No-signal SMPTE color bars compress to ~4.6 KiB; real console/glassterm is >6 KiB
         res.check(label, r.returncode == 0 and size > 6000, f"png={size} B")
+    except (FileNotFoundError, subprocess.TimeoutExpired) as exc:
+        res.fail(label, str(exc))
     finally:
         if os.path.exists(out_png):
             os.unlink(out_png)
+
+
+def write_lines(board, path, lines):
+    """Write short lines safely within ttyRC0's 256-byte RX ring."""
+    board.run(f"rm -f {shlex.quote(path)}")
+    for line in lines:
+        board.run(f"printf '%s\\n' {shlex.quote(line)} >> {shlex.quote(path)}")
+
+
+def parse_swap_outs(text):
+    m = re.search(r"swap-outs\s+(\d+)", text)
+    return int(m.group(1)) if m else 0
 
 
 def main():
@@ -153,21 +179,24 @@ def main():
     ap.add_argument("--skip-swap", action="store_true", help="Skip ATRANS swap test")
     ap.add_argument("--skip-net", action="store_true", help="Skip network/SSH/HTTP checks")
     ap.add_argument("--no-lock", action="store_true", help="Do not acquire/release tools/board-lock.sh")
-    ap.add_argument("--owner", default="hw-smoke", help="Owner name for board-lock.sh")
+    ap.add_argument("--owner", default=f"hw-smoke-{os.getpid()}", help="Owner name for board-lock.sh")
     a = ap.parse_args()
 
+    # Ensure SIGTERM runs finally: so board-lock.sh is always released
+    signal.signal(signal.SIGTERM, lambda _s, _f: sys.exit(143))
+
     res = Results()
-    locked = False
+    acquire_started = False
     try:
         if not a.no_lock:
+            acquire_started = True
             subprocess.run([str(BOARD_LOCK), "acquire", a.owner, "600"], check=True)
-            locked = True
 
         board = Board(port=a.port)
         # Keep JFFS2 quiet during the smoke run (never HISTFILE=/dev/null: ash renames over it!)
         board.run("unset HISTFILE; HISTFILESIZE=0")
 
-        # 1. Boot & memory snapshot
+        # 1. Boot & memory snapshot (works on both 8 MiB and 16 MiB PSRAM boards)
         _, info, _ = board.run("uname -a; echo ---; cat /proc/meminfo; echo ---; cat /proc/sram 2>/dev/null || true")
         parts = info.split("---\n")
         uname = parts[0].strip() if parts else ""
@@ -179,10 +208,10 @@ def main():
         used = mem.get("MemTotal", 0) - mem.get("MemFree", 0)
         res.check(
             "memory snapshot",
-            mem.get("MemTotal", 0) >= 8000 and mem.get("MemFree", 0) >= 2000,
-            f"used={used} free={mem.get('MemFree',0)} slab={mem.get('Slab',0)} "
-            f"kstack={mem.get('KernelStack',0)} mmap={mem.get('MmapCopy',0)} "
-            f"atrans={mem.get('ATransBlocks',0)}/{mem.get('ATransText',0)} KiB",
+            mem.get("MemTotal", 0) >= 7000 and mem.get("MemFree", 0) >= 1500,
+            f"total={mem.get('MemTotal',0)} used={used} free={mem.get('MemFree',0)} "
+            f"slab={mem.get('Slab',0)} kstack={mem.get('KernelStack',0)} "
+            f"mmap={mem.get('MmapCopy',0)} atrans={mem.get('ATransBlocks',0)}/{mem.get('ATransText',0)} KiB",
         )
 
         # 2. ATRANS test suite (17/17 + selftest 35/35); </dev/null keeps ttyRC0's 0x0 winsize off tput
@@ -195,16 +224,23 @@ def main():
         # 3. Direct device mmap RO rejection (/dev/pio1 -> EACCES)
         _, has_pio1, _ = board.run("[ -e /dev/pio1 ] && echo yes || echo no")
         if has_pio1.strip() == "yes":
-            ro_src = (
-                '#include <errno.h>\n#include <fcntl.h>\n#include <stdio.h>\n#include <sys/mman.h>\n'
-                'int main(void){int fd=open("/dev/pio1",O_RDWR);'
-                'void *p=mmap(0,4096,PROT_READ,MAP_SHARED,fd,0);'
-                'printf("rc=%d errno=%d\\n",p==MAP_FAILED?-1:0,errno);return 0;}\n'
-            )
-            board.run("rm -f /tmp/ro.c /tmp/ro")
-            for line in ro_src.splitlines():
-                board.run(f"printf '%s\\n' '{line}' >> /tmp/ro.c")
-            _, ro_out, _ = board.run("tcc -run /tmp/ro.c 2>&1; rm -f /tmp/ro.c", timeout=30, check=False)
+            ro_lines = [
+                "#include <errno.h>",
+                "#include <fcntl.h>",
+                "#include <stdio.h>",
+                "#include <sys/mman.h>",
+                "int main(void) {",
+                '  int fd = open("/dev/pio1", O_RDWR);',
+                "  void *p = mmap(0, 4096, PROT_READ, MAP_SHARED, fd, 0);",
+                '  printf("rc=%d errno=%d\\n", p == MAP_FAILED ? -1 : 0, errno);',
+                "  return 0;",
+                "}",
+            ]
+            try:
+                write_lines(board, "/tmp/ro.c", ro_lines)
+                _, ro_out, _ = board.run("tcc -run /tmp/ro.c 2>&1", timeout=30, check=False)
+            finally:
+                board.run("rm -f /tmp/ro.c", check=False)
             res.check(
                 "/dev/pio1 RO mmap rejected",
                 "rc=-1 errno=13" in ro_out,
@@ -213,7 +249,41 @@ def main():
         else:
             res.skip("/dev/pio1 RO mmap rejected", "/dev/pio1 absent")
 
-        # 4. MicroPython rp2.DMA loopback on /dev/pio1 (typed array("I"))
+        # 4. HDMI / glass-login / vt-watch (run before PSRAM DMA tests, since
+        # direct PSRAM DMA on RP2350 can stall the shared DMA read master and
+        # briefly glitch HSTX sync on USB capture cards — see docs/display.md)
+        _, has_glass, _ = board.run("[ -e /dev/glass ] && echo yes || echo no")
+        if has_glass.strip() == "yes":
+            _, gm, _ = board.run("glassmode 2>&1 || true")
+            res.check("HDMI glassmode active", "mode:" in gm and "mode: off" not in gm, gm.splitlines()[0] if gm else "")
+            _, ps1, _ = board.run("ps")
+            hush_logins = [l for l in ps1.splitlines() if "hush" in l and "glass-login" in l]
+            res.check("no FDPIC hush glass-login", len(hush_logins) == 0, f"found={len(hush_logins)}")
+            has_vtwatch = "vt-watch" in ps1
+            res.check("vt-watch running", has_vtwatch)
+            if has_vtwatch:
+                _, had_vt2, _ = board.run("[ -e /run/glassterm.2 ] && echo yes || echo no")
+                try:
+                    board.run("chvt 2")
+                    time.sleep(1.8)
+                    _, vt2_state, _ = board.run("[ -e /run/glassterm.2 ] && echo yes || echo no; echo ---; ps")
+                    vt2_parts = vt2_state.split("---\n")
+                    has_vt2_now = vt2_parts[0].strip() == "yes"
+                    ps2 = vt2_parts[1] if len(vt2_parts) > 1 else ""
+                    no_hush = not any("hush" in l and "glass-login" in l for l in ps2.splitlines())
+                    has_c_gl = any("glass-login" in l and "hush" not in l for l in ps2.splitlines())
+                    detail = f"glassterm.2={has_vt2_now} (pre={had_vt2.strip()}) c-glass-login={has_c_gl}"
+                    res.check("vt-watch lazy spawn on chvt 2", has_vt2_now and no_hush and has_c_gl, detail)
+                    if a.hdmi_capture:
+                        time.sleep(0.5)
+                        check_hdmi_capture(a.hdmi_capture, res, "HDMI capture on tty2 (glassterm)")
+                finally:
+                    board.run("chvt 1", check=False)
+                    time.sleep(0.3)
+        else:
+            res.skip("HDMI / vt-watch checks", "/dev/glass absent (headless)")
+
+        # 5. MicroPython rp2.DMA loopback on /dev/pio1 (typed array("I"))
         if has_pio1.strip() == "yes":
             _, has_mpy, _ = board.run("command -v micropython >/dev/null && echo yes || echo no")
             if has_mpy.strip() == "yes":
@@ -234,35 +304,58 @@ def main():
                     "rx.active(1); tx.active(1)",
                     "while rx.active() or tx.active(): pass",
                     "tx.close(); rx.close(); sm.active(0)",
-                    "print('OK' if a == b else 'BAD')",
+                    "print('DMA_OK' if a == b else 'DMA_BAD')",
                 ]
-                board.run("rm -f /tmp/dma_smoke.py")
-                for line in dma_lines:
-                    board.run(f'printf "%s\\n" "{line}" >> /tmp/dma_smoke.py')
-                _, dma_out, _ = board.run("micropython /tmp/dma_smoke.py 2>&1; rm -f /tmp/dma_smoke.py", timeout=30, check=False)
-                res.check("MicroPython rp2.DMA array('I')", "OK" in dma_out, dma_out.strip().splitlines()[-1] if dma_out.strip() else "")
+                try:
+                    write_lines(board, "/tmp/dma_smoke.py", dma_lines)
+                    _, dma_out, _ = board.run("micropython /tmp/dma_smoke.py 2>&1", timeout=30, check=False)
+                finally:
+                    board.run("rm -f /tmp/dma_smoke.py", check=False)
+                lines = [l.strip() for l in dma_out.splitlines()]
+                res.check("MicroPython rp2.DMA array('I')", "DMA_OK" in lines, lines[-1] if lines else "")
             else:
                 res.skip("MicroPython rp2.DMA array('I')", "micropython absent")
-
-        # 5. ATRANS swap smoke
-        if a.skip_swap:
-            res.skip("ATRANS swap", "--skip-swap")
         else:
-            _, sw, _ = board.run("cat /proc/atrans-swap 2>/dev/null || true")
-            if "swap:" in sw or "MiB" in sw or "KiB" in sw:
+            res.skip("MicroPython rp2.DMA array('I')", "/dev/pio1 absent")
+
+        # 5. ATRANS swap smoke (detect active swap device via "^swap /")
+        if a.skip_swap:
+            res.skip("ATRANS swaptest", "--skip-swap")
+        else:
+            _, sw_before, _ = board.run("cat /proc/atrans-swap 2>/dev/null || true")
+            if re.search(r"^swap /", sw_before, re.MULTILINE):
+                outs0 = parse_swap_outs(sw_before)
+                # On 8 MiB boards, 4x512 KiB triggers real swap-outs; on 16 MiB, also exercise manual swap-out
                 rc, sw_out, _ = board.run("swaptest 2 128 2", timeout=90, check=False)
-                res.check("ATRANS swaptest", rc == 0, sw_out.strip().splitlines()[-1] if sw_out.strip() else f"rc={rc}")
+                # Force one explicit swap-out + wake on an idle background sleeper to verify swap I/O on any RAM size
+                rc_ev, ev_out, _ = board.run(
+                    "sh -c 'sleep 3 & p=$!; sleep 1; echo out $p > /proc/atrans-swap; wait $p; echo EV_OK'",
+                    timeout=30,
+                    check=False,
+                )
+                _, sw_after, _ = board.run("cat /proc/atrans-swap 2>/dev/null || true")
+                outs1 = parse_swap_outs(sw_after)
+                ok_sw = rc == 0 and rc_ev == 0 and "EV_OK" in ev_out and outs1 > outs0
+                res.check("ATRANS swaptest + swap-out", ok_sw, f"swap-outs +{outs1 - outs0}")
             else:
-                res.skip("ATRANS swaptest", "no active swap device")
+                res.skip("ATRANS swaptest + swap-out", "no active swap device")
 
         # 6. Persistent /home JFFS2 write/sync/readback
-        nonce = f"smoke-{int(time.time())}"
-        _, h_out, _ = board.run(
-            f"echo {nonce} > /home/.hw-smoke.tmp && sync && cat /home/.hw-smoke.tmp && rm -f /home/.hw-smoke.tmp && sync"
-        )
-        res.check("/home JFFS2 write+sync", nonce in h_out, nonce)
+        _, is_jffs2, _ = board.run("grep -q ' /home jffs2 ' /proc/mounts && echo yes || echo no")
+        if is_jffs2.strip() == "yes":
+            nonce = f"smoke-{int(time.time())}"
+            try:
+                rc, h_out, _ = board.run(
+                    f"echo {nonce} > /home/.hw-smoke.tmp && sync && cat /home/.hw-smoke.tmp",
+                    check=False,
+                )
+            finally:
+                board.run("rm -f /home/.hw-smoke.tmp && sync", check=False)
+            res.check("/home JFFS2 write+sync", rc == 0 and nonce in h_out, nonce if rc == 0 else f"rc={rc}")
+        else:
+            res.skip("/home JFFS2 write+sync", "/home is not jffs2")
 
-        # 7. Network / inetd / crystalx-web / SSH
+        # 7. Network / inetd / telnetd / crystalx-web / SSH
         if a.skip_net:
             res.skip("network & remote services", "--skip-net")
         else:
@@ -273,10 +366,19 @@ def main():
                 "inetd" if "inetd" in ps_out else ("dropbear" if "dropbear" in ps_out else "none"),
             )
             if "inetd" in ps_out:
-                _, tel_out, _ = board.run("(sleep 1; echo '') | nc -w 3 127.0.0.1 23 2>/dev/null | tr -cd '\\040-\\176'", timeout=15, check=False)
+                _, tel_out, _ = board.run(
+                    "(sleep 1; echo '') | nc -w 3 127.0.0.1 23 2>/dev/null | tr -cd '\\040-\\176'",
+                    timeout=15,
+                    check=False,
+                )
                 res.check("telnetd -i banner (127.0.0.1:23)", "login:" in tel_out, tel_out.strip()[:40])
-            _, http_out, _ = board.run("wget -qO- http://127.0.0.1:8080/ 2>/dev/null | head -c 64 || true")
-            res.check("crystalx-web HTTP 200", "<!DOCTYPE" in http_out or "<html" in http_out.lower(), f"{len(http_out)} B")
+
+            _, has_cx, _ = board.run("[ -x /usr/sbin/crystalx-web ] && echo yes || echo no")
+            if has_cx.strip() == "yes":
+                _, http_out, _ = board.run("wget -qO- http://127.0.0.1:8080/ 2>/dev/null | head -c 64 || true")
+                res.check("crystalx-web HTTP 200", "<!DOCTYPE" in http_out or "<html" in http_out.lower(), f"{len(http_out)} B")
+            else:
+                res.skip("crystalx-web HTTP 200", "crystalx-web absent")
 
             ssh_target = a.ssh
             if not ssh_target:
@@ -286,8 +388,8 @@ def main():
                     ssh_target = f"root@{ip}"
             if ssh_target:
                 rc1, out1, err1, ms1 = run_ssh_cmd(ssh_target, "echo ssh-ok")
-                if rc1 == 124:
-                    # Retry once (HDMI radiation into 2.4 GHz Wi-Fi can stall an initial SYN)
+                if rc1 in (124, 255):
+                    # Retry once (HDMI radiation into 2.4 GHz Wi-Fi can stall an initial SYN/banner)
                     rc1, out1, err1, ms1 = run_ssh_cmd(ssh_target, "echo ssh-ok")
                 res.check(f"SSH cold connect ({ssh_target})", rc1 == 0 and out1 == "ssh-ok", f"{ms1} ms" if rc1 == 0 else err1)
                 if rc1 == 0:
@@ -296,36 +398,11 @@ def main():
             else:
                 res.skip("SSH connect", "no IPv4 address on eth0")
 
-        # 8. HDMI / glass-login / vt-watch
-        _, has_glass, _ = board.run("[ -e /dev/glass ] && echo yes || echo no")
-        if has_glass.strip() == "yes":
-            _, gm, _ = board.run("glassmode 2>&1 || true")
-            res.check("HDMI glassmode active", "mode:" in gm and "mode: off" not in gm, gm.splitlines()[0] if gm else "")
-            _, ps1, _ = board.run("ps")
-            hush_logins = [l for l in ps1.splitlines() if "hush" in l and "glass-login" in l]
-            res.check("no FDPIC hush glass-login", len(hush_logins) == 0, f"found={len(hush_logins)}")
-            has_vtwatch = "vt-watch" in ps1
-            res.check("vt-watch running", has_vtwatch)
-            if has_vtwatch:
-                board.run("chvt 2")
-                time.sleep(1.8)
-                _, ps2, _ = board.run("ps")
-                spawned_gt = "glassterm" in ps2
-                spawned_gl = "glass-login" in ps2 and not any("hush" in l and "glass-login" in l for l in ps2.splitlines())
-                res.check("vt-watch lazy spawn on chvt 2", spawned_gt and spawned_gl, f"glassterm={spawned_gt} c-glass-login={spawned_gl}")
-                if a.hdmi_capture:
-                    time.sleep(0.5)
-                    check_hdmi_capture(a.hdmi_capture, res, "HDMI capture on tty2 (glassterm)")
-                board.run("chvt 1")
-                time.sleep(0.3)
-        else:
-            res.skip("HDMI / vt-watch checks", "/dev/glass absent (headless)")
-
         # 9. Final dmesg check
         check_dmesg(board, res, "dmesg clean (final)")
 
     finally:
-        if locked:
+        if acquire_started:
             subprocess.run([str(BOARD_LOCK), "release", a.owner], check=False)
 
     print(f"\nSummary: {res.passed} passed, {res.failed} failed, {res.skipped} skipped")

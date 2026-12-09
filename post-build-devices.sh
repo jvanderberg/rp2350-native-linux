@@ -228,6 +228,13 @@ if [ $ok = 1 ]; then
 else
   echo "overlay-init: /home is in RAM"
 fi
+# Consoles 2-4 (Alt-F2..F4): when HDMI is active and vt-watch is absent
+# (minimal builds without atrans-root), fall back to inittab vt-login lines.
+if [ -e /dev/glass ] && [ ! -x usr/sbin/vt-watch ]; then
+  for n in 2 3 4; do
+    grep -q "^tty$n::" etc/inittab || echo "tty$n::askfirst:/sbin/vt-login" >> etc/inittab
+  done
+fi
 # the boot got this far: the boot stub's count of boots that didn't back
 # to 0, and its watchdog off (linux/mach-rp2350/board.c, boot/src/boot.rs)
 echo ok > /proc/rp2350/boot_ok 2>/dev/null
@@ -445,46 +452,65 @@ rm -f "$T/etc/init.d/S11modules"
 # slow boot shows which script took the time (dmesg | grep rcS:)
 grep -q 'rcS: ' "$T/etc/init.d/rcS" ||
   sed -i 's|^\t\[ ! -f "\$i" \] && continue$|&\n\techo "rcS: $i" > /dev/kmsg 2>/dev/null|' "$T/etc/init.d/rcS"
-# SSH & telnet: run on demand via ATRANS inetd (S47inetd, before S48sram so
-# idle inetd does not occupy an SRAM kernel stack slot). Reclaims ~100-115 KiB
-# of pinned low RAM (FDPIC telnetd) and ~372 KiB of high pool RAM (280 KiB
-# pinned dropbear text + 92 KiB data) when no remote session is open.
-# Host keys live in /home/dropbear so they persist across reboots (-R makes
-# them on the first connection).
+# SSH & telnet: when ATRANS inetd is present, run dropbear (-i -R) and
+# telnetd (-i) on demand via S47inetd (before S48sram so idle inetd does not
+# occupy an SRAM kernel stack slot). Reclaims ~100-115 KiB of pinned low RAM
+# (FDPIC telnetd) and ~372 KiB of high pool RAM (280 KiB pinned dropbear text
+# + 92 KiB data) when no remote session is open. On minimal FDPIC-only builds
+# without /usr/sbin/inetd, keep Buildroot's standalone S50telnet intact.
 ln -sfn /home/dropbear "$T/etc/dropbear"
-rm -f "$T/etc/init.d/S50dropbear" "$T/etc/init.d/S50telnet"
-: > "$T/etc/inetd.conf"
-if [ -x "$T/usr/sbin/dropbear" ] || [ -L "$T/usr/sbin/dropbear" ]; then
-  echo "22 stream tcp nowait root /usr/sbin/dropbear dropbear -i -R" >> "$T/etc/inetd.conf"
-fi
-if [ -x "$T/usr/sbin/telnetd" ] || [ -L "$T/usr/sbin/telnetd" ]; then
-  echo "23 stream tcp nowait root /usr/sbin/telnetd telnetd -i" >> "$T/etc/inetd.conf"
-fi
-cat > "$T/etc/init.d/S47inetd" <<'S'
+if [ -x "$T/usr/sbin/inetd" ] || [ -L "$T/usr/sbin/inetd" ]; then
+  rm -f "$T/etc/init.d/S50dropbear" "$T/etc/init.d/S50telnet"
+  : > "$T/etc/inetd.conf"
+  if [ -x "$T/usr/sbin/dropbear" ] || [ -L "$T/usr/sbin/dropbear" ]; then
+    echo "22 stream tcp nowait root /usr/sbin/dropbear dropbear -i -R" >> "$T/etc/inetd.conf"
+  fi
+  if [ -x "$T/usr/sbin/telnetd" ] || [ -L "$T/usr/sbin/telnetd" ]; then
+    echo "23 stream tcp nowait root /usr/sbin/telnetd telnetd -i" >> "$T/etc/inetd.conf"
+  fi
+  cat > "$T/etc/init.d/S47inetd" <<'S'
 #!/bin/sh
 PID=/var/run/inetd.pid
 CONF=/etc/inetd.conf
+alive() {
+  [ -f "$PID" ] || return 1
+  p=$(cat "$PID" 2>/dev/null) || return 1
+  [ -n "$p" ] && [ "$(cat "/proc/$p/comm" 2>/dev/null)" = inetd ] && kill -0 "$p" 2>/dev/null
+}
 case "$1" in
 start)
-  [ -s "$CONF" ] || exit 0
-  if [ -f "$PID" ] && kill -0 "$(cat "$PID")" 2>/dev/null; then
-    exit 0
-  fi
+  [ -x /usr/sbin/inetd ] && [ -s "$CONF" ] || exit 0
+  alive && exit 0
   mkdir -p -m 700 /home/dropbear
   setsid /usr/sbin/inetd -f "$CONF" </dev/null >/dev/null 2>&1 &
-  echo $! > "$PID"
-  echo "inetd: listening ($(awk '{print $1}' "$CONF" | tr '\n' ' ' | sed 's/ $//'))"
+  p=$!
+  echo "$p" > "$PID"
+  echo -999 > "/proc/$p/oom_score_adj" 2>/dev/null || true
+  ports=""
+  while read -r port _; do
+    case "$port" in ''|'#'*) continue ;; esac
+    ports="${ports:+$ports }$port"
+  done < "$CONF"
+  echo "inetd: listening ($ports)"
   ;;
 stop)
-  [ -f "$PID" ] && kill "$(cat "$PID")" 2>/dev/null
+  if alive; then
+    kill "$p" 2>/dev/null
+  fi
   rm -f "$PID"
+  ;;
+reload)
+  if alive; then
+    kill -HUP "$p" 2>/dev/null
+  fi
   ;;
 restart)
   "$0" stop; sleep 1; "$0" start
   ;;
 esac
 S
-chmod 755 "$T/etc/init.d/S47inetd"
+  chmod 755 "$T/etc/init.d/S47inetd"
+fi
 
 # Lazy HDMI consoles 2-4 (Alt-F2..F4): a single tiny ATRANS vt-watch daemon
 # watches /sys/class/tty/tty0/active (POLLPRI, zero polling) and spawns
@@ -493,17 +519,24 @@ chmod 755 "$T/etc/init.d/S47inetd"
 cat > "$T/etc/init.d/S46vtwatch" <<'S'
 #!/bin/sh
 PID=/var/run/vt-watch.pid
+alive() {
+  [ -f "$PID" ] || return 1
+  p=$(cat "$PID" 2>/dev/null) || return 1
+  [ -n "$p" ] && [ "$(cat "/proc/$p/comm" 2>/dev/null)" = vt-watch ] && kill -0 "$p" 2>/dev/null
+}
 case "$1" in
 start)
   [ -e /dev/glass ] && [ -x /usr/sbin/vt-watch ] || exit 0
-  if [ -f "$PID" ] && kill -0 "$(cat "$PID")" 2>/dev/null; then
-    exit 0
-  fi
-  /usr/sbin/vt-watch 2 4 </dev/null >/dev/null 2>&1 &
-  echo $! > "$PID"
+  alive && exit 0
+  setsid env -i PATH=/sbin:/usr/sbin:/bin:/usr/bin TERM=linux /usr/sbin/vt-watch 2 4 </dev/null >/dev/null 2>&1 &
+  p=$!
+  echo "$p" > "$PID"
+  echo -999 > "/proc/$p/oom_score_adj" 2>/dev/null || true
   ;;
 stop)
-  [ -f "$PID" ] && kill "$(cat "$PID")" 2>/dev/null
+  if alive; then
+    kill "$p" 2>/dev/null
+  fi
   rm -f "$PID"
   ;;
 restart)
@@ -566,6 +599,7 @@ S
 if [ -x "$T/usr/sbin/glass-login" ]; then
   ln -sfn /usr/sbin/glass-login "$T/sbin/glass-login"
 else
+  rm -f "$T/sbin/glass-login"
   cat > "$T/sbin/glass-login" <<'S'
 #!/bin/hush
 cat /etc/issue 2>/dev/null
