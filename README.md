@@ -228,9 +228,9 @@ The project's own code is MIT ([LICENSE](LICENSE)), with these exceptions:
     ([boot/cyw43/LICENSE-MIT](boot/cyw43/LICENSE-MIT)), rp-hal's `memory.x`
     ([boot/LICENSE-rp-hal](boot/LICENSE-rp-hal)), the pico-sdk's
     `vreg_set_voltage` in `board.rs`
-    ([boot/LICENSE-BSD-3-Clause](boot/LICENSE-BSD-3-Clause)). `board.rs`'s
-    PSRAM bring-up follows FanPico's GPL-3.0-or-later `psram.c` closely;
-    its header says what is unresolved.
+    ([boot/LICENSE-BSD-3-Clause](boot/LICENSE-BSD-3-Clause)), and the
+    PSRAM bring-up in `board.rs`, derived from FanPico's `psram.c` under
+    GPL-3.0-or-later ([boot/LICENSE-GPL-3.0](boot/LICENSE-GPL-3.0)).
   - `boot/firmware`: the CYW43439 firmware blobs, under the Infineon
     Permissive Binary License
     ([boot/firmware/README.md](boot/firmware/README.md)).

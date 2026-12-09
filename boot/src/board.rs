@@ -1,31 +1,25 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 //! RP2350 board support: clocks, PSRAM, TIMER0, BOOTSEL.
 //!
 //! - Clocks: one of `CPU_PRESETS` (the board config picks it): voltage
 //!   first, then flash timing that is safe at every preset, then the PLL
 //!   (the order PicoMite uses), then the flash at the preset's speed.
 //! - PSRAM on QMI CS1, on whichever of GP0, GP8, GP19 or GP47 the board
-//!   config says, or the first that answers (AP Memory APS6404L). The sequence follows
-//!   PicoMite/FanPico psram.c (Timo Kokkonen): exit QPI, read ID, reset,
-//!   enter QPI, program M1 timing/format.
+//!   config says, or the first that answers (AP Memory APS6404L).
 //! - TIMER0.DBGPAUSE, which otherwise stops the timer whenever a debugger
 //!   halts a core.
 //!
-//! LICENSE UNRESOLVED. The PSRAM code here (the CMD_ and KGD_ constants,
-//! the csr_* and direct_mode_* helpers, psram_read_id, psram_qmi_setup,
-//! psram_init's timing arithmetic and detect_size) follows FanPico's
-//! src/psram.c (https://github.com/tjko/fanpico) closely, by way of a
-//! separate PSRAM bring-up test: the same functions, names, constants and
-//! steps.
-//!   Copyright (C) 2025 Timo Kokkonen <tjko@iki.fi>
-//!   License: GPL-3.0-or-later
-//! If it is a derived work, those parts are GPL-3.0-or-later, not MIT. This
-//! is open for the owner to settle; until then this file carries no SPDX
-//! line of its own.
-//!
-//! `vreg_set_voltage` is a port of the pico-sdk's (src/rp2_common/hardware_vreg,
-//! https://github.com/raspberrypi/pico-sdk), Copyright (c) 2020 Raspberry Pi
-//! (Trading) Ltd., BSD-3-Clause; the license text is
-//! ../LICENSE-BSD-3-Clause.
+//! Licensing & attribution:
+//! - The PSRAM bring-up code here (`CMD_*` and `KGD_*` constants, `csr_*`
+//!   and `direct_mode_*` helpers, `psram_read_id`, `psram_qmi_setup`,
+//!   `psram_init`'s timing arithmetic, and `detect_size`) is derived from
+//!   FanPico's `src/psram.c` (<https://github.com/tjko/fanpico>),
+//!   Copyright (C) 2025 Timo Kokkonen <tjko@iki.fi>,
+//!   licensed under GPL-3.0-or-later (`../LICENSE-GPL-3.0`).
+//! - `vreg_set_voltage` is ported from `pico-sdk` (`src/rp2_common/hardware_vreg`,
+//!   <https://github.com/raspberrypi/pico-sdk>),
+//!   Copyright (c) 2020 Raspberry Pi (Trading) Ltd.,
+//!   licensed under BSD-3-Clause (`../LICENSE-BSD-3-Clause`).
 
 use core::arch::asm;
 use core::ptr::{read_volatile, write_volatile};

@@ -26,13 +26,14 @@ PERFBENCH_C = ROOT / "tests" / "perfbench.c"
 BOARD_LOCK = ROOT / "tools" / "board-lock.sh"
 BOARD_CMD = ROOT / "tools" / "board-cmd.py"
 
-# Lower is better for latencies/times; higher is better for throughput/rates.
+# Lower is better for latencies/times/memory-used; higher is better for throughput/rates/free-memory.
 HIGHER_IS_BETTER = {
     "brk_grow_mbps",
     "mmap_anon_mbps",
     "sd_write_mbps",
     "sd_read_mbps",
     "xip_read_mbps",
+    "mem_free_kib",
 }
 
 
@@ -91,12 +92,21 @@ def parse_sd_stats(text):
     return out
 
 
+def parse_meminfo(text):
+    out = {}
+    for line in text.splitlines():
+        m = re.match(r"^(\w+):\s+(\d+)\s+kB", line.strip())
+        if m:
+            out[m.group(1)] = int(m.group(2))
+    return out
+
+
 def upload_perfbench(board):
     src = PERFBENCH_C.read_bytes()
     b64 = base64.b64encode(src).decode("ascii")
-    # Upload in chunks so serial line buffers don't overflow
+    # Upload in chunks small enough to stay below ttyRC0's 256-byte RX ring
     board.run("rm -f /tmp/perfbench.c.b64 /tmp/perfbench.c /tmp/perfbench")
-    chunk_size = 512 if not board.ssh_target else 4096
+    chunk_size = 128 if not board.ssh_target else 4096
     for i in range(0, len(b64), chunk_size):
         chunk = b64[i : i + chunk_size]
         board.run(f"printf '%s' '{chunk}' >> /tmp/perfbench.c.b64")
@@ -117,10 +127,48 @@ def parse_bench_lines(text):
 
 def run_suite(board, skip_sd=False):
     results = {"meta": {}, "metrics": {}}
-    info = board.run("uname -a; echo ---; cat /proc/mtd")
-    lines = info.splitlines()
+    # Suppress ash history writes on JFFS2 (/home/root/.ash_history) so serial
+    # commands do not wake jffs2_gcd_mtd3 mid-benchmark. Never set HISTFILE=/dev/null:
+    # BusyBox ash saves history via rename(<file>.<pid>.new, HISTFILE), which would
+    # replace /dev/null with a regular file in devtmpfs!
+    if not board.ssh_target:
+        board.run("unset HISTFILE; HISTFILESIZE=0")
+
+    info = board.run("uname -a; echo ---; cat /proc/meminfo; echo ---; dmesg | grep -m1 'at .* MHz' || true")
+    parts = info.split("---\n")
+    lines = parts[0].splitlines() if parts else []
     results["meta"]["uname"] = lines[0] if lines else ""
     results["meta"]["timestamp"] = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+
+    # Detect CPU frequency for accurate cycle -> us conversion (default 336 MHz)
+    cpu_mhz = 336.0
+    if len(parts) >= 3:
+        mf = re.search(r"at\s+(\d+)\s+MHz", parts[2])
+        if mf:
+            cpu_mhz = float(mf.group(1))
+    results["meta"]["cpu_mhz"] = int(cpu_mhz)
+
+    # Record idle memory snapshot before compiling/running benchmarks
+    if len(parts) >= 2:
+        mem = parse_meminfo(parts[1])
+        if "MemTotal" in mem and "MemFree" in mem:
+            results["metrics"]["mem_used_kib"] = {
+                "value": mem["MemTotal"] - mem["MemFree"],
+                "unit": "KiB",
+            }
+            results["metrics"]["mem_free_kib"] = {
+                "value": mem["MemFree"],
+                "unit": "KiB",
+            }
+        for mk, key in (
+            ("Slab", "slab_kib"),
+            ("KernelStack", "kernel_stack_kib"),
+            ("MmapCopy", "mmap_copy_kib"),
+            ("ATransBlocks", "atrans_blocks_kib"),
+            ("ATransText", "atrans_text_kib"),
+        ):
+            if mk in mem:
+                results["metrics"][key] = {"value": mem[mk], "unit": "KiB"}
 
     # 1. C microbenchmarks (syscall, ATRANS pipe RTT, brk, mmap, fork, vfork+exec)
     upload_perfbench(board)
@@ -137,8 +185,8 @@ def run_suite(board, skip_sd=False):
             c1 = atrans_after["switches"] * atrans_after["switch_avg_cycles"]
             avg_cyc = (c1 - c0) / ds
             results["metrics"]["atrans_switch_avg_us"] = {
-                "value": round(avg_cyc / 348.0, 1),
-                "unit": "us (at 348 MHz)",
+                "value": round(avg_cyc / cpu_mhz, 1),
+                "unit": f"us (at {int(cpu_mhz)} MHz)",
             }
 
     # 2. FDPIC pipe round-trip (baseline without ATRANS flush)
