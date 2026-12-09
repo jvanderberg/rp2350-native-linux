@@ -2058,7 +2058,7 @@ out:
  */
 static int mmap_low = 1;
 module_param(mmap_low, int, 0644);
-#define ATRANS_BRKROOM	(16 * 1024UL)
+#define ATRANS_BRKROOM	(8 * 1024UL)
 
 /* lowest run of n clear bits in [lo, hi), or -1 */
 static long find_run_low(unsigned long *map, unsigned long lo, unsigned long hi, unsigned long n)

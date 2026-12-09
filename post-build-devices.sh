@@ -228,6 +228,14 @@ if [ $ok = 1 ]; then
 else
   echo "overlay-init: /home is in RAM"
 fi
+# Consoles 2-4 (Alt-F2..F4): add vt-login to the overlay's /etc/inittab only
+# when the HDMI display is active (/dev/glass exists). On headless boards this
+# avoids keeping three idle FDPIC hush login processes (~375 KiB of low RAM).
+if [ -e /dev/glass ]; then
+  for n in 2 3 4; do
+    grep -q "^tty$n::" etc/inittab || echo "tty$n::askfirst:/sbin/vt-login" >> etc/inittab
+  done
+fi
 # the boot got this far: the boot stub's count of boots that didn't back
 # to 0, and its watchdog off (linux/mach-rp2350/board.c, boot/src/boot.rs)
 echo ok > /proc/rp2350/boot_ok 2>/dev/null
@@ -427,16 +435,18 @@ done
 exit 0
 S
 chmod 755 "$T/etc/init.d/S99oomadj"
-# Kernel stacks in SRAM (linux/drivers/rp2350/rp2350-sram.c) for what the
-# shells and ssh sessions run from now on: not for the daemons started
-# above, which would keep their slots for good.
-cat > "$T/etc/init.d/S95sram" <<'S'
+# Kernel stacks in SRAM (linux/drivers/rp2350/rp2350-sram.c): turn on before
+# dropbear and crystalx-web start (after low-frequency watchd/mdnsd), moving
+# 2 x 8 KiB active daemon stacks out of low PSRAM into idle SRAM while keeping
+# 11 of the 13 slots free for shells, ssh sessions, tmux, and forked commands.
+rm -f "$T/etc/init.d/S95sram" "$T/etc/init.d/S41sram"
+cat > "$T/etc/init.d/S48sram" <<'S'
 #!/bin/sh
 [ "$1" = start ] || exit 0
 [ -w /proc/sram ] && echo "stacks on" > /proc/sram
 exit 0
 S
-chmod 755 "$T/etc/init.d/S95sram"
+chmod 755 "$T/etc/init.d/S48sram"
 # no modules here
 rm -f "$T/etc/init.d/S11modules"
 # rcS: a marker per init script in the kernel log, timestamped there, so a
@@ -555,9 +565,8 @@ sed -i 's|^console::respawn:/sbin/getty .*|console::respawn:/sbin/console-getty|
 sed -i 's|^::sysinit:/bin/hostname -F /etc/hostname$|::sysinit:/bin/sh -c '"'"'read -r h < /proc/sys/kernel/hostname; [ "$h" != "(none)" ] \|\| hostname -F /etc/hostname'"'"'|' "$T/etc/inittab"
 grep -q '^::sysinit:/bin/sh -c .*hostname -F /etc/hostname' "$T/etc/inittab" || { echo "post-build: inittab's hostname line changed" >&2; exit 1; }
 # Consoles 2-4 (Alt-F2..F4): a login each, in glassterm when it can start,
-# else the plain one. (init's askfirst waits for Enter only with an MMU:
-# here it runs at once, like respawn.) An X program run in any of them
-# starts that console's X server (extras/lib/x11.h).
+# else the plain one. Added to /etc/inittab at boot by overlay-init only when
+# /dev/glass exists (headless boards don't spawn three idle hush shells).
 cat > "$T/sbin/vt-login" <<'S'
 #!/bin/sh
 if [ -e /dev/glass ] && [ -x /usr/bin/glassterm ] && [ ! -e /run/glassterm.failed ]; then
@@ -566,9 +575,7 @@ fi
 exec /sbin/glass-login
 S
 chmod 755 "$T/sbin/vt-login"
-for n in 2 3 4; do
-  grep -q "^tty$n::" "$T/etc/inittab" || echo "tty$n::askfirst:/sbin/vt-login" >> "$T/etc/inittab"
-done
+sed -i '/^tty[234]::askfirst:\/sbin\/vt-login$/d' "$T/etc/inittab"
 # The HDMI display's font (docs/display.md): glassfont shows the font and
 # the ones the kernel has, glassfont NAME sets it now and for every boot
 # after (/home/glassfont, set again by S01glass before the getty).

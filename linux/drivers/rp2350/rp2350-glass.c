@@ -69,7 +69,7 @@ static struct glass {
 	void *base;		/* the shared part of the area (normal SRAM) */
 	phys_addr_t phys;
 	u16 *grid;
-	u16 font[RP_GLASS_FONT_GLYPHS * RP_GLASS_FONT_ROWS];	/* the console's, kept here */
+	u16 *font;	/* RP_GLASS_FONT_GLYPHS * RP_GLASS_FONT_ROWS, allocated in probe */
 	unsigned int width, height;	/* the mode, pixels */
 	unsigned int cw, ch;	/* the cell */
 	unsigned int cols, rows;
@@ -212,7 +212,8 @@ static int glass_check_font(unsigned int w, unsigned int h, unsigned int count)
 /* The console's font into the area. */
 static void glass_put_font(void)
 {
-	memcpy(g.base + RP_GLASS_FONT, g.font, sizeof(g.font));
+	memcpy(g.base + RP_GLASS_FONT, g.font,
+	       RP_GLASS_FONT_GLYPHS * RP_GLASS_FONT_ROWS * sizeof(*g.font));
 }
 
 /* The font into the area (unless a program in graphics mode has it) and
@@ -1459,6 +1460,10 @@ static int glass_probe(struct platform_device *pdev)
 	g.height = size >> 16;
 	g.mode = g.boot_mode = glass_rd(RP_GLASS_MODE_OFF);
 	g.nmodes = min_t(u32, glass_rd(RP_GLASS_MODES_OFF), RP_GLASS_MODES_MAX);
+	g.font = devm_kcalloc(&pdev->dev, RP_GLASS_FONT_GLYPHS * RP_GLASS_FONT_ROWS,
+			      sizeof(*g.font), GFP_KERNEL);
+	if (!g.font)
+		return -ENOMEM;
 	g.grid = g.base + RP_GLASS_GRID;
 	memcpy(g.palette, vga_palette, sizeof(g.palette));
 	glass_put_palette();

@@ -17,7 +17,7 @@ CFG="/src/buildroot/package/busybox/busybox-minimal.config /native/busybox.fragm
 [ -f $SRC ] || { echo "busybox-atrans: $SRC missing; run ./run-build.sh rootfs first" >&2; exit 1; }
 # Buildroot's busybox patches, then the native userland's (../patches/busybox)
 PATCHES="/src/buildroot/package/busybox/*.patch /native/patches/busybox/*.patch"
-stamp=$(cat $SRC.sha256 2>/dev/null; cat $CFG $PATCHES | sha256sum)
+stamp=$(cat $SRC.sha256 2>/dev/null; cat $CFG $PATCHES "$("${CROSS}gcc" -print-file-name=libc.a)" | sha256sum)
 if [ ! -f $W/busybox ] || [ "$(cat $W/.stamp 2>/dev/null)" != "$stamp" ]; then
   rm -rf $W
   mkdir -p $W
