@@ -228,9 +228,16 @@ static void rp_dma_hw_stop(unsigned int ch)
 	u32 bit = BIT(DMA_CH0 + ch), c = readl(DMA_REG(ch, DMA_CTRL_TRIG));
 	int k;
 
-	if (c & (DMA_EN | DMA_BUSY)) {
-		/* EN off (AL1_CTRL doesn't trigger), then ABORT until it stops */
+	/*
+	 * Clear EN (AL1_CTRL doesn't trigger) first, and only write
+	 * DMA_CHAN_ABORT if the channel is actually still BUSY: on RP2350,
+	 * DMA_CHAN_ABORT stalls other DMA channels (including core 1's HSTX
+	 * HDMI chain on ch 0/1) while active, so aborting an already-idle
+	 * channel whose EN bit merely remained set can break HDMI sync.
+	 */
+	if (c & DMA_EN)
 		writel(c & ~DMA_EN, DMA_REG(ch, DMA_AL1_CTRL));
+	if (readl(DMA_REG(ch, DMA_CTRL_TRIG)) & DMA_BUSY) {
 		writel(bit, DMA_CHAN_ABORT);
 		for (k = 0; k < 100000 && (readl(DMA_CHAN_ABORT) & bit); k++)
 			cpu_relax();
