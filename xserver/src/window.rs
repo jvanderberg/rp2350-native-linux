@@ -78,7 +78,7 @@ impl Win {
             pix: if input_only || scale == 0 {
                 None
             } else {
-                Some(Pix::new_ref(w, h, crate::visual::get().depth, scale))
+                Some(Pix::dormant_ref(w, h, crate::visual::get().depth, scale))
             },
             bg: Bg::None,
             border: Bg::Pixel(0),
@@ -885,6 +885,34 @@ impl Server {
         Ok(())
     }
 
+    /// What a window's background paints with, its origin at the window's
+    /// (0, 0) in device pixels; None for no background (None), once the
+    /// window has been on view (black before).
+    pub fn bg_src(&self, win: u32) -> Option<Src> {
+        // ParentRelative: the first ancestor's background that isn't
+        let (mut bgwin, mut ox, mut oy) = (win, 0, 0);
+        loop {
+            let b = self.wins.get(&bgwin)?;
+            if !matches!(b.bg, Bg::ParentRelative) || b.parent == 0 {
+                break;
+            }
+            ox += b.x + b.bw;
+            oy += b.y + b.bw;
+            bgwin = b.parent;
+        }
+        let s = self.scale;
+        Some(match &self.wins[&bgwin].bg {
+            Bg::Pixel(v) => Src::Solid(*v),
+            Bg::Pixmap(t) => Src::Tile {
+                p: t.clone(),
+                ox: -ox * s,
+                oy: -oy * s,
+            },
+            _ if !self.wins[&win].ever_mapped => Src::Solid(0),
+            _ => return None,
+        })
+    }
+
     /// Fill part of a window (window coordinates) with its background.
     pub fn paint_bg(&mut self, win: u32, x: i32, y: i32, w: i32, h: i32) {
         if w <= 0 || h <= 0 {
@@ -894,28 +922,13 @@ impl Server {
             return;
         };
         let Some(pix) = wn.pix.clone() else { return };
-        // ParentRelative: the first ancestor's background that isn't
-        let (mut bgwin, mut ox, mut oy) = (win, 0, 0);
-        loop {
-            let b = &self.wins[&bgwin];
-            if !matches!(b.bg, Bg::ParentRelative) || b.parent == 0 {
-                break;
-            }
-            ox += b.x + b.bw;
-            oy += b.y + b.bw;
-            bgwin = b.parent;
+        // not on view, with dormant pixels: they're its background already
+        // (`restore` paints it when the window is shown)
+        if !self.shown.contains_key(&win) && !pix.borrow().awake() {
+            return;
         }
         let s = self.scale;
-        let src = match &self.wins[&bgwin].bg {
-            Bg::Pixel(v) => Src::Solid(*v),
-            Bg::Pixmap(t) => Src::Tile {
-                p: t.clone(),
-                ox: -ox * s,
-                oy: -oy * s,
-            },
-            _ if !self.wins[&win].ever_mapped => Src::Solid(0),
-            _ => return,
-        };
+        let Some(src) = self.bg_src(win) else { return };
         let (pw, ph) = {
             let p = pix.borrow();
             (p.pw, p.ph)
@@ -1176,9 +1189,23 @@ impl Server {
     /// others keep it at that corner, edge or the middle, and the new parts
     /// get the background.
     fn resize_window(&mut self, win: u32, w: i32, h: i32) {
-        // its pixels all right (what was on the screen copied in), and off
-        // the screen until `refresh` shows it at its new size
-        self.pull(win);
+        // its pixels all right (what was on the screen copied in: not for
+        // Forget, which clears them), and off the screen until `refresh`
+        // shows it at its new size
+        let keeps = self.wins.get(&win).is_some_and(|w| w.bit_gravity != 0);
+        // dormant pixels on view: all of it is on the screen, copied from
+        // there straight into the new size (not into a copy at the old)
+        let from_screen = match (self.shown.get(&win), self.wins.get(&win)) {
+            (Some(sh), Some(wn))
+                if keeps && wn.pix.as_ref().is_some_and(|p| !p.borrow().awake()) =>
+            {
+                Some(sh.clone())
+            }
+            _ => None,
+        };
+        if keeps && from_screen.is_none() {
+            self.pull(win);
+        }
         self.shown.remove(&win);
         self.layout_dirty = true;
         let Some(wn) = self.wins.get_mut(&win) else {
@@ -1198,7 +1225,29 @@ impl Server {
             7..=9 => dh,
             _ => 0,
         };
-        if let Some(p) = &wn.pix {
+        if let (Some(p), Some(sh)) = (&wn.pix, &from_screen) {
+            let mut p = p.borrow_mut();
+            let scr = self.screen.borrow();
+            let mut n = Pix::new(w, h, p.depth, p.s);
+            // screen (x, y) is (x + ox, y + oy) in the new pixels
+            let (ox, oy) = (dx * p.s - sh.at.0, dy * p.s - sh.at.1);
+            for r in sh.vis.iter() {
+                let (x0, x1) = (r[0].max(-ox), r[2].min(n.pw - ox));
+                let (y0, y1) = (r[1].max(-oy), r[3].min(n.ph - oy));
+                if x0 >= x1 {
+                    continue;
+                }
+                for y in y0..y1 {
+                    n.d.copy_from(
+                        ((y + oy) * n.pw + x0 + ox) as usize,
+                        &scr.d,
+                        (y * scr.pw + x0) as usize,
+                        (x1 - x0) as usize,
+                    );
+                }
+            }
+            *p = n;
+        } else if let Some(p) = &wn.pix {
             let mut p = p.borrow_mut();
             p.resize_at(w, h, 0, dx, dy);
             // Forget drops the contents even with no background (None),

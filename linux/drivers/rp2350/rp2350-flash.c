@@ -35,6 +35,10 @@
 #if IS_ENABLED(CONFIG_RP2350_PIO)
 #include "rp2350-pins.h"	/* PIO DMA (into PSRAM) paused */
 #endif
+#if IS_ENABLED(CONFIG_RP2350_GLASS)
+#include <linux/types.h>
+#include "rp2350-glass.h"	/* the display's copies (streamed from PSRAM) held off */
+#endif
 
 #define RPFL_SECTOR	4096
 #define RPFL_PAGE	256
@@ -69,6 +73,11 @@ static int rpfl_call(struct rpfl *f, u32 op, u32 addr)
 	u32 nmi;
 #endif
 
+#if IS_ENABLED(CONFIG_RP2350_GLASS)
+	/* a display copy streaming PSRAM would hang the bootrom's flash
+	 * functions: wait for it, and start none meanwhile */
+	rp2350_glass_copies_hold();
+#endif
 	local_irq_save(flags);
 #ifdef CONFIG_RP2350_PCSAMPLE
 	/* pcsample's NMI would fetch its vector and code with XIP stopped */
@@ -90,6 +99,9 @@ static int rpfl_call(struct rpfl *f, u32 op, u32 addr)
 	writel_relaxed(nmi, EPPB_NMI_MASK0);
 #endif
 	local_irq_restore(flags);
+#if IS_ENABLED(CONFIG_RP2350_GLASS)
+	rp2350_glass_copies_release();
+#endif
 	return ret;
 }
 

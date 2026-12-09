@@ -13,14 +13,23 @@ number, and the console on the screen owns the display's SRAM.
 
 ## On glass
 
+Console N's display is :N. glassterm (consoles 1-4 at boot) listens on its
+socket, `/tmp/.X11-unix/XN`, and a login in it gets `DISPLAY=:N`
+(`/etc/profile.d/glass-x.sh`), so any X client finds it. The first client
+to connect starts `crystalx :N --glass N --listen-fd L --conn-fd C`
+(`$CRYSTALX` names another server): glassterm hands over the socket and
+that client's connection, and listens again once the server has ended.
+Its messages go to `/run/crystalx.N.log`.
+
 A program built with `extras/lib/x11.h`, run on a console with DISPLAY
-unset, is display :N on console N and starts `crystalx :N --glass N`
-itself if that display isn't running (`$CRYSTALX` names another server).
-In glassterm (consoles 1-4 at boot) the program's terminal is a pty;
-glassterm's `/run/glassterm.N` ("PID PTY") says which console it is on, and
+unset (the plain console, without glassterm), is display :N on console N
+and starts `crystalx :N --glass N` itself if that display isn't running.
+glassterm's `/run/glassterm.N` ("PID PTY on|off") says which console a
+glassterm pty is on, and
 the server takes the console from glassterm (SIGUSR1, as for a switch
 away) and gives it back when it ends (SIGUSR2).
-`GLASS` picks the new server's screen: `640x480x4` (the default),
+The first client's `GLASS` picks the new server's screen (glassterm reads
+it from the client's environment): `640x480x4` (the default),
 `640x480x2`, `320x200x4` or `320x200x2`:
 
 ```sh
@@ -147,7 +156,11 @@ longer has `CRYSTALX_DMA`.)
     in place with ab_glyph and drawn a glyph at a time, and font names are
     generated when asked for, not kept;
   - images and copies are worked a band of rows at a time;
-  - threads have 64 KiB stacks.
+  - threads have 16 KiB stacks;
+  - the heap is dlmalloc (best fit, coalescing) rather than musl's
+    mallocng: the process's heap is one block that grows and shrinks only
+    at its top, and mallocng's mapping per group, with groups part-used
+    across its size classes, held about twice what was in use.
 
   The server takes 12 KiB of heap when it starts; with xterm 390 KiB, with
   xmaze (and its 3,040-pixel sky) 760 KiB. Its text is 660 KiB.

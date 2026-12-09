@@ -702,7 +702,60 @@ void atrans_pool_trim(unsigned long kva, unsigned long nsize)
 	mutex_unlock(&pool_mutex);
 }
 
+/*
+ * Move current's data block (mm is current->mm) out of the high pool into
+ * the pool in the kernel's RAM, compacting or growing that pool for room if
+ * it must; true if it is in the kernel's RAM now. For readers that reach
+ * PSRAM only through the kernel's fixed windows (ATRANS5/6): the XIP stream
+ * (rp2350-glass.c) translates every address it is given, the untranslated
+ * alias's too, so a block in the high pool can't be streamed. The caller
+ * holds no mmap lock (the move takes it for writing).
+ */
+bool atrans_pool_lower(struct mm_struct *mm)
+{
+	unsigned long src = mm->context.atrans_kva, dst = 0;
+	struct pool_ext *e, *after = NULL;
+	unsigned int prev;
+	bool ok = false;
+
+	if (!src || !in_pool(&hi, src))
+		return block_direct(src);
+	mutex_lock(&pool_mutex);
+	e = ext_find(&hi, src);
+	if (e && e->mm == mm && lo.end != lo.base) {
+		dst = fit(&lo, e->size, &after);
+		if (!dst)
+			dst = pool_fit_hard(&lo, e->size, &after);
+	}
+	if (dst) {
+		u64 t0 = ktime_get_ns();
+
+		prev = atrans_alloc_begin(false);
+		ok = atrans_block_move(mm, NULL, src, dst, e->size);
+		atrans_alloc_end(prev);
+		if (ok) {
+			list_del(&e->list);
+			hi.used -= e->size;
+			e->kva = dst;
+			list_add(&e->list, after ? &after->list : &lo.exts);
+			lo.used += e->size;
+			pst.moves++;
+			pst.moved_bytes += e->size;
+			time_moves(t0);
+		}
+	}
+	mutex_unlock(&pool_mutex);
+	return ok;
+}
+
 /* the block at kva now belongs to mm (data) or t (text): it may move */
+/* Return once no move is under way (moves happen under pool_mutex). */
+void atrans_pool_sync(void)
+{
+	mutex_lock(&pool_mutex);
+	mutex_unlock(&pool_mutex);
+}
+
 void atrans_pool_own(unsigned long kva, struct mm_struct *mm, struct atrans_text *t)
 {
 	struct pool *p = pool_of(kva);

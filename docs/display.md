@@ -227,7 +227,7 @@ so a program can tell an older core 1.
 
 A framebuffer too big for two (640x480 at 4 bits) is updated from PSRAM
 with no tear by `RP_GLASS_CHASE` on /dev/glass (`FEATURE_COPY`): Linux
-sets up a DMA channel fed by the XIP block's streaming FIFO and gives
+sets up a DMA channel (7: the sound has 6) fed by the XIP block's streaming FIFO and gives
 core 1 the rows; core 1's handler, after each block it reads, lets the
 stream have the rows it has read of that frame, and the rest once the
 frame's picture is read. That frame shows none of the copy and the next

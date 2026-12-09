@@ -1,15 +1,19 @@
 # wolf3d
 
-Wolfenstein 3D on the board, in a window on an X server such as XQuartz on a
-Mac. It is [Wolf4SDL](PROVENANCE), the SDL port of id Software's released
-source, with SDL replaced by `xwolf.c`, which talks to the X server through
+Wolfenstein 3D on the board: on its HDMI display in 256 colours, as
+[Doom](../doom/README.md) is, or in a window on an X server such as XQuartz
+on a Mac. It is [Wolf4SDL](PROVENANCE), the SDL port of id Software's
+released source, with SDL replaced by `xwolf.c`, which draws on the display
+through [`../lib/glass.h`](../lib/glass.h) or talks to the X server through
 [`../lib/x11.h`](../lib/x11.h), and `id_sd.c`, which plays AdLib (OPL2) music
 and SFX, PC Speaker effects, and 8-channel digitized sound through `/dev/sound`
 ([`../lib/rp2350-sound.h`](../lib/rp2350-sound.h)) when I2S audio is enabled
 in setup (falling back silently otherwise). No Xlib and no SDL.
 
-With the shareware episode at 640x400 it runs at about 45 frames a second,
-sending about 8 KB a frame, and uses about 1.3 MB of the board's memory.
+On the display it is the original's 320x200, doubled to 640x400, with its
+palette fades, red and gold flashes and fizzle. In an X window, with the
+shareware episode at 640x400, it runs at about 45 frames a second, sending
+about 8 KB a frame. Either way it uses about 1.3 MB of the board's memory.
 
 ## Getting the game data
 
@@ -43,9 +47,26 @@ On the board, build it (about a minute):
 # cd /mnt/sd/extras/wolf3d && ./build.sh
 ```
 
-On the Mac, allow network clients (XQuartz: Settings > Security) and run
-`xhost +BOARD`. Then on the board, from the same directory, since the game
-looks for its data there:
+Run it on one of the display's consoles, from the same directory, since
+the game looks for its data there:
+
+```
+# ./xwolf
+```
+
+From somewhere else, such as an ssh session, name the console to show it
+on: `GLASS_VT=1 ./xwolf`. As with Doom, it takes the console from glassterm
+and gives it back when it ends, and Alt-Fn switches consoles while it runs.
+It needs a boot stub whose core 1 shows 320x200 with 8-bit pixels
+(`FEATURE_DEPTH8`, [docs/display.md](../../docs/display.md)).
+
+Don't run it in an X window on the board's own X server (crystalx, the
+console's `DISPLAY`): that server draws everything on the board's CPU in 16
+colours, a few frames a second, and core 1 then falls behind with the
+sound. `--x11` asks for that anyway.
+
+For a window on a Mac, allow network clients (XQuartz: Settings >
+Security) and run `xhost +BOARD`. Then on the board, from ssh:
 
 ```
 # DISPLAY=MAC:0 ./xwolf
@@ -53,15 +74,20 @@ looks for its data there:
 
 Arrows move and turn, Ctrl fires, Space opens doors, Shift runs, Alt
 (Option on a Mac) with the arrows strafes, 1-4 pick a weapon, Esc is the
-menu. The window can be resized: the picture is scaled by a whole number to
-fit.
+menu. On the display the mouse turns and its buttons fire, strafe and open
+(Mouse Enabled, on the menu's Control screen). The window can be resized: the picture
+is scaled by a whole number to fit.
 
 Settings and saved games go in `$HOME/.wolf4sdl`; `--configdir DIR` puts
 them elsewhere, such as on the SD card. `--nowait` skips the opening screens.
 
 ## How it draws
 
-Sending the picture as pixels would take 256 KB a frame, a few frames a
+On the display, the engine draws everything itself into its 8-bit buffer,
+and each update copies that to the display's framebuffer with the engine's
+palette (`xwolf.c`, the glass part).
+
+In an X window, sending the picture as pixels would take 256 KB a frame, a few frames a
 second at best over the board's network. So the X server keeps the
 pictures, and the board sends what to do with them:
 

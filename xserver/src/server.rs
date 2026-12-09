@@ -14,6 +14,10 @@ use std::rc::Rc;
 use std::sync::mpsc::Sender;
 use std::time::Instant;
 
+/// What a client's input buffer keeps between requests: more (a big
+/// PutImage) is given back once handled.
+const INBUF_KEEP: usize = 16 * 1024;
+
 pub struct Client {
     pub id: u32,
     pub out: Vec<u8>,
@@ -215,6 +219,17 @@ impl Server {
         let Some(c) = self.clients.get_mut(&cid) else {
             return;
         };
+        // a request too big for what the heap has left ends its client,
+        // not the server; exactly what is needed (Vec's doubling would
+        // grow the process by twice a big PutImage, for good)
+        if c.inbuf.try_reserve_exact(bytes.len()).is_err() {
+            eprintln!(
+                "crystalx: client {cid}: no memory for its request ({} bytes): closed",
+                c.inbuf.len() + bytes.len()
+            );
+            self.close_client(cid);
+            return;
+        }
         c.inbuf.extend_from_slice(bytes);
         let mut buf = std::mem::take(&mut c.inbuf);
         let mut pos = 0;
@@ -258,17 +273,32 @@ impl Server {
             if b.len() < len {
                 break;
             }
-            // the request with a 4-byte header, as the protocol lays them out
-            let mut rq: Vec<u8> = Vec::with_capacity(len - hdr + 4);
-            rq.extend_from_slice(&b[0..4]);
-            rq.extend_from_slice(&b[hdr..len]);
-            pos += len;
             let c = self.clients.get_mut(&cid).unwrap();
             c.seq = c.seq.wrapping_add(1);
-            self.request(cid, &rq);
+            if hdr == 4 {
+                // as it is: no copy of a big PutImage
+                self.request(cid, &buf[pos..pos + len]);
+            } else {
+                // a big request with the 4-byte header the protocol's
+                // others have
+                let mut rq: Vec<u8> = Vec::new();
+                if rq.try_reserve_exact(len - hdr + 4).is_err() {
+                    eprintln!("crystalx: client {cid}: no memory for a {len}-byte request: closed");
+                    self.close_client(cid);
+                    return;
+                }
+                rq.extend_from_slice(&b[0..4]);
+                rq.extend_from_slice(&b[hdr..len]);
+                self.request(cid, &rq);
+            }
+            pos += len;
         }
         if let Some(c) = self.clients.get_mut(&cid) {
             buf.drain(..pos);
+            // after a big request, give its room back
+            if buf.capacity() > INBUF_KEEP && buf.len() <= INBUF_KEEP {
+                buf.shrink_to(INBUF_KEEP);
+            }
             c.inbuf = buf;
         }
     }

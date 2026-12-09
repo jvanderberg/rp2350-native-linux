@@ -115,8 +115,8 @@ static struct {
 	unsigned long forks, fork_cycles, fork_max, fork_bytes;
 	unsigned long grows, grow_cycles, grow_max, grow_bytes, shrinks, grows_inplace;
 	unsigned long execs, exits, live, live_bytes, nomem, drops, reserve, gaveup, lowres;
-	unsigned long mmaps, munmaps, badsp;
-	unsigned long texts, text_bytes, text_loads, text_hits;
+	unsigned long mmaps, munmaps, mremaps, badsp;
+	unsigned long texts, text_bytes, text_loads, text_hits, text_evicts, text_reloads;
 } st;
 
 static inline u32 cycles(void)
@@ -229,7 +229,7 @@ void text_map(struct mm_struct *mm)
 {
 	struct rp2350_atrans_mm *a = mm ? mm->context.atrans : NULL;
 	struct atrans_text *t = a ? a->text : NULL;
-	u32 v = t ? (t->size >> 12) << 16 | ((t->kva - CONFIG_DRAM_BASE) >> 12) : 0;
+	u32 v = t && t->kva ? (t->size >> 12) << 16 | ((t->kva - CONFIG_DRAM_BASE) >> 12) : 0;
 
 	if ((t ? t->kva : 0) == loaded_text)
 		return;
@@ -1000,8 +1000,9 @@ bool atrans_may_move(struct mm_struct *mm, struct atrans_text *t)
 	if (mm)
 		return mm != cur || test_thread_flag(TIF_ATRANS_ALLOC);
 	if (t)
-		return t->users && (!cur || !cur->context.atrans || cur->context.atrans->text != t ||
-				    test_thread_flag(TIF_ATRANS_ALLOC));
+		return t->users && !READ_ONCE(t->evicting) &&
+		       (!cur || !cur->context.atrans || cur->context.atrans->text != t ||
+			test_thread_flag(TIF_ATRANS_ALLOC));
 	return false;			/* being filled */
 }
 
@@ -1482,6 +1483,10 @@ static struct atrans_text *text_find(struct inode *inode, struct timespec64 *mti
 	return NULL;
 }
 
+static int text_load(struct atrans_text *t);
+static void text_put(struct atrans_text *t, bool out);
+static void text_maybe_evict(struct atrans_text *t);
+
 /*
  * The text of the program being exec'd (its PT_LOADs in the text window,
  * all read-only, ending at thi): an existing block for the same file, or a
@@ -1558,11 +1563,18 @@ static struct atrans_text *text_get(struct linux_binprm *bprm, struct elf32_phdr
 		if (s > cur)
 			memset(notrans(t->kva) + cur, 0, s - cur);	/* the gap before it */
 		pos = ph[k].p_offset;
+		if (j < ARRAY_SIZE(t->seg)) {
+			/* where to read it from again, once evicted */
+			t->seg[j].off = s;
+			t->seg[j].len = ph[k].p_filesz;
+			t->seg[j].pos = pos;
+		}
 		r = text_read(bprm->file, b, t->kva, s, ph[k].p_filesz, &pos);
 		if (r != ph[k].p_filesz)
 			break;
 		cur = max(cur, s + ph[k].p_filesz);
 	}
+	t->nseg = nt <= ARRAY_SIZE(t->seg) ? nt : 0;	/* 0: never evicted */
 	free_page((unsigned long)b);
 	/*
 	 * The SRAM text, read straight into SRAM (no XIP cache in the way,
@@ -1628,6 +1640,9 @@ static struct atrans_text *text_get(struct linux_binprm *bprm, struct elf32_phdr
 	t->end = thi;
 	t->inode = inode;
 	ihold(inode);
+	mutex_init(&t->load_mutex);
+	if (!hhi && t->nseg)
+		t->file = get_file(bprm->file);
 	t->isize = i_size_read(inode);
 	t->mtime = mtime;
 	t->users = 1;
@@ -1641,6 +1656,15 @@ static struct atrans_text *text_get(struct linux_binprm *bprm, struct elf32_phdr
 out:
 	if (hhi)
 		mutex_unlock(&utext_mutex);
+	/* an evicted text, found: read in again for this new user */
+	if (!IS_ERR(t) && !READ_ONCE(t->kva)) {
+		int err = text_load(t);
+
+		if (err) {
+			text_put(t, false);
+			t = ERR_PTR(err);
+		}
+	}
 	return t;
 }
 
@@ -1651,32 +1675,201 @@ static void text_hold(struct atrans_text *t)
 	mutex_unlock(&text_lock);
 }
 
-static void text_put(struct atrans_text *t)
+/* one user fewer; `out`: it was counted in t->out */
+static void text_put(struct atrans_text *t, bool out)
 {
 	unsigned long flags;
 
 	mutex_lock(&text_lock);
+	if (out)
+		t->out--;
 	if (--t->users) {
 		mutex_unlock(&text_lock);
+		/* the users left may all be out now. t outlives this without
+		 * our reference: nothing sleeps (UP, no preemption) until
+		 * text_maybe_evict has load_mutex or has returned, and the
+		 * last put waits for load_mutex before it frees t */
+		text_maybe_evict(t);
 		return;
 	}
 	list_del(&t->list);
 	if (utext == t)
 		utext = NULL;		/* nobody runs its SRAM text any more */
 	mutex_unlock(&text_lock);
-	local_irq_save(flags);
-	if (loaded_text == t->kva) {
-		/* its lines are clean, and ATRANS7 is next set after a flush */
-		writel_relaxed(0, QMI_ATRANS7);
-		readl_relaxed(QMI_ATRANS7);
-		loaded_text = 0;
+	/* (an eviction under way holds load_mutex: wait it out) */
+	mutex_lock(&t->load_mutex);
+	mutex_unlock(&t->load_mutex);
+	if (t->kva) {
+		local_irq_save(flags);
+		if (loaded_text == t->kva) {
+			/* its lines are clean, and ATRANS7 is next set after a flush */
+			writel_relaxed(0, QMI_ATRANS7);
+			readl_relaxed(QMI_ATRANS7);
+			loaded_text = 0;
+		}
+		local_irq_restore(flags);
+		block_free(t->kva, t->size);
+		st.text_bytes -= t->size;
 	}
-	local_irq_restore(flags);
-	block_free(t->kva, t->size);
 	st.texts--;
-	st.text_bytes -= t->size;
+	if (t->file)
+		fput(t->file);
 	iput(t->inode);
 	kfree(t);
+}
+
+/*
+ * Evict t if every user of it is swapped out: no one can run it, and its
+ * block goes back to the pool (rp2350_atrans_text_in reads it in again).
+ * No lock held but maybe swap_lock and a victim's mmap lock: so a reload
+ * under way (which allocates, and may swap) is never waited for here, and
+ * the block is freed only once no pool move is under way, as the pool
+ * moves a text's block without text_lock.
+ */
+static void text_maybe_evict(struct atrans_text *t)
+{
+	unsigned long kva, flags;
+
+	if (!t->file || t->hot_end || !READ_ONCE(t->kva))
+		return;
+	if (!mutex_trylock(&t->load_mutex))
+		return;			/* being read in: a user is back */
+	mutex_lock(&text_lock);
+	if (!t->users || t->out != t->users || !t->kva) {
+		mutex_unlock(&text_lock);
+		mutex_unlock(&t->load_mutex);
+		return;
+	}
+	WRITE_ONCE(t->evicting, true);	/* the pool won't start moving it */
+	mutex_unlock(&text_lock);
+	atrans_pool_sync();		/* nor is a move of it under way */
+	mutex_lock(&text_lock);
+	kva = t->kva;
+	if (t->out != t->users)
+		kva = 0;		/* a user came back meanwhile */
+	else
+		t->kva = 0;
+	WRITE_ONCE(t->evicting, false);
+	mutex_unlock(&text_lock);
+	if (kva) {
+		local_irq_save(flags);
+		if (loaded_text == kva) {
+			writel_relaxed(0, QMI_ATRANS7);
+			readl_relaxed(QMI_ATRANS7);
+			loaded_text = 0;
+		}
+		local_irq_restore(flags);
+		block_free(kva, t->size);
+		st.text_bytes -= t->size;
+		st.text_evicts++;
+	}
+	mutex_unlock(&t->load_mutex);
+}
+
+/*
+ * Read an evicted text in again from its file, for a user coming back (or
+ * a new one, at exec). May sleep and swap others out; no lock held. The
+ * file must be as it was: a program changed in place since can't go on.
+ */
+static int text_load(struct atrans_text *t)
+{
+	unsigned long kva, cur = 0;
+	unsigned int i;
+	ssize_t r;
+	loff_t pos;
+	void *b;
+	int err = 0;
+
+	mutex_lock(&t->load_mutex);
+	if (t->kva)
+		goto out;		/* another user read it in */
+	{
+		struct timespec64 m = inode_get_mtime(t->inode);
+
+		if (i_size_read(t->inode) != t->isize || !timespec64_equal(&m, &t->mtime)) {
+			pr_warn_ratelimited("rp2350-atrans: inode %lu changed since it was run: its text can't be read in again\n",
+					    t->inode->i_ino);
+			err = -EIO;
+			goto out;
+		}
+	}
+	b = (void *)__get_free_page(GFP_KERNEL);
+	if (!b) {
+		err = -ENOMEM;
+		goto out;
+	}
+	kva = block_alloc(t->size);	/* may swap others out */
+	if (!kva) {
+		free_page((unsigned long)b);
+		err = -ENOMEM;
+		goto out;
+	}
+	for (i = 0; i < t->nseg; i++) {
+		if (t->seg[i].off > cur)
+			memset(notrans(kva) + cur, 0, t->seg[i].off - cur);
+		pos = t->seg[i].pos;
+		r = text_read(t->file, b, kva, t->seg[i].off, t->seg[i].len, &pos);
+		if (r != t->seg[i].len)
+			break;
+		cur = max(cur, t->seg[i].off + t->seg[i].len);
+	}
+	free_page((unsigned long)b);
+	if (i < t->nseg) {
+		block_free(kva, t->size);
+		/* a process being killed is swapped in to die, and the page
+		 * cache gives up reading for it (filemap_read): no matter */
+		if (fatal_signal_pending(current)) {
+			err = -EINTR;
+			goto out;
+		}
+		pr_warn_ratelimited("rp2350-atrans: inode %lu: its text couldn't be read in again\n",
+				    t->inode->i_ino);
+		err = -EIO;
+		goto out;
+	}
+	if (cur < t->size)
+		memset(notrans(kva) + cur, 0, t->size - cur);
+	dsb(sy);
+	mutex_lock(&text_lock);
+	t->kva = kva;
+	mutex_unlock(&text_lock);
+	if (atrans_pool_has(kva))
+		atrans_pool_own(kva, NULL, t);	/* filled: movable from now on */
+	st.text_bytes += t->size;
+	st.text_reloads++;
+out:
+	mutex_unlock(&t->load_mutex);
+	return err;
+}
+
+void rp2350_atrans_text_out(struct mm_struct *mm)
+{
+	struct rp2350_atrans_mm *a = mm->context.atrans;
+	struct atrans_text *t = a ? a->text : NULL;
+
+	if (!t || a->text_out)
+		return;
+	mutex_lock(&text_lock);
+	a->text_out = true;
+	t->out++;
+	mutex_unlock(&text_lock);
+	text_maybe_evict(t);
+}
+
+int rp2350_atrans_text_in(struct mm_struct *mm)
+{
+	struct rp2350_atrans_mm *a = mm->context.atrans;
+	struct atrans_text *t = a ? a->text : NULL;
+
+	if (!t)
+		return 0;
+	if (a->text_out) {
+		mutex_lock(&text_lock);
+		a->text_out = false;
+		t->out--;
+		mutex_unlock(&text_lock);
+	}
+	return READ_ONCE(t->kva) ? 0 : text_load(t);
 }
 
 /* ---- brk, mmap, munmap (hooks in mm/nommu.c) ------------------------------------ */
@@ -1950,6 +2143,106 @@ unsigned long rp2350_atrans_mmap(struct file *file, unsigned long addr, unsigned
 	return addr;
 }
 
+/*
+ * mremap for ATRANS processes (do_mremap hook, mmap lock held for writing;
+ * current is the process). musl's realloc calls it for chunks of 128 KiB
+ * and up. Without it, each such realloc was malloc, copy and free: a
+ * buffer growing by doubling left behind it a trail of holes, each too
+ * small for the next size, and the block ended up about twice what was in
+ * use. Shrinking frees the tail in place. Growing tries, in order:
+ *  - the free pages above, inside the block;
+ *  - with MREMAP_MAYMOVE, the free run around the pages, moving them down
+ *    into it (memmove);
+ *  - the lowest free run elsewhere in the block, as mmap places pages;
+ *  - growing the block: in place when the run reaches the block's top,
+ *    else at the top as mmap would.
+ * The new pages are zeroed. The process's own threads see the pages move
+ * as they would see realloc's copy: the caller owns them.
+ */
+unsigned long rp2350_atrans_mremap(unsigned long addr, unsigned long old_len,
+				   unsigned long new_len, unsigned long flags)
+{
+	struct mm_struct *mm = current->mm;
+	struct rp2350_atrans_mm *a = mm->context.atrans;
+	unsigned long lo = (PAGE_ALIGN(mm->brk) - ATRANS_WINDOW) >> PAGE_SHIFT;
+	unsigned long lo2 = lo + (ATRANS_BRKROOM >> PAGE_SHIFT);
+	unsigned long top = mm->context.atrans_size >> PAGE_SHIFT;
+	unsigned long first, on, nn, up, down, clean = ATRANS_WEND;
+	long to;
+
+	if (atrans_self_in(mm, ATRANS_SWIN_LOCKED))
+		return -ENOMEM;
+	if (flags & ~MREMAP_MAYMOVE)
+		return -EINVAL;
+	old_len = PAGE_ALIGN(old_len);
+	new_len = PAGE_ALIGN(new_len);
+	if (!old_len || !new_len || offset_in_page(addr))
+		return -EINVAL;
+	if (addr < ATRANS_WINDOW + (lo << PAGE_SHIFT) || addr - ATRANS_WINDOW > ATRANS_MAX - old_len ||
+	    new_len > ATRANS_MAX)
+		return -EFAULT;
+	first = (addr - ATRANS_WINDOW) >> PAGE_SHIFT;
+	on = old_len >> PAGE_SHIFT;
+	nn = new_len >> PAGE_SHIFT;
+	if (first + on > top || find_next_zero_bit(a->map, first + on, first) < first + on)
+		return -EFAULT;		/* not all mapped */
+	if (nn <= on) {
+		if (nn < on) {
+			bitmap_clear(a->map, first + nn, on - nn);
+			set_end_brk(mm);
+			atrans_maybe_shrink(mm);
+		}
+		st.mremaps++;
+		return addr;
+	}
+
+	/* the free pages above (in the block) and below (down to lo2) */
+	up = find_next_bit(a->map, top, first + on) - (first + on);
+	for (down = 0; first - down > lo2 && !test_bit(first - down - 1, a->map); down++)
+		;
+	if (up >= nn - on) {
+		to = first;
+	} else if (!(flags & MREMAP_MAYMOVE)) {
+		if (first + on + up < top || first + nn > ATRANS_PAGES ||
+		    atrans_grow(mm, (first + nn) << PAGE_SHIFT, &clean))
+			return -ENOMEM;
+		to = first;
+	} else if (down + on + up >= nn) {
+		to = first - down;
+	} else {
+		to = find_run_low(a->map, lo2, top, nn);
+		if (to < 0) {
+			/* grow: the free run that reaches the old top, plus new pages */
+			unsigned long t = max(lo2, top);
+
+			while (t > lo2 && !test_bit(t - 1, a->map))
+				t--;
+			if (t == first + on)
+				t = first - down;	/* that run is ours, with the pages below */
+			if (t + nn > ATRANS_PAGES || atrans_grow(mm, (t + nn) << PAGE_SHIFT, &clean))
+				return -ENOMEM;
+			to = t;
+		}
+	}
+	ensure_loaded(mm);
+	if (to != first) {
+		unsigned long dst = ATRANS_WINDOW + ((unsigned long)to << PAGE_SHIFT);
+
+		/* through the window: its lines of either range stay right */
+		memmove((void *)dst, (void *)addr, old_len);
+		bitmap_clear(a->map, first, on);
+		addr = dst;
+		clean = ATRANS_WEND;	/* the copy read lines of the old range */
+	}
+	win_zero(mm, addr + old_len, new_len - old_len, clean);
+	bitmap_set(a->map, to, nn);
+	set_end_brk(mm);
+	if (to != first)
+		atrans_maybe_shrink(mm);
+	st.mremaps++;
+	return addr;
+}
+
 int rp2350_atrans_munmap(struct mm_struct *mm, unsigned long start, size_t len)
 {
 	struct rp2350_atrans_mm *a = mm->context.atrans;
@@ -2083,7 +2376,7 @@ void rp2350_atrans_exit(struct mm_struct *mm)
 		rp2350_atrans_swap_exit(mm);
 		mm->context.atrans = NULL;
 		if (a->text)
-			text_put(a->text);
+			text_put(a->text, a->text_out);
 		rp2350_atrans_dev_exit(a);
 		/* the text's and swap's counts too (an FDPIC mm's are its
 		 * mappings', which exit_mmap takes off as it unmaps them) */
@@ -2118,9 +2411,15 @@ int rp2350_atrans_access(struct mm_struct *mm, unsigned long addr, void *buf, in
 	    addr < ATRANS_TEXT + mm_tsize(mm)) {
 		/* text is never dirty in the cache: read its block uncached */
 		struct atrans_text *t = mm->context.atrans->text;
+		/* read once: nothing below sleeps (UP, no preemption), so no
+		 * eviction or pool move of the block runs during the copy */
+		unsigned long tkva = READ_ONCE(t->kva);
 
 		len = min_t(unsigned long, len, ATRANS_TEXT + t->size - addr);
-		memcpy(buf, notrans(t->kva) + (addr - ATRANS_TEXT), len);
+		if (tkva)
+			memcpy(buf, notrans(tkva) + (addr - ATRANS_TEXT), len);
+		else
+			len = 0;	/* evicted: all its users are swapped out */
 	} else if (!kva || len <= 0 || addr < ATRANS_WINDOW + (write ? ATRANS_TPSIZE : 0) ||
 	    addr >= ATRANS_WINDOW + size) {
 		len = 0;
@@ -2510,8 +2809,9 @@ static int atrans_show(struct seq_file *m, void *v)
 		   st.drops);
 	seq_printf(m, "runs refused to keep the kernel's reserve %lu, taken down to low %lu, swap waits given up %lu\n",
 		   st.reserve, st.lowres, st.gaveup);
-	seq_printf(m, "mmaps %lu munmaps %lu grows %lu (in place %lu) shrinks %lu\n",
-		   st.mmaps, st.munmaps, st.grows + st.grows_inplace, st.grows_inplace, st.shrinks);
+	seq_printf(m, "mmaps %lu munmaps %lu mremaps %lu grows %lu (in place %lu) shrinks %lu\n",
+		   st.mmaps, st.munmaps, st.mremaps, st.grows + st.grows_inplace, st.grows_inplace,
+		   st.shrinks);
 	seq_printf(m, "switches %lu, avg %lu cycles, max %lu\n", st.switches,
 		   st.switches ? st.switch_cycles / st.switches : 0, st.switch_max);
 	seq_printf(m, "fork copies %lu, avg %lu cycles, max %lu, avg %lu bytes\n", st.forks,
@@ -2520,16 +2820,18 @@ static int atrans_show(struct seq_file *m, void *v)
 	seq_printf(m, "grow copies %lu, avg %lu cycles, max %lu, avg %lu bytes\n", st.grows,
 		   st.grows ? st.grow_cycles / st.grows : 0, st.grow_max,
 		   st.grows ? st.grow_bytes / st.grows : 0);
-	seq_printf(m, "texts %lu (%lu KiB), loads %lu, shared hits %lu\n", st.texts,
-		   st.text_bytes >> 10, st.text_loads, st.text_hits);
+	seq_printf(m, "texts %lu (%lu KiB in), loads %lu, shared hits %lu, evicted %lu, read in again %lu\n",
+		   st.texts, st.text_bytes >> 10, st.text_loads, st.text_hits, st.text_evicts,
+		   st.text_reloads);
 	atrans_pool_show(m);
 	mutex_lock(&text_lock);
 	{
 		struct atrans_text *t;
 
 		list_for_each_entry(t, &texts, list)
-			seq_printf(m, "  text inode %lu: block %08lx %5lu KiB, %d users\n",
-				   t->inode->i_ino, t->kva - CONFIG_DRAM_BASE, t->size >> 10, t->users);
+			seq_printf(m, "  text inode %lu: block %08lx %5lu KiB, %d users, %d out\n",
+				   t->inode->i_ino, t->kva ? t->kva - CONFIG_DRAM_BASE : 0,
+				   t->size >> 10, t->users, t->out);
 	}
 	mutex_unlock(&text_lock);
 	seq_puts(m, "  pid comm             block     KiB   brk        stack_top  text KiB\n");

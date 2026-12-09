@@ -1,7 +1,15 @@
 // SPDX-License-Identifier: MIT
 /*
- * xwolf.c - the X11 back end for this Wolf4SDL port: the SDL calls the
- * engine makes (see SDL.h), and its screen, in a window on an X server.
+ * xwolf.c - the back ends for this Wolf4SDL port: the SDL calls the
+ * engine makes (see SDL.h), and its screen, either on the board's HDMI
+ * display or in a window on an X server.
+ *
+ * On one of the display's consoles (and without --x11) it is the display's
+ * own 320x200 picture in 256 colours (../lib/glass.h), as Doom's is: the
+ * engine draws everything with its own renderer into its 8-bit buffer, and
+ * each update copies that to the display, with the palette as the engine
+ * has it, so fades, flashes and the fizzle are the original's. Keys and the
+ * mouse come from /dev/input. The rest of this comment is the X window.
  *
  * The engine draws at 320x200 into an 8-bit buffer; the window shows it at
  * a whole-number scale. Sending that as pixels would take 256 KB a frame,
@@ -31,6 +39,7 @@
 #include "wl_def.h"
 #define X11_TIMING
 #include "../lib/x11.h"
+#include "../lib/glass.h"
 #include <time.h>
 
 #define XW_W 320                        /* the engine's screen */
@@ -46,6 +55,11 @@ static int xw_s = XW_SCALE, xw_ox, xw_oy;
 #define S xw_s
 static void xw_layout (int w, int h);
 #define XW_BYTES() ((unsigned long)(x_sent + xi_out_len))   /* sent or queued */
+
+int xw_glass;                           /* on the HDMI display, not X (see id_vh.h) */
+int xw_force_x11;                       /* --x11: an X window even on a console */
+static struct glass xw_g;
+static void xw_glass_pump (void);
 
 /* ======================================================================
  * SDL: time, errors
@@ -81,6 +95,10 @@ static unsigned long xw_builds;
 
 void SDL_Quit (void)
 {
+    if (xw_glass) {
+        glass_close (&xw_g);
+        return;
+    }
     if (getenv ("XW_STATS") && xw_frames3d)
     {
         fprintf (stderr, "xwolf: %lu 3D frames, %lu bytes each, %.1f fps, %lu textures built\n",
@@ -110,7 +128,8 @@ void SDL_Delay (Uint32 ms)
 {
     struct timespec ts;
 
-    x_flush ();
+    if (!xw_glass)
+        x_flush ();
     ts.tv_sec = ms / 1000;
     ts.tv_nsec = (long)(ms % 1000) * 1000000L;
     nanosleep (&ts, NULL);
@@ -260,6 +279,19 @@ SDL_Window *SDL_CreateWindow (const char *title, int x, int y, int w, int h, Uin
         fprintf (stderr, "xwolf draws at %dx%d only; make the window bigger instead\n", XW_W, XW_H);
         exit (1);
     }
+    /* on a console of the display, its own picture; else an X window */
+    if (!xw_force_x11 && glass_vt_ () > 0) {
+        if (glass_open (&xw_g) < 0)
+            exit (1);
+        xw_glass = 1;
+        xw3d_on = 0;                    /* the engine's own renderer */
+        return (SDL_Window *)&xw_dummy;
+    }
+    if (getenv ("DISPLAY") == NULL) {
+        fprintf (stderr, "xwolf: run it on a console of the HDMI display, or set DISPLAY"
+                 " for an X window\n");
+        exit (1);
+    }
     if (x_open (NULL) < 0)
         exit (1);
     x_window (title, w * S, h * S);
@@ -364,6 +396,10 @@ static void xw_pump (void)
 {
     struct x_event e;
 
+    if (xw_glass) {
+        xw_glass_pump ();
+        return;
+    }
     while (x_event (&e)) {
         SDL_Event s;
 
@@ -425,7 +461,10 @@ int SDL_WaitEvent (SDL_Event *e)
     for (;;) {
         if (SDL_PollEvent (e))
             return 1;
-        x_wait (50);
+        if (xw_glass)
+            SDL_Delay (10);
+        else
+            x_wait (50);
     }
 }
 
@@ -439,10 +478,14 @@ Uint32 SDL_GetMouseState (int *x, int *y)
     return xw_buttons;
 }
 
+static int xw_rel_x, xw_rel_y;          /* mouse motion on glass since the last call */
+
 Uint32 SDL_GetRelativeMouseState (int *x, int *y)
 {
-    if (x) *x = 0;
-    if (y) *y = 0;
+    xw_pump ();
+    if (x) *x = xw_rel_x;
+    if (y) *y = xw_rel_y;
+    xw_rel_x = xw_rel_y = 0;
     return xw_buttons;
 }
 
@@ -457,6 +500,174 @@ int SDL_JoystickNumHats (SDL_Joystick *j) { (void)j; return 0; }
 Sint16 SDL_JoystickGetAxis (SDL_Joystick *j, int a) { (void)j; (void)a; return 0; }
 Uint8 SDL_JoystickGetHat (SDL_Joystick *j, int h) { (void)j; (void)h; return 0; }
 Uint8 SDL_JoystickGetButton (SDL_Joystick *j, int b) { (void)j; (void)b; return 0; }
+
+/* ======================================================================
+ * The HDMI display (glass)
+ * ====================================================================== */
+
+extern SDL_Color curpal[256];           /* id_vl.c: the palette as the engine has it */
+
+static SDL_Color xw_gpal[256];          /* the one the display was last given */
+static int xw_gpal_set;
+
+/* Linux's key codes (the PC's scan codes) 0-127: SDL's scancode, or 0. */
+static const byte xw_sc[128] = {
+    [1] = SDL_SCANCODE_ESCAPE,
+    [2] = SDL_SCANCODE_1, SDL_SCANCODE_2, SDL_SCANCODE_3, SDL_SCANCODE_4, SDL_SCANCODE_5,
+    SDL_SCANCODE_6, SDL_SCANCODE_7, SDL_SCANCODE_8, SDL_SCANCODE_9, SDL_SCANCODE_0,
+    SDL_SCANCODE_MINUS, SDL_SCANCODE_EQUALS, SDL_SCANCODE_BACKSPACE, SDL_SCANCODE_TAB,
+    [16] = SDL_SCANCODE_Q, SDL_SCANCODE_W, SDL_SCANCODE_E, SDL_SCANCODE_R, SDL_SCANCODE_T,
+    SDL_SCANCODE_Y, SDL_SCANCODE_U, SDL_SCANCODE_I, SDL_SCANCODE_O, SDL_SCANCODE_P,
+    SDL_SCANCODE_LEFTBRACKET, SDL_SCANCODE_RIGHTBRACKET, SDL_SCANCODE_RETURN, SDL_SCANCODE_LCTRL,
+    [30] = SDL_SCANCODE_A, SDL_SCANCODE_S, SDL_SCANCODE_D, SDL_SCANCODE_F, SDL_SCANCODE_G,
+    SDL_SCANCODE_H, SDL_SCANCODE_J, SDL_SCANCODE_K, SDL_SCANCODE_L, SDL_SCANCODE_SEMICOLON,
+    SDL_SCANCODE_APOSTROPHE, SDL_SCANCODE_GRAVE, SDL_SCANCODE_LSHIFT, SDL_SCANCODE_BACKSLASH,
+    [44] = SDL_SCANCODE_Z, SDL_SCANCODE_X, SDL_SCANCODE_C, SDL_SCANCODE_V, SDL_SCANCODE_B,
+    SDL_SCANCODE_N, SDL_SCANCODE_M, SDL_SCANCODE_COMMA, SDL_SCANCODE_PERIOD, SDL_SCANCODE_SLASH,
+    SDL_SCANCODE_RSHIFT, SDL_SCANCODE_KP_MULTIPLY, SDL_SCANCODE_LALT, SDL_SCANCODE_SPACE,
+    SDL_SCANCODE_CAPSLOCK,
+    [59] = SDL_SCANCODE_F1, SDL_SCANCODE_F2, SDL_SCANCODE_F3, SDL_SCANCODE_F4, SDL_SCANCODE_F5,
+    SDL_SCANCODE_F6, SDL_SCANCODE_F7, SDL_SCANCODE_F8, SDL_SCANCODE_F9, SDL_SCANCODE_F10,
+    SDL_SCANCODE_NUMLOCKCLEAR, SDL_SCANCODE_SCROLLLOCK,
+    [71] = SDL_SCANCODE_KP_7, SDL_SCANCODE_KP_8, SDL_SCANCODE_KP_9, SDL_SCANCODE_KP_MINUS,
+    SDL_SCANCODE_KP_4, SDL_SCANCODE_KP_5, SDL_SCANCODE_KP_6, SDL_SCANCODE_KP_PLUS,
+    SDL_SCANCODE_KP_1, SDL_SCANCODE_KP_2, SDL_SCANCODE_KP_3, SDL_SCANCODE_KP_0,
+    [87] = SDL_SCANCODE_F11, SDL_SCANCODE_F12,
+    [96] = SDL_SCANCODE_KP_ENTER, SDL_SCANCODE_RCTRL, SDL_SCANCODE_KP_DIVIDE,
+    [100] = SDL_SCANCODE_RALT,
+    [102] = SDL_SCANCODE_HOME, SDL_SCANCODE_UP, SDL_SCANCODE_PAGEUP, SDL_SCANCODE_LEFT,
+    SDL_SCANCODE_RIGHT, SDL_SCANCODE_END, SDL_SCANCODE_DOWN, SDL_SCANCODE_PAGEDOWN,
+    SDL_SCANCODE_INSERT, SDL_SCANCODE_DELETE,
+    [119] = SDL_SCANCODE_PAUSE,
+    [125] = SDL_SCANCODE_LGUI,
+};
+
+/* The character a key types: unshifted, then with Shift (US layout). */
+static const char xw_typed[128] = {
+    [2] = '1', '2', '3', '4', '5', '6', '7', '8', '9', '0', '-', '=',
+    [16] = 'q', 'w', 'e', 'r', 't', 'y', 'u', 'i', 'o', 'p', '[', ']',
+    [30] = 'a', 's', 'd', 'f', 'g', 'h', 'j', 'k', 'l', ';', '\'', '`',
+    [43] = '\\', 'z', 'x', 'c', 'v', 'b', 'n', 'm', ',', '.', '/',
+    [57] = ' ',
+};
+static const char xw_typed_shift[128] = {
+    [2] = '!', '@', '#', '$', '%', '^', '&', '*', '(', ')', '_', '+',
+    [16] = 'Q', 'W', 'E', 'R', 'T', 'Y', 'U', 'I', 'O', 'P', '{', '}',
+    [30] = 'A', 'S', 'D', 'F', 'G', 'H', 'J', 'K', 'L', ':', '"', '~',
+    [43] = '|', 'Z', 'X', 'C', 'V', 'B', 'N', 'M', '<', '>', '?',
+    [57] = ' ',
+};
+
+static byte xw_down[128];               /* keys the engine was told are down */
+static int xw_shift, xw_was_active = 1;
+
+static void xw_glass_key (int code, int pressed)
+{
+    SDL_Event s;
+    int sc = code >= 0 && code < 128 ? xw_sc[code] : 0;
+
+    if (code == 42 || code == 54)
+        xw_shift = pressed;
+    if (sc == 0)
+        return;
+    xw_down[code] = (byte)pressed;
+    memset (&s, 0, sizeof s);
+    s.type = pressed ? SDL_KEYDOWN : SDL_KEYUP;
+    s.key.keysym.scancode = sc;
+    xw_push (&s);
+    if (pressed && xw_typed[code]) {    /* for typed names: saved games */
+        memset (&s, 0, sizeof s);
+        s.type = SDL_TEXTINPUT;
+        s.text.text[0] = (xw_shift ? xw_typed_shift : xw_typed)[code];
+        xw_push (&s);
+    }
+}
+
+/* The display's keys, buttons and motion as SDL's events; and console
+ * switches, which the engine's menus (which wait for keys without drawing)
+ * would otherwise hold up. */
+static void xw_glass_pump (void)
+{
+    struct glass_event e;
+
+    glass_switches_ (&xw_g);
+    if (xw_g.active != xw_was_active) {
+        /* switched away or back: nothing is still held */
+        for (int i = 0; i < 128; i++)
+            if (xw_down[i])
+                xw_glass_key (i, 0);
+        xw_buttons = 0;
+        xw_shift = 0;
+        xw_was_active = xw_g.active;
+    }
+    while (glass_event (&xw_g, &e)) {
+        if (e.type == 1 && e.code >= 0x110 && e.code <= 0x112) {   /* BTN_LEFT, RIGHT, MIDDLE */
+            int b = e.code == 0x110 ? SDL_BUTTON_LEFT : e.code == 0x111 ? SDL_BUTTON_RIGHT
+                                                                       : SDL_BUTTON_MIDDLE;
+
+            if (e.value)
+                xw_buttons |= SDL_BUTTON (b);
+            else
+                xw_buttons &= ~(Uint32)SDL_BUTTON (b);
+        } else if (e.type == 1 && e.value != 2) {   /* a key, not its repeats */
+            xw_glass_key (e.code, e.value);
+        } else if (e.type == 2 && e.code == 0) {    /* REL_X */
+            xw_rel_x += e.value;
+        } else if (e.type == 2 && e.code == 1) {    /* REL_Y */
+            xw_rel_y += e.value;
+        }
+    }
+}
+
+/* The engine's palette to the display, if it has changed: shown with the
+ * next picture. */
+static void xw_glass_palette (void)
+{
+    byte rgb[768];
+
+    if (xw_gpal_set && memcmp (xw_gpal, curpal, sizeof xw_gpal) == 0)
+        return;
+    memcpy (xw_gpal, curpal, sizeof xw_gpal);
+    for (int i = 0; i < 256; i++) {
+        rgb[3 * i] = curpal[i].r;
+        rgb[3 * i + 1] = curpal[i].g;
+        rgb[3 * i + 2] = curpal[i].b;
+    }
+    glass_palette (&xw_g, rgb);
+    xw_gpal_set = 1;
+}
+
+/* What the display shows next, for FizzleFade to draw into: it holds the
+ * picture shown now. */
+byte *XW_GlassCanvas (void)
+{
+    return glass_canvas (&xw_g);
+}
+
+/* Show the canvas, with the engine's palette. */
+void XW_GlassPresent (void)
+{
+    xw_glass_palette ();
+    glass_present (&xw_g);
+}
+
+/* The 8-bit buffer s on the display. */
+static void xw_glass_show (SDL_Surface *s)
+{
+    byte *dst = glass_canvas (&xw_g);
+
+    for (int y = 0; y < XW_H && y < s->h; y++)
+        memcpy (dst + y * XW_W, (const byte *)s->pixels + (size_t)y * s->pitch, XW_W);
+    XW_GlassPresent ();
+}
+
+/* VL_SetPalette with forceupdate: on the display, the picture again in
+ * the new colours (the fades). Over X the colours go with the next update. */
+void XW_Repaint (void)
+{
+    if (xw_glass)
+        XW_GlassPresent ();
+}
 
 /* ======================================================================
  * The 2D path
@@ -693,6 +904,10 @@ void XW_Update (SDL_Surface *s)
     const byte *px = s->pixels;
     int was3d = xw_3d_frame;
 
+    if (xw_glass) {
+        xw_glass_show (s);
+        return;
+    }
     if (xw_3d_frame) {                  /* the window's view is the 3D view */
         if (xw_own_on && (xw_own_x != viewscreenx || xw_own_y != viewscreeny ||
                           xw_own_w != viewwidth || xw_own_h != viewheight))

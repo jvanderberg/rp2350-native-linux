@@ -272,6 +272,10 @@ void VL_SetPalette (SDL_Color *palette, bool forceupdate)
 {
     memcpy(curpal, palette, sizeof(SDL_Color) * 256);
 
+#ifdef XWOLF
+    if (forceupdate)
+        XW_Repaint ();                  // on the display: the picture in the new colours
+#endif
     if(screenBits == 8)
         SDL_SetPaletteColors(screen->format->palette, palette, 0, 256);
     else
@@ -315,8 +319,10 @@ void VL_FadeOut (int start, int end, int red, int green, int blue, int steps)
 {
 #ifdef XWOLF
     // Every step of a fade changes every pixel on screen, which the X
-    // server would have to be sent again: go straight to the end.
-    steps = 1;
+    // server would have to be sent again: go straight to the end. The
+    // display (xw_glass) only takes a new palette.
+    if (!xw_glass)
+        steps = 1;
 #endif
 	int		    i,j,orig,delta;
 	SDL_Color   *origptr, *newptr;
@@ -376,7 +382,8 @@ void VL_FadeOut (int start, int end, int red, int green, int blue, int steps)
 void VL_FadeIn (int start, int end, SDL_Color *palette, int steps)
 {
 #ifdef XWOLF
-    steps = 1;                          // see VL_FadeOut
+    if (!xw_glass)
+        steps = 1;                      // see VL_FadeOut
 #endif
 	int i,j,delta;
 

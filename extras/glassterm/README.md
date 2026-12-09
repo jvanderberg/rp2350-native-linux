@@ -50,8 +50,10 @@ the pairs and the cursor itself
   again when you come back. One started on a console that isn't on view
   (init starting it again behind another) draws nothing until you switch
   to it.
-- An X program run in it takes the console and gives it back when it
-  ends. If its X server dies instead (it was killed, or ran out of
+- X: console N's display is :N, glassterm's socket, and a login in it gets
+  `DISPLAY=:N`. The first X client starts the console's X server
+  (`crystalx`, [`xserver/`](../../xserver/README.md)), which takes the
+  console and gives it back when its last client ends. If its X server dies instead (it was killed, or ran out of
   memory), the console shows the kernel's text; a key brings glassterm
   back.
 - A font or mode change (`glassfont`, `glassmode`) resizes it.

@@ -41,6 +41,9 @@ const USAGE: &str =
                   console stdin is), input from /dev/input; ends with its
                   last client
   --once          end with the last client
+  --listen-fd FD  the display's socket, already listening (from glassterm)
+                  instead of binding /tmp/.X11-unix/XN
+  --conn-fd FD    a client already accepted on it: the first
   --tcp [ADDR]    also listen on TCP port 6000+N at ADDR (default 127.0.0.1)
   --depth N       the screen's depth: 4 (the 16 VGA colours, the default),
                   2 (four greys) or 24 (TrueColor)
@@ -55,6 +58,8 @@ struct Args {
     glass: Option<u32>,
     once: bool,
     tcp: Option<String>,
+    /// The display's socket and a first client, handed over (`net::Inherited`).
+    inherited: net::Inherited,
     size: (i32, i32),
     verbose: bool,
     trace: bool,
@@ -71,6 +76,7 @@ fn parse_args() -> Args {
         glass: None,
         once: false,
         tcp: None,
+        inherited: net::Inherited::default(),
         size: (640, 480),
         verbose: false,
         trace: false,
@@ -99,6 +105,20 @@ fn parse_args() -> Args {
                 a.once = true;
             }
             "--once" => a.once = true,
+            "--listen-fd" => {
+                a.inherited.listener = Some(
+                    next(&mut i)
+                        .and_then(|x| x.parse().ok())
+                        .unwrap_or_else(|| die(USAGE)),
+                )
+            }
+            "--conn-fd" => {
+                a.inherited.conn = Some(
+                    next(&mut i)
+                        .and_then(|x| x.parse().ok())
+                        .unwrap_or_else(|| die(USAGE)),
+                )
+            }
             "--tcp" => a.tcp = Some(next(&mut i).unwrap_or_else(|| "127.0.0.1".into())),
             "--depth" => {
                 depth = next(&mut i)
@@ -142,6 +162,8 @@ struct Board {
     /// End with the last client, once there was one.
     once: bool,
     had_client: bool,
+    /// Quitting because the last client closed (not for a signal).
+    last_closed: bool,
 }
 
 /// Handle one message from the network, stdin, a signal or an input
@@ -172,6 +194,7 @@ fn handle(srv: &mut Server, board: &mut Board, msg: Msg, notify: &Notify) -> boo
                 srv.close_client(cid);
             }
             if board.once && srv.conns.is_empty() {
+                board.last_closed = true;
                 return false;
             }
         }
@@ -223,7 +246,12 @@ fn main() {
     }
     srv.verbose = args.verbose;
     srv.trace = args.trace;
-    match net::listen(args.display, args.tcp.clone(), notify.clone()) {
+    match net::listen(
+        args.display,
+        args.tcp.clone(),
+        args.inherited,
+        notify.clone(),
+    ) {
         Ok(at) => eprintln!(
             "crystalx: display :{} at {} ({}x{}, depth {})",
             args.display,
@@ -261,6 +289,8 @@ fn main() {
         input::start(notify.clone());
     }
     let mut check = std::env::var_os("CRYSTALX_DAMAGECHECK").map(|_| (Vec::new(), 0u64));
+    // held from the decision to end until the process exits (`accept_gate`)
+    let mut gate = None;
     loop {
         // a draw waiting: no longer than until it's due
         let due = board_due(&board);
@@ -285,6 +315,24 @@ fn main() {
                 }
             }
             if !handle(&mut srv, &mut board, m, &notify) {
+                if board.last_closed && args.inherited.listener.is_some() {
+                    // a client may have connected meanwhile: the gate
+                    // held, every connection taken is in rx, and the rest
+                    // are left for glassterm
+                    let mut g = net::accept_gate();
+                    *g = true;
+                    let pending: Vec<Msg> = rx.try_iter().collect();
+                    if pending.iter().any(|m| matches!(m, Msg::Accept(..))) {
+                        *g = false;
+                        drop(g);
+                        board.last_closed = false;
+                        for m in pending {
+                            notify(m);
+                        }
+                        continue;
+                    }
+                    gate = Some(g);
+                }
                 break;
             }
         }
@@ -313,6 +361,10 @@ fn main() {
     // the console back as it was (Glass's drop)
     #[cfg(target_os = "linux")]
     drop(board);
+    if gate.is_some() {
+        // exit with it held: no accept between here and the end
+        std::process::exit(0);
+    }
 }
 
 /// Debug: a copy of the screen kept by its noted rows only, checked

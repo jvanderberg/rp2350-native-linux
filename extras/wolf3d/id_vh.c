@@ -213,10 +213,56 @@ void VH_Startup()
 boolean FizzleFade (SDL_Surface *source, int x1, int y1,
     unsigned width, unsigned height, unsigned frames, boolean abortable)
 {
-    // A pixel-by-pixel dissolve would cost about 8 bytes a pixel on the
-    // way to the X server, so the new picture just appears.
-    (void)frames;
-    (void)abortable;
-    XW_Fizzle (source, x1, y1, width, height);
-    return false;
+    // Over X, a pixel-by-pixel dissolve would cost about 8 bytes a pixel on
+    // the way to the X server, so the new picture just appears. On the
+    // display (xw_glass) it is the original's: pixels in a random order, a
+    // share of them each frame, into what the display shows.
+    if (!xw_glass)
+    {
+        (void)frames;
+        (void)abortable;
+        XW_Fizzle (source, x1, y1, width, height);
+        return false;
+    }
+
+    const byte *src = (const byte *) source->pixels;
+    unsigned pixperframe = width * height / (frames ? frames : 1);
+    uint32_t rndval = 0;
+    int32_t frame = GetTimeCount ();
+
+    IN_StartAck ();
+    for (;;)
+    {
+        byte *dst;
+
+        IN_ProcessEvents ();
+        if (abortable && IN_CheckAck ())
+        {
+            VH_UpdateScreen (source);
+            return true;
+        }
+        dst = XW_GlassCanvas ();        // holds what is shown
+        for (unsigned p = 0; p < pixperframe; )
+        {
+            unsigned x = rndval >> rndbits_y;
+            unsigned y = rndval & ((1u << rndbits_y) - 1);
+
+            rndval = (rndval >> 1) ^ (rndval & 1 ? 0 : rndmask);
+            if (x < width && y < height)
+            {
+                unsigned at = (y1 + y) * source->pitch + x1 + x;
+
+                dst[(y1 + y) * 320 + x1 + x] = src[at];
+                p++;
+            }
+            if (rndval == 0)            // every pixel done
+            {
+                VH_UpdateScreen (source);
+                return false;
+            }
+        }
+        XW_GlassPresent ();
+        frame++;
+        Delay (frame - GetTimeCount ());    // no faster than a frame a tic
+    }
 }

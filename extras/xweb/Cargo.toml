@@ -13,13 +13,42 @@ rustls = { version = "0.23", default-features = false, features = ["std", "tls12
 rustls-rustcrypto = "0.1.0-pre.0"
 webpki-roots = "1"
 png = "0.18"
-jpeg-decoder = { version = "0.3", default-features = false }
+jpeg-decoder = { version = "0.3", default-features = false, features = ["xweb_no_threads"] }
 gif = { version = "0.14", default-features = false, features = ["std"] }
 miniz_oxide = { version = "0.8", features = ["with-alloc"] }
 
+[target.'cfg(target_os = "linux")'.dependencies]
+# the heap: best fit with coalescing, in a few 64 KiB segments (musl's
+# mallocng held about twice what was in use on the board)
+dlmalloc = { version = "0.2", features = ["global"] }
+
 [profile.release]
-opt-level = "s"
+# Smallest code (on the board every program's code and data share a few
+# MB), except where the time goes: decoding pictures, and TLS's maths.
+opt-level = "z"
 panic = "abort"
 lto = true
 codegen-units = 1
 strip = true
+
+[profile.release.package.jpeg-decoder]
+opt-level = "s"
+[profile.release.package.png]
+opt-level = "s"
+[profile.release.package.fdeflate]
+opt-level = "s"
+[profile.release.package.miniz_oxide]
+opt-level = "s"
+[profile.release.package.crypto-bigint]
+opt-level = "s"
+[profile.release.package.sha2]
+opt-level = "s"
+[profile.release.package.aes]
+opt-level = "s"
+
+# jpeg-decoder starts a thread per colour component for a picture wider
+# than 128 pixels; on the board (one core, each thread's stack mapped in a
+# few MB) that only costs. vendor/jpeg-decoder is 0.3.2 with a feature that
+# keeps it on the calling thread (its src/decoder.rs, select_worker).
+[patch.crates-io]
+jpeg-decoder = { path = "vendor/jpeg-decoder" }

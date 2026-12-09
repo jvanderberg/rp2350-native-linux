@@ -7,7 +7,7 @@ use std::io::{self, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Sender};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::thread;
 
 #[cfg(unix)]
@@ -125,10 +125,95 @@ pub fn socket_path(n: u32) -> String {
     format!("/tmp/.X11-unix/X{n}")
 }
 
+/// Display n's socket and a first client on it, handed over by the
+/// process that listened (glassterm: the console's display, which starts
+/// its server when a client connects).
+#[derive(Default, Clone, Copy)]
+pub struct Inherited {
+    /// a listening Unix socket, for display n's
+    pub listener: Option<i32>,
+    /// a connection accepted on it
+    pub conn: Option<i32>,
+}
+
+/// Held while an inherited socket's accept thread takes a connection and
+/// passes it on; true once the server is ending, so it takes no more. What
+/// is still queued then stays on the socket for glassterm, which listens
+/// again when this process has ended.
+static ACCEPT_GATE: Mutex<bool> = Mutex::new(false);
+
+/// The gate (`ACCEPT_GATE`): with it held, no connection is being taken
+/// that hasn't been sent on as a Msg::Accept.
+pub fn accept_gate() -> MutexGuard<'static, bool> {
+    ACCEPT_GATE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Take connections on an inherited listener, through the gate.
+#[cfg(target_os = "linux")]
+fn accept_inherited(l: UnixListener, nt: Notify) {
+    use std::os::fd::AsRawFd;
+    if l.set_nonblocking(true).is_err() {
+        // without it an accept could block holding the gate: no gate
+        spawn(move || {
+            for s in l.incoming().flatten() {
+                accepted(Stream::Unix(s), &nt);
+            }
+        });
+        return;
+    }
+    spawn(move || loop {
+        let mut p = libc::pollfd {
+            fd: l.as_raw_fd(),
+            events: libc::POLLIN,
+            revents: 0,
+        };
+        // SAFETY: one pollfd, alive for the call.
+        if unsafe { libc::poll(&mut p, 1, -1) } < 0 {
+            if io::Error::last_os_error().kind() == io::ErrorKind::Interrupted {
+                continue;
+            }
+            return;
+        }
+        let g = accept_gate();
+        if *g {
+            // ending: leave it for glassterm
+            drop(g);
+            thread::sleep(std::time::Duration::from_millis(50));
+            continue;
+        }
+        if let Ok((s, _)) = l.accept() {
+            let _ = s.set_nonblocking(false);
+            accepted(Stream::Unix(s), &nt);
+        }
+    });
+}
+
+#[cfg(all(unix, not(target_os = "linux")))]
+fn accept_inherited(l: UnixListener, nt: Notify) {
+    spawn(move || {
+        for s in l.incoming().flatten() {
+            accepted(Stream::Unix(s), &nt);
+        }
+    });
+}
+
 /// Listen on display n's local socket (on Windows, TCP on 127.0.0.1).
-fn listen_local(n: u32, notify: &Notify) -> io::Result<String> {
+fn listen_local(n: u32, inherited: Inherited, notify: &Notify) -> io::Result<String> {
     #[cfg(unix)]
     {
+        use std::os::fd::FromRawFd;
+        if let Some(fd) = inherited.conn {
+            // SAFETY: the parent gave this process the descriptor, a
+            // connected Unix socket, and nothing else here owns it.
+            let s = unsafe { UnixStream::from_raw_fd(fd) };
+            accepted(Stream::Unix(s), notify);
+        }
+        if let Some(fd) = inherited.listener {
+            // SAFETY: as above, a listening Unix socket.
+            let l = unsafe { UnixListener::from_raw_fd(fd) };
+            accept_inherited(l, notify.clone());
+            return Ok(socket_path(n));
+        }
         let dir = "/tmp/.X11-unix";
         if std::fs::metadata(dir).is_err() {
             std::fs::create_dir_all(dir)?;
@@ -154,6 +239,7 @@ fn listen_local(n: u32, notify: &Notify) -> io::Result<String> {
     }
     #[cfg(not(unix))]
     {
+        let _ = inherited;
         listen_tcp(n, "127.0.0.1", notify)
     }
 }
@@ -171,8 +257,13 @@ fn listen_tcp(n: u32, addr: &str, notify: &Notify) -> io::Result<String> {
 }
 
 /// Listen for display n: the local socket, and TCP if addr is given.
-pub fn listen(n: u32, tcp: Option<String>, notify: Notify) -> io::Result<Vec<String>> {
-    let mut said = vec![listen_local(n, &notify)?];
+pub fn listen(
+    n: u32,
+    tcp: Option<String>,
+    inherited: Inherited,
+    notify: Notify,
+) -> io::Result<Vec<String>> {
+    let mut said = vec![listen_local(n, inherited, &notify)?];
     if let Some(addr) = tcp {
         #[cfg(unix)]
         said.push(listen_tcp(n, &addr, &notify)?);

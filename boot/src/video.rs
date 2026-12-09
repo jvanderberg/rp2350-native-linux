@@ -257,7 +257,11 @@ pub fn start(m: &'static Mode, display: u8, pins: [u8; 4], sys_hz: u32) -> bool 
     fence(Ordering::SeqCst);
     wr(
         BASE + area::FEATURES_OFF,
-        area::FEATURE_FLIP | area::FEATURE_POINTER | area::FEATURE_COPY | area::FEATURE_DEPTH8,
+        area::FEATURE_FLIP
+            | area::FEATURE_POINTER
+            | area::FEATURE_COPY
+            | area::FEATURE_DEPTH8
+            | area::FEATURE_TALL8,
     );
     wr(BASE + area::MAGIC_OFF, area::MAGIC);
     true

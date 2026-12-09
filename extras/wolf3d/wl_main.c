@@ -1781,6 +1781,10 @@ void CheckParameters(int argc, char *argv[])
             param_goodtimes = true;
         else IFARG("--ignorenumchunks")
             param_ignorenumchunks = true;
+#ifdef XWOLF
+        else IFARG("--x11")
+            xw_force_x11 = true;        // an X window (DISPLAY), even on a console
+#endif
         else
             snprintf (error,sizeof(error),"Invalid parameter(s)!");
     }

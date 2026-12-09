@@ -79,6 +79,11 @@ void XW_DrawWalls (void);
 void XW_Sprite (int xcenter, int shapenum, int scale, int height, int clip);
 void XW_Mark3D (void);
 void XW_Tint (int r, int g, int b, int num, int den);
+extern int xw_glass;                    // on the board's HDMI display, not in an X window
+extern int xw_force_x11;                // --x11
+byte *XW_GlassCanvas (void);
+void XW_GlassPresent (void);
+void XW_Repaint (void);
 void VH_UpdateScreen (SDL_Surface *surface);
 #define VW_UpdateScreen()   VH_UpdateScreen (screenBuffer)
 
