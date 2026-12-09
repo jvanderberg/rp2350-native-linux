@@ -226,6 +226,7 @@ The project's own code is MIT ([LICENSE](LICENSE)), with these exceptions:
     ([boot/LICENSE-cyw43-pio](boot/LICENSE-cyw43-pio)), the patched copy of
     embassy's cyw43 crate in `boot/cyw43`
     ([boot/cyw43/LICENSE-MIT](boot/cyw43/LICENSE-MIT)), rp-hal's `memory.x`
+    and `pl022_divs` in `sd.rs`
     ([boot/LICENSE-rp-hal](boot/LICENSE-rp-hal)), and the pico-sdk's
     `vreg_set_voltage` in `board.rs`
     ([boot/LICENSE-BSD-3-Clause](boot/LICENSE-BSD-3-Clause)). All `boot/`

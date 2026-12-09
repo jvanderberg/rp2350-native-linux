@@ -2,6 +2,7 @@
 name = "glass"
 version = "0.1.0"
 edition = "2024"
+license = "MIT"
 description = "The HDMI glass terminal without the hardware: the video modes, the HSTX command lists, the shared SRAM area's layout and the text renderer core 1 runs (../src/video.rs)"
 
 [dependencies]

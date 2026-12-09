@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Josh Vanderberg
 //! RP2350 QMI CS1 PSRAM initialization and memory probing.
 //!
 //! Written from the RP2350 Datasheet (Chapter 12.14, QMI) and the AP Memory
@@ -32,6 +33,9 @@ const QMI_M1_WCMD: usize = QMI_BASE + 0x30;
 
 const XIP_CTRL_REG: usize = 0x400c_8000;
 const XIP_WRITABLE_M1: u32 = 1 << 11;
+const XIP_MAINT_BASE: usize = 0x1800_0000;
+const XIP_CACHE_SIZE: usize = 16 * 1024;
+const XIP_CACHE_LINE: usize = 8;
 
 // QMI DIRECT_CSR fields
 const DIRECT_EN: u32 = 1 << 0;
@@ -76,9 +80,9 @@ const M1_QUAD_WRITE_FMT: u32 = (1 << 12) | (2 << 8) | (2 << 6) | (2 << 4) | (2 <
 const _: () = {
     assert!(M1_QUAD_READ_FMT == 0x0006_12aa);
     assert!(M1_QUAD_WRITE_FMT == 0x0000_12aa);
-    assert!(compute_m1_timing(150_000_000, 116_000_000).1 == 0x61a4_3202);
-    assert!(compute_m1_timing(336_000_000, 116_000_000).1 == 0x61d4_7403);
-    assert!(compute_m1_timing(348_000_000, 116_000_000).1 == 0x61d6_7403);
+    assert!(compute_m1_timing(150_000_000, 116_000_000).1 == 0x61a0_3202);
+    assert!(compute_m1_timing(336_000_000, 116_000_000).1 == 0x61d0_7403);
+    assert!(compute_m1_timing(348_000_000, 116_000_000).1 == 0x61d2_7403);
 };
 
 /// Detected PSRAM geometry and QMI configuration.
@@ -123,20 +127,39 @@ fn sync_barrier() {
 }
 
 #[inline(always)]
+fn ram_delay_cycles(mut count: u32) {
+    while count != 0 {
+        // SAFETY: no-op delay loop kept inline in SRAM.
+        unsafe { asm!("nop", options(nomem, nostack)) };
+        count = count.wrapping_sub(1);
+    }
+}
+
+#[inline(always)]
+fn drain_rx() {
+    while reg_read(QMI_DIRECT_CSR) & DIRECT_RXEMPTY == 0 {
+        let _ = reg_read(QMI_DIRECT_RX);
+    }
+}
+
+#[inline(always)]
 fn wait_direct_idle() {
-    while reg_read(QMI_DIRECT_CSR) & DIRECT_BUSY != 0 {}
+    while reg_read(QMI_DIRECT_CSR) & DIRECT_BUSY != 0 {
+        drain_rx();
+    }
 }
 
 #[inline(always)]
 fn wait_tx_empty() {
     while reg_read(QMI_DIRECT_CSR) & DIRECT_TXEMPTY == 0 {}
-    wait_direct_idle();
+    while reg_read(QMI_DIRECT_CSR) & DIRECT_BUSY != 0 {}
 }
 
 #[inline(always)]
 fn enter_direct(div: u32) {
     reg_write(QMI_DIRECT_CSR, (div << DIRECT_CLKDIV_SHIFT) | DIRECT_EN);
     wait_direct_idle();
+    drain_rx();
 }
 
 #[inline(always)]
@@ -152,24 +175,39 @@ fn send_only_cmd(tx_word: u32) {
     reg_write(QMI_DIRECT_TX, tx_word | DIRECT_TX_NOPUSH);
     wait_tx_empty();
     reg_write(QMI_DIRECT_CSR + ATOMIC_CLR, DIRECT_CS1N);
+    // Guarantee CE# high time >= APS6404L tCPH (18 ns) at up to 348 MHz.
+    ram_delay_cycles(48);
+}
+
+/// Discard all XIP cache lines (invalidate by set/way without writeback) and
+/// disable M1 writes so stale dirty PSRAM lines from a core-0-only warm reset
+/// cannot write back while CS1 is being probed or reconfigured.
+fn discard_xip_cache_and_m1_writes() {
+    reg_write(XIP_CTRL_REG + ATOMIC_CLR, XIP_WRITABLE_M1);
+    let mut off = 0usize;
+    while off < XIP_CACHE_SIZE {
+        // SAFETY: XIP maintenance window, op 0 (invalidate by set/way).
+        unsafe { write_volatile((XIP_MAINT_BASE + off) as *mut u8, 0) };
+        off += XIP_CACHE_LINE;
+    }
+    sync_barrier();
 }
 
 /// Probe CS1 in SRAM (cannot fetch from flash while QMI direct mode is active):
 /// exit QPI if previously enabled, then issue SPI Read ID (`0x9F` + 3 address
-/// dummy bytes) and capture 8 ID bytes.
+/// dummy bytes) and capture 8 ID bytes into `out`.
 #[inline(never)]
 #[unsafe(link_section = ".data.ram_func")]
-fn ram_read_device_id(direct_div: u32) -> [u8; 8] {
-    let mut out = [0u8; 8];
+fn ram_read_device_id(direct_div: u32, out: &mut [u8; 8]) {
+    let primask: u32;
+    // SAFETY: save/mask interrupts so no handler can fetch from flash during direct mode.
+    unsafe { asm!("mrs {}, PRIMASK", "cpsid i", out(reg) primask, options(nomem, nostack)) };
+
     enter_direct(direct_div);
 
     // Ensure chip is in 1-bit SPI mode even after a warm/debugger reset.
     send_only_cmd(DIRECT_TX_OE | DIRECT_TX_QUAD | OP_EXIT_QUAD);
-
-    // Drain any stale RX bytes before reading ID.
-    while reg_read(QMI_DIRECT_CSR) & DIRECT_RXEMPTY == 0 {
-        let _ = reg_read(QMI_DIRECT_RX);
-    }
+    drain_rx();
 
     // 0x9F + 3 dummy address bytes (NOPUSH), then 8 clocked read bytes.
     reg_write(QMI_DIRECT_CSR + ATOMIC_SET, DIRECT_CS1N);
@@ -179,16 +217,21 @@ fn ram_read_device_id(direct_div: u32) -> [u8; 8] {
     while d < 3 {
         reg_write(QMI_DIRECT_TX, DIRECT_TX_NOPUSH);
         wait_tx_empty();
-        d += 1;
+        d = d.wrapping_add(1);
     }
-    for byte in &mut out {
+    let ptr = out.as_mut_ptr();
+    let mut idx = 0usize;
+    while idx < 8 {
         reg_write(QMI_DIRECT_TX, 0);
         wait_tx_empty();
-        *byte = reg_read(QMI_DIRECT_RX) as u8;
+        // SAFETY: `idx < 8` is strictly within `out: &mut [u8; 8]`.
+        unsafe { write_volatile(ptr.wrapping_add(idx), reg_read(QMI_DIRECT_RX) as u8) };
+        idx = idx.wrapping_add(1);
     }
 
     leave_direct();
-    out
+    // SAFETY: restore saved PRIMASK after direct mode is cleanly exited.
+    unsafe { asm!("msr PRIMASK, {}", in(reg) primask, options(nomem, nostack)) };
 }
 
 /// Reset PSRAM, switch it to QPI mode, and program QMI M1 for quad XIP access.
@@ -196,9 +239,15 @@ fn ram_read_device_id(direct_div: u32) -> [u8; 8] {
 #[inline(never)]
 #[unsafe(link_section = ".data.ram_func")]
 fn ram_enable_quad_m1(direct_div: u32, m1_timing: u32) {
+    let primask: u32;
+    // SAFETY: save/mask interrupts so no handler can fetch from flash during direct mode.
+    unsafe { asm!("mrs {}, PRIMASK", "cpsid i", out(reg) primask, options(nomem, nostack)) };
+
     enter_direct(direct_div);
     send_only_cmd(OP_RESET_EN);
     send_only_cmd(OP_RESET_MEM);
+    // Guarantee reset recovery >= APS6404L tRST (50 ns) before Enter Quad.
+    ram_delay_cycles(200);
     send_only_cmd(OP_ENTER_QUAD);
     leave_direct();
 
@@ -213,6 +262,8 @@ fn ram_enable_quad_m1(direct_div: u32, m1_timing: u32) {
     let _ = reg_read(QMI_M1_WCMD);
     let _ = reg_read(XIP_CTRL_REG);
     sync_barrier();
+    // SAFETY: restore saved PRIMASK after direct mode and M1 setup complete.
+    unsafe { asm!("msr PRIMASK, {}", in(reg) primask, options(nomem, nostack)) };
 }
 
 const fn clamp_u64(val: u64, lo: u64, hi: u64) -> u32 {
@@ -228,13 +279,18 @@ const fn clamp_u64(val: u64, lo: u64, hi: u64) -> u32 {
 /// Compute `QMI.M1_TIMING` for APS6404L at `sys_hz` with SCK <= `qmi_max_hz`.
 ///
 /// Datasheet limits:
-/// - `tCEM <= 8 us` -> `MAX_SELECT` in units of 64 `clk_sys` cycles (floor)
-/// - `tCPH >= 18 ns` -> `MIN_DESELECT` in `clk_sys` cycles (ceil)
-/// - `PAGEBREAK = 2` (1024-byte PSRAM page boundary)
-/// - `COOLDOWN = 1`, `SELECT_HOLD = 3`
+/// - `tCEM <= 8 us` -> `MAX_SELECT` in units of 64 `clk_sys` cycles, minus 2
+///   units (128 `clk_sys` cycles) so an in-progress cache-line access finishes
+///   before `tCEM` expires (RP2350 Datasheet §12.14.6).
+/// - `tCPH >= 18 ns` -> `MIN_DESELECT` in `clk_sys` cycles (ceil).
+/// - `RXDELAY` in half-`clk_sys` cycles (RP2350 Datasheet §12.14.3.1): 2 at
+///   nominal <= 150 MHz, scaling with `clkdiv + 1` above 150 MHz to cover pad
+///   and PSRAM output-valid round-trip delay.
+/// - `PAGEBREAK = 2` (1024-byte PSRAM page boundary).
+/// - `COOLDOWN = 1`, `SELECT_HOLD = 3`.
 const fn compute_m1_timing(sys_hz: u32, qmi_max_hz: u32) -> (u32, u32) {
     let clkdiv = clamp_u64(qmi_clkdiv(sys_hz, qmi_max_hz) as u64, 1, 255);
-    let max_select = clamp_u64((sys_hz as u64 * 8) / 64_000_000, 1, 63);
+    let max_select = clamp_u64((sys_hz as u64 * 8) / 64_000_000, 3, 63) - 2;
     let min_deselect = clamp_u64((sys_hz as u64 * 18).div_ceil(1_000_000_000), 1, 31);
     let rxdelay = if sys_hz > 150_000_000 {
         if clkdiv + 1 < 7 { clkdiv + 1 } else { 7 }
@@ -251,17 +307,37 @@ const fn compute_m1_timing(sys_hz: u32, qmi_max_hz: u32) -> (u32, u32) {
     (clkdiv, timing)
 }
 
-/// Determine PSRAM size by finding the smallest power-of-two offset (1 MiB..16 MiB)
-/// that aliases address 0 through the untranslated, uncached alias.
+/// Determine PSRAM size by verifying offset 0 is readable/writable and finding
+/// the smallest power-of-two offset (1 MiB..16 MiB) that either aliases address
+/// 0 or is not backed by RAM, via the untranslated, uncached alias. Returns 0
+/// if offset 0 fails to retain writes (e.g., QPI bus error).
 fn probe_capacity() -> u32 {
     const MARK_A: u32 = 0xa55a_3cc3;
     const MARK_B: u32 = !MARK_A;
+
+    reg_write(PSRAM_ALIAS_NOTRANS, MARK_A);
+    if reg_read(PSRAM_ALIAS_NOTRANS) != MARK_A {
+        return 0;
+    }
+    reg_write(PSRAM_ALIAS_NOTRANS, MARK_B);
+    if reg_read(PSRAM_ALIAS_NOTRANS) != MARK_B {
+        return 0;
+    }
 
     let mut stride = 1u32 << 20;
     while stride < MAX_PSRAM_BYTES {
         reg_write(PSRAM_ALIAS_NOTRANS, MARK_A);
         reg_write(PSRAM_ALIAS_NOTRANS + stride as usize, MARK_B);
-        if reg_read(PSRAM_ALIAS_NOTRANS) == MARK_B {
+        let v0 = reg_read(PSRAM_ALIAS_NOTRANS);
+        let vs = reg_read(PSRAM_ALIAS_NOTRANS + stride as usize);
+        if v0 == MARK_B {
+            reg_write(PSRAM_ALIAS_NOTRANS, 0);
+            return stride;
+        }
+        if v0 != MARK_A {
+            return 0;
+        }
+        if vs != MARK_B {
             reg_write(PSRAM_ALIAS_NOTRANS, 0);
             return stride;
         }
@@ -277,7 +353,8 @@ fn probe_capacity() -> u32 {
 pub fn psram_probe(cs: u8, sys_hz: u32) -> Option<[u8; 8]> {
     crate::pins::set_function(cs, crate::pins::FUNC_XIP_CS1);
     let direct_div = sys_hz.div_ceil(DIRECT_MAX_SCK_HZ).clamp(1, 255);
-    let id = ram_read_device_id(direct_div);
+    let mut id = [0u8; 8];
+    ram_read_device_id(direct_div, &mut id);
     if id[1] == APS_KGD_VALID {
         Some(id)
     } else {
@@ -295,6 +372,7 @@ pub fn psram_init(
     sys_hz: u32,
     qmi_max_hz: u32,
 ) -> Result<Psram, PsramError> {
+    discard_xip_cache_and_m1_writes();
     let tries = cs.as_ref().map(core::slice::from_ref).unwrap_or(candidates);
     let Some((cs, id)) = tries
         .iter()
@@ -305,10 +383,15 @@ pub fn psram_init(
     let direct_div = sys_hz.div_ceil(DIRECT_MAX_SCK_HZ).clamp(1, 255);
     let (clkdiv, timing) = compute_m1_timing(sys_hz, qmi_max_hz);
     ram_enable_quad_m1(direct_div, timing);
+    let size = probe_capacity();
+    if size == 0 {
+        crate::pins::release(cs);
+        return Err(PsramError::NotFound);
+    }
     Ok(Psram {
         cs,
         id,
-        size: probe_capacity(),
+        size,
         clkdiv,
         sck_hz: sys_hz / clkdiv,
         timing: reg_read(QMI_M1_TIMING),
@@ -321,28 +404,29 @@ pub fn psram_init(
 /// mismatch.
 pub fn psram_test(size: u32, mut progress: impl FnMut(u32)) -> Result<(), (u32, u32, u32)> {
     const STEP: u32 = 256 << 10;
+    let len = size & !3;
     let word = |off: u32, pass: u32| {
         let v = off.wrapping_mul(0x9e37_79b9) ^ off.rotate_left(16) ^ 0x5a5a_c3c3;
         if pass == 0 { v } else { !v }
     };
     for pass in 0..2 {
         let mut off = 0;
-        while off < size {
+        while off < len {
             reg_write(PSRAM_ALIAS_NOTRANS + off as usize, word(off, pass));
             off += 4;
             if off % STEP == 0 {
-                progress(pass * size + off / 2);
+                progress(pass * len + off / 2);
             }
         }
         let mut off = 0;
-        while off < size {
+        while off < len {
             let got = reg_read(PSRAM_ALIAS_NOTRANS + off as usize);
             if got != word(off, pass) {
                 return Err((off, word(off, pass), got));
             }
             off += 4;
             if off % STEP == 0 {
-                progress(pass * size + size / 2 + off / 2);
+                progress(pass * len + len / 2 + off / 2);
             }
         }
     }

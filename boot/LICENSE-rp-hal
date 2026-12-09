@@ -1,6 +1,7 @@
 memory.x here is rp-hal's rp235x-hal-examples/memory.x
-(https://github.com/rp-rs/rp-hal) with the changes it lists, licensed MIT OR
-Apache-2.0, and used here under the MIT license below.
+(https://github.com/rp-rs/rp-hal) with the changes it lists, and src/sd.rs's
+`set_baudrate`/`pl022_divs` is ported from rp-hal's rp235x-hal, both licensed
+MIT OR Apache-2.0 and used here under the MIT license below.
 
 Copyright (c) 2021-2024 The rp-rs Developers
 

@@ -1,3 +1,5 @@
+// SPDX-License-Identifier: MIT
+// Copyright (c) 2026 Josh Vanderberg
 //! The SD card for Linux (linux/drivers/rp2350/rp2350-sd.c):
 //! the card on SPI0 or SPI1, or on PIO0, on the pins the board config gives
 //! (MISO, pulled up; the chip select, a GPIO; SCK; MOSI), run by `sdcard`

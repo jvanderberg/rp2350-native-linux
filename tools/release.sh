@@ -77,16 +77,28 @@ Project source and build scripts (MIT, with Linux kernel drivers under GPL-2.0-o
   https://github.com/jvanderberg/rp2350-native-linux (tag/commit $V)
 
 1. Infineon CYW43439 Wi-Fi Firmware (embedded in nativeboot inside the UF2):
+   Copyright (c) Infineon Technologies AG / Cypress Semiconductor Corporation
+   NVRAM (nvram_rp2040.bin): Copyright Broadcom Corporation
    Redistributed under the Infineon Permissive Binary License v1.0.
 EOF
 cat boot/firmware/LICENSE-permissive-binary-license-1.0.txt >> "$R/NOTICE.txt"
+printf '\n\n' >> "$R/NOTICE.txt"
 cat >> "$R/NOTICE.txt" <<EOF
-
 2. Boot Stub Third-Party Notices (nativeboot inside the UF2):
-   nativeboot is licensed under MIT, with vreg_set_voltage from pico-sdk
-   (BSD-3-Clause), cyw43 / cyw43-pio from Embassy (MIT), and memory.x from
-   rp-hal (MIT). BSD-3-Clause notice:
+   nativeboot is licensed under MIT, with vreg_set_voltage (pico-sdk) and
+   rp235x-pac under BSD-3-Clause, cyw43 / cyw43-pio (Embassy) under MIT,
+   memory.x and sd.rs pl022_divs (rp-hal) under MIT, and statically linked
+   Rust crates (see boot/Cargo.lock at tag/commit $V) under MIT / Apache-2.0 /
+   BSD-3-Clause / Unlicense / Unicode-3.0.
+
+   --- MIT License (rp2350-native-linux) ---
 EOF
+cat LICENSE >> "$R/NOTICE.txt"
+printf '\n   --- MIT License (Embassy cyw43 / cyw43-pio) ---\n' >> "$R/NOTICE.txt"
+cat boot/LICENSE-cyw43-pio >> "$R/NOTICE.txt"
+printf '\n   --- MIT License (rp-hal) ---\n' >> "$R/NOTICE.txt"
+cat boot/LICENSE-rp-hal >> "$R/NOTICE.txt"
+printf '\n   --- BSD-3-Clause License (pico-sdk / rp235x-pac) ---\n' >> "$R/NOTICE.txt"
 cat boot/LICENSE-BSD-3-Clause >> "$R/NOTICE.txt"
 cat >> "$R/NOTICE.txt" <<EOF
 
