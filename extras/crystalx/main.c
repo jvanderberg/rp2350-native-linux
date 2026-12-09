@@ -202,8 +202,8 @@ int main(int argc, char **argv)
             bind_addr, port, g_asset_dir, g_shell);
 
     while (!g_stop) {
-        struct pollfd pfds[1 + MAX_HTTP + MAX_WS * (1 + 2 * MAX_TERMS + MAX_X11)];
-        struct fd_tag tags[1 + MAX_HTTP + MAX_WS * (1 + 2 * MAX_TERMS + MAX_X11)];
+        static struct pollfd pfds[1 + MAX_HTTP + MAX_WS * (1 + 2 * MAX_TERMS + MAX_X11)];
+        static struct fd_tag tags[1 + MAX_HTTP + MAX_WS * (1 + 2 * MAX_TERMS + MAX_X11)];
         nfds_t nfds = 0, k;
         int rc;
 
