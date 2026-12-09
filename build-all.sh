@@ -23,15 +23,19 @@ step "1/6 native rootfs (Buildroot)"
 step "2/6 ATRANS toolchain, programs, tree"
 atrans/run-build.sh all
 step "3/6 tcc"
-scratch_patch=tcc/patches/0019-armv7m-spill-link-text-to-scratch.patch
+if command -v sha256sum >/dev/null 2>&1; then
+  tcc_sum=$(sha256sum tcc/patches/*.patch | sha256sum | awk '{print $1}')
+else
+  tcc_sum=$(shasum -a 256 tcc/patches/*.patch | shasum -a 256 | awk '{print $1}')
+fi
 if [ ! -d tcc/tinycc ]; then
   tcc/apply-patches.sh
-elif ! patch -Rs -f --dry-run -d tcc/tinycc -p1 < "$scratch_patch" >/dev/null 2>&1; then
-  if ! patch -s -f --dry-run -d tcc/tinycc -p1 < "$scratch_patch" >/dev/null 2>&1; then
-    echo "The TinyCC tree differs from the bundled patches. Move tcc/tinycc aside and rebuild." >&2
-    exit 1
-  fi
-  patch -f -d tcc/tinycc -p1 < "$scratch_patch"
+  printf '%s\n' "$tcc_sum" > tcc/tinycc/.patches.sum
+elif [ "$(cat tcc/tinycc/.patches.sum 2>/dev/null || true)" != "$tcc_sum" ]; then
+  echo "TinyCC patches changed; re-applying cleanly into tcc/tinycc..." >&2
+  rm -rf tcc/tinycc
+  tcc/apply-patches.sh
+  printf '%s\n' "$tcc_sum" > tcc/tinycc/.patches.sum
 fi
 tcc/run-host.sh sh /native/tcc/import-sysroot.sh /native/out/atrans-sysroot.tar.gz
 tcc/run-host.sh sh /native/tcc/host-build.sh

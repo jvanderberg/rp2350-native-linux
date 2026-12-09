@@ -305,9 +305,10 @@ The kernel's own figures count the ATRANS pool and swap, so `free`, `top`,
   `getrusage()`'s `ru_maxrss` and the OOM killer read them:
   - **An ATRANS process:** its block is `RssAnon`, its shared text
     `RssFile`, and what swap holds of it `VmSwap` (`set_block()` in
-    `rp2350-atrans.c`, and the swap code). Swapped out, it has `RssAnon` 0,
-    so its RSS is its text, which stays resident; its VSZ is still its
-    block's size plus its text.
+    `rp2350-atrans.c`, and the swap code). Swapped out, it has `RssAnon` 0;
+    its shared text stays resident while another user is in RAM and is
+    evicted once every user of that binary is swapped out (reloaded from
+    the executable on swap-in); its VSZ is still its block's size plus its text.
   - **An FDPIC process:** each of its mappings whose pages are RAM, while it
     is mapped: a private writable one as `RssAnon`, a read-only or shared
     file mapping as `RssFile` (`mm/nommu.c`, patched). Text run in place

@@ -28,7 +28,7 @@ an idle process to SD and restore it to a different spot in RAM.
 - **Applications with source.** The optional SD card bundle includes a file
   manager, an X terminal, a web server, a small X11 web browser (`xweb`),
   `zip` and `unzip`, games including Wolfenstein 3D and Doom, and MMBasic, the
-  PicoMite's BASIC, with graphics in an X window.
+  PicoMite's BASIC, with graphics on the HDMI display or in an X window.
   [Extras catalogue](extras/README.md)
 
 ### Rust on the board
@@ -41,7 +41,7 @@ built from `tinyrust-board/`, its port to this Linux: the system calls, the
 allocator, the link and the target, `thumbv7em-atrans-linux-musleabi`.
 `tinyrust-board/pack-board.sh` packs it with its libraries for
 `/mnt/sd/extras/` on the SD card.
-[Supported Rust](tinyrust/README.md) · [Board build and install](tinyrust-board/README.md)
+[Supported Rust](https://github.com/jvanderberg/tinyrust#readme) · [Board build and install](tinyrust-board/README.md)
 
 ## Hardware
 
@@ -58,7 +58,7 @@ at once. [Boards](docs/boot-and-io.md#boards)
 | Wi-Fi | CYW43439 (RM2) on PIO0. Defaults follow the Pico 2 W wiring, with WL_ON on GP23, data/IRQ on GP24, CS on GP25 and clock on GP29. |
 | microSD | SPI0 or SPI1. The default is SPI1 with MISO on GP8, CS on GP9, SCK on GP10 and MOSI on GP11. |
 | USB | Connection to a host for flashing and the serial console, or (optional) USB keyboards for the HDMI display |
-| HDMI (optional; keyboards untested) | A DVI/HDMI connector on GP12–19, as on the DVI Sock: a text console with USB keyboards. [HDMI display and USB keyboards](docs/display.md) |
+| HDMI (optional) | A DVI/HDMI connector on GP12–19, as on the DVI Sock: 256-colour terminal, framebuffer graphics, on-board X11 (`crystalx`), and USB keyboards/mice. [HDMI display and USB keyboards](docs/display.md) |
 
 Core 1 owns the configured peripheral pins, PIO0 and the SD card’s SPI
 controller (or, for SD pins off the SPI order, a PIO0 state machine). The remaining pins are available to Linux. [Board setup and I/O](docs/boot-and-io.md)
@@ -95,8 +95,8 @@ partition and the saved board settings. To revisit setup, run
 ### Connect and compile
 
 From the console, put your SSH public key in `/root/.ssh/authorized_keys`.
-Dropbear keeps its host keys in `/home/dropbear`. It accepts public keys,
-and root's password once setup has one. Connect from your host with
+Dropbear keeps its host keys in `/home/dropbear` and is built for public-key
+logins only (`atrans/dropbear-localoptions.h`). Connect from your host with
 `ssh root@rp2350.local`. If your host lacks mDNS, use the DHCP address
 shown by `ip addr show eth0` on the console. Telnet on port 23 also gives
 a root login, without encryption: it asks for root's password, and with
@@ -213,10 +213,11 @@ the static link. The Vim extra sets this variable for its own build.
 The project's own code is MIT ([LICENSE](LICENSE)), with these exceptions:
 
 - **`linux/`** is GPL-2.0-only, as Linux is: the drivers, the machine, and
-  what `linux/apply.sh` adds to or changes in the kernel. The uapi header
-  that user space includes (`linux/drivers/rp2350/rp2350-pio.h`) is
+  what `linux/apply.sh` adds to or changes in the kernel. The uapi headers
+  that user space includes (`linux/drivers/rp2350/rp2350-pio.h` and
+  `linux/drivers/rp2350/rp2350-sound.h`) are
   `GPL-2.0-only WITH Linux-syscall-note`, so MIT programs such as libpio can
-  include it. See [linux/COPYING](linux/COPYING). Each file's SPDX line
+  include them. See [linux/COPYING](linux/COPYING). Each file's SPDX line
   says which applies.
 - **Code, data and firmware from other projects** keep their own licenses.
   Each file says where it came from, with its copyright and an SPDX line,
@@ -240,9 +241,14 @@ The project's own code is MIT ([LICENSE](LICENSE)), with these exceptions:
   - `br-external/package/libpio` and `micropython-machine`: pico-sdk,
     pico-examples and MicroPython parts (their `LICENSE*` files).
   - `extras/`: Wolf4SDL (GPL-2.0) in `wolf3d/`, doomgeneric (GPL-2.0) in
-    `doom/`, and the pico-examples'
+    `doom/`, Vim (Vim license / LGPL-2.1-or-later `xdiff`) in `vim/`,
+    LZ4 (BSD-2-Clause) in `lib/lz4.{c,h}`, vendored `jpeg-decoder`
+    (MIT/Apache-2.0) in `xweb/vendor/`, and the pico-examples'
     `ws2812.pio` ([extras/README.md](extras/README.md), "Licenses").
-  - `mmbasic-anywhere/`: a submodule, MMBasic Anywhere, under the terms in
-    its `core/mmbasic/Version.h`; the extras bundle carries its build.
-  - `tcc/patches`: changes to TinyCC (LGPL-2.1-or-later), which is
-    downloaded at build time.
+  - `fonts/`: subsetted DejaVu TrueType fonts ([fonts/LICENSE](fonts/LICENSE)).
+  - `mmbasic-anywhere/`, `crystalx/`, `tinyrust/`: git submodules, each under
+    its own repository's license (MMBasic Anywhere's terms are in its
+    `core/mmbasic/Version.h`).
+  - `patches/`, `atrans/patches/`, `tcc/patches/`: patches against upstream
+    BusyBox (GPL-2.0), uClibc-ng (LGPL-2.1), binutils/GCC (GPL-3.0), musl
+    (MIT), and TinyCC (LGPL-2.1-or-later), downloaded at build time.

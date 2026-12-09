@@ -61,8 +61,8 @@ jobs:
         include:
           # The stub, for thumbv8m.main-none-eabihf (its .cargo/config.toml),
           # also without core1-sram (load.sh's STUB_CARGO_FLAGS), then
-          # sdcard, glass, usbhost and rootpw with their unit tests, which run on
-          # the host.
+          # sdcard, glass, usbhost, rootpw and synth with their unit tests,
+          # which run on the host.
           - name: boot
             os: ubuntu-24.04
             dir: boot
@@ -149,3 +149,40 @@ jobs:
 
       - name: cargo clippy
         run: ${{ matrix.run }}
+
+  test:
+    name: host unit tests
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust (rust-toolchain.toml)
+        run: |
+          rustup toolchain install
+          echo "HOST=$(rustc -vV | sed -n 's/^host: //p')" >> "$GITHUB_ENV"
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: |
+            boot
+            xserver
+            extras/xweb
+          key: host-tests
+
+      - name: boot host crates
+        working-directory: boot
+        run: cargo test --locked -p sdcard -p glass -p usbhost -p rootpw -p synth --target "$HOST"
+
+      - name: xserver host tests
+        working-directory: xserver
+        run: cargo test --locked
+
+      - name: xweb host tests
+        working-directory: extras/xweb
+        run: cargo test --locked
+
+      - name: libpio ASan+UBSan tests
+        run: make -C br-external/package/libpio/test test
+
+      - name: micropython-machine tests
+        run: python3 -m unittest discover -s br-external/package/micropython-machine/test

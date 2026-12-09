@@ -18,7 +18,8 @@
 # 0x10200000-0x103F7FFF holds the xip romfs.
 set -euo pipefail
 cd "$(dirname "$0")"
-P=${PROBE_RS:-$HOME/git/toolchains/probe-rs-master/bin/probe-rs}
+P=${PROBE_RS:-$(command -v probe-rs || echo "$HOME/git/toolchains/probe-rs-master/bin/probe-rs")}
+command -v picotool >/dev/null 2>&1 || { echo "load.sh: picotool not found; install picotool" >&2; exit 1; }
 STUB_DIR=boot
 STUB=$STUB_DIR/target/thumbv8m.main-none-eabihf/release/nativeboot
 KERNEL_ADDR=0x10D80000
@@ -31,7 +32,7 @@ XIP_MAX=0x1F8000
 stub_only=0; [ "${1:-}" = --stub-only ] && stub_only=1
 
 # STUB_CARGO_FLAGS: e.g. --no-default-features (core 1 code in flash)
-(cd "$STUB_DIR" && cargo build --release -q ${STUB_CARGO_FLAGS:-})
+(cd "$STUB_DIR" && cargo build --locked --release -q ${STUB_CARGO_FLAGS:-})
 if [ $stub_only = 0 ]; then
   for f in out/xipImage out/rp2350.dtb; do [ -s $f ] || { echo "load.sh: $f missing; run ./run-build.sh" >&2; exit 1; }; done
   k=$(wc -c < out/xipImage | tr -d ' ')
@@ -47,8 +48,13 @@ if [ $stub_only = 0 ]; then
 fi
 
 in_bootsel() {
-  local o; o=$(picotool info 2>&1) && return 0
-  case $o in *"No accessible RP-series devices in BOOTSEL mode"*) return 1;; *) return 0;; esac
+  local o rc=0
+  o=$(picotool info 2>&1) || rc=$?
+  [ "$rc" -eq 0 ] && return 0
+  case $o in
+    *"No accessible RP-series devices in BOOTSEL mode"*) return 1 ;;
+    *) echo "load.sh: picotool info failed: $o" >&2; return 1 ;;
+  esac
 }
 wait_bootsel() { for _ in $(seq 1 "$1"); do in_bootsel && return 0; sleep 1; done; return 1; }
 check_console_free() {
