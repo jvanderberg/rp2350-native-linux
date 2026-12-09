@@ -1027,33 +1027,62 @@ bool atrans_may_move(struct mm_struct *mm, struct atrans_text *t)
  * buffer. Uncached loads and stores alternating word by word cost the QMI
  * a new command each (9.5 MB/s, docs/qmi-atrans.md); a chunk read in one
  * sequential run and written out in another lets COOLDOWN keep each run in
- * one burst (up to PAGEBREAK, 1 KiB: bigger chunks gain nothing). The
- * buffer is kernel RAM, so cached, but small enough to stay in the cache
- * while a copy runs: after the first chunk, going through it moves nothing
- * over the QMI between the runs. Every switch empties the cache, so a copy
- * starts with the buffer cold (a line fill per 8 bytes of it, then as much
- * written back): 1 KiB keeps that from showing in a small fork.
+ * one burst (up to PAGEBREAK, 1 KiB: bigger chunks gain nothing). With
+ * CONFIG_RP2350_HOT_TEXT, the bounce buffer lives in .sram.bss (zero XIP
+ * cache fills, zero cache pollution, and zero dirty writebacks on the next
+ * switch) and the copy loop itself runs from .sram.text using 32-byte
+ * ldmia/stmia bursts to eliminate per-chunk memcpy call overhead.
  * One buffer: the callers don't sleep (UP, not preemptible) and no
  * interrupt handler copies blocks.
  */
 #define BOUNCE		1024
+#ifdef CONFIG_RP2350_HOT_TEXT
+#define ATRANS_SRAM_TEXT	__section(".sram.text") noinline
+static u8 bounce[BOUNCE] __section(".sram.bss") __aligned(32);
+#else
+#define ATRANS_SRAM_TEXT
 static u8 bounce[BOUNCE] __aligned(32);
+#endif
+
+static __always_inline void psram_chunk_copy(void *dst, const void *src, unsigned long c)
+{
+#ifdef CONFIG_CPU_V7M
+	if (likely(c && (((unsigned long)dst | (unsigned long)src | c) & 31) == 0)) {
+		void *d = dst;
+		const void *s = src;
+		unsigned long rem = c;
+
+		asm volatile (
+			"1:\n\t"
+			"ldmia %0!, {r3, r4, r5, r6, r8, r9, r10, ip}\n\t"
+			"stmia %1!, {r3, r4, r5, r6, r8, r9, r10, ip}\n\t"
+			"subs  %2, %2, #32\n\t"
+			"bne   1b\n\t"
+			: "+r" (s), "+r" (d), "+r" (rem)
+			:
+			: "r3", "r4", "r5", "r6", "r8", "r9", "r10", "ip", "cc", "memory"
+		);
+		return;
+	}
+#endif
+	memcpy(dst, src, c);
+}
 
 /* forward: dst below src, or apart */
-static void psram_copy(void *dst, const void *src, unsigned long n)
+static void ATRANS_SRAM_TEXT psram_copy(void *dst, const void *src, unsigned long n)
 {
 	unsigned long c;
 
 	for (; n; n -= c, dst += c, src += c) {
 		c = min(n, BOUNCE);
-		memcpy(bounce, src, c);
-		memcpy(dst, bounce, c);
+		psram_chunk_copy(bounce, src, c);
+		psram_chunk_copy(dst, bounce, c);
 	}
 }
 
 /* any overlap: a chunk is all read before any of it is written, so a move
  * up goes from the end */
-static void psram_move(void *dst, const void *src, unsigned long n)
+static void ATRANS_SRAM_TEXT psram_move(void *dst, const void *src, unsigned long n)
 {
 	unsigned long c;
 
@@ -1064,8 +1093,8 @@ static void psram_move(void *dst, const void *src, unsigned long n)
 	while (n) {
 		c = min(n, BOUNCE);
 		n -= c;
-		memcpy(bounce, src + n, c);
-		memcpy(dst + n, bounce, c);
+		psram_chunk_copy(bounce, src + n, c);
+		psram_chunk_copy(dst + n, bounce, c);
 	}
 }
 
