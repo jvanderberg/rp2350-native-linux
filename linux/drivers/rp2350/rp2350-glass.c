@@ -1105,18 +1105,14 @@ late:
 }
 
 /* a framebuffer row's bytes: 640 or 320 pixels of 2, 4 or 8 bits */
-static u32 glass_stride(void)
+static u32 glass_stride_for(u32 fmt)
 {
-	u32 fmt = glass_rd(RP_GLASS_FB_FORMAT_OFF);
-
 	return (fmt & 0xff00 ? 320 : 640) * (fmt & 0xff) / 8;
 }
 
 /* a framebuffer's rows: 480, or 320 wide 200 (240 with bit 9) */
-static u32 glass_rows(void)
+static u32 glass_rows_for(u32 fmt)
 {
-	u32 fmt = glass_rd(RP_GLASS_FB_FORMAT_OFF);
-
 	return !(fmt & 0xff00) ? 480 : fmt & 0x200 ? 240 : 200;
 }
 
@@ -1124,12 +1120,10 @@ static u32 glass_rows(void)
  * RP_GLASS_CHASE: the copy (DMA_CH armed, the stream set up, its count
  * 0) given core 1, which feeds the stream rows behind its reads.
  */
-static void chase_arm(u32 off, u32 len)
+static void chase_arm(u32 off, u32 len, u32 stride)
 {
-	u32 stride = glass_stride();
-
 	glass_wr(RP_GLASS_COPY_STATUS_OFF, COPY_IDLE);
-	wmb();
+	dsb(sy);
 	glass_wr(RP_GLASS_COPY_OFF, off / stride | (off + len) / stride << 16);
 }
 
@@ -1149,18 +1143,19 @@ static void chase_drop(void)
  * written) from the next picture's end, or given core 1 (chase), watched.
  * present_lock held.
  */
-static long glass_present_vbl(u32 off, u32 len, ktime_t t0, bool chase)
+static long glass_present_vbl(u32 off, u32 len, u32 stride, ktime_t t0, bool chase)
 {
 	u32 size = glass_rd(RP_GLASS_SIZE_OFF), h = size >> 16;
-	u32 depth = glass_rd(RP_GLASS_FB_FORMAT_OFF) & 0xff;
 	struct vbl *v = &vbl;
 	u32 us, kbps;
 	long rc = 0;
 
+	if (!stride)
+		return -EINVAL;
 	v->list = (u32)g.phys + GLASS_LIST_OFF;
 	v->fp = 3 + (h > 480);		/* list::FIRST_ACTIVE, then a top border */
 	v->nb = 480 / FB_BLOCK_LINES;
-	v->stride = 640 * depth / 8;
+	v->stride = stride;
 	v->fb = (u32)g.phys + RP_GLASS_FB;
 	v->d0 = v->fb + off;
 	v->d1 = v->d0 + len;
@@ -1178,7 +1173,7 @@ static long glass_present_vbl(u32 off, u32 len, ktime_t t0, bool chase)
 		v->start_idx = vbl_idx();
 		v->prev_written = v->d0;
 		v->prev_idx = v->fp - 1;
-		chase_arm(off, len);
+		chase_arm(off, len, stride);
 	}
 	hrtimer_start(&v->t, ns_to_ktime(VBL_SAMPLE_NS), HRTIMER_MODE_REL);
 	if (!wait_for_completion_timeout(&v->done, msecs_to_jiffies(100))) {
@@ -1245,30 +1240,39 @@ static long glass_present(struct rp_glass_present __user *up, bool chase)
 		return -EINVAL;
 	if (glass_rd(RP_GLASS_OWNER_OFF) != RP_GLASS_OWNER_FB)
 		return -EBUSY;
-	if (chase) {
-		u32 stride = glass_stride();
+	if (chase && !(glass_rd(RP_GLASS_FEATURES_OFF) & RP_GLASS_FEATURE_COPY))
+		return -EOPNOTSUPP;
+	/* Keep swap-in and pool lowering outside present_lock so we never invert
+	 * present_lock against JFFS2/flash locks (rp2350_glass_copies_hold takes
+	 * present_lock under rpfl_lock / JFFS2 semaphores). */
+	{
+		int tries;
 
-		/* whole rows of the framebuffer shown (the first) */
-		if (!(glass_rd(RP_GLASS_FEATURES_OFF) & RP_GLASS_FEATURE_COPY))
-			return -EOPNOTSUPP;
-		if (!stride || p.off % stride || p.len % stride || glass_rd(RP_GLASS_SHOWN_AT_OFF) ||
-		    p.off + p.len > stride * glass_rows())
-			return -EINVAL;
+		for (tries = 0; tries < 2; tries++) {
+			if (!mm->context.atrans_kva)
+				rp2350_atrans_swap_self(ATRANS_SWIN_UACCESS);
+			if (mm->context.atrans_kva && !block_direct(mm->context.atrans_kva))
+				atrans_pool_lower(mm);
+			if (mutex_lock_interruptible(&present_lock))
+				return -EINTR;
+			if (glass_rd(RP_GLASS_OWNER_OFF) != RP_GLASS_OWNER_FB) {
+				mutex_unlock(&present_lock);
+				return -EBUSY;
+			}
+			if (mmap_read_lock_killable(mm)) {
+				mutex_unlock(&present_lock);
+				return -EINTR;
+			}
+			if (mm->context.atrans_kva && block_direct(mm->context.atrans_kva))
+				break;
+			if (tries == 0) {
+				mmap_read_unlock(mm);
+				mutex_unlock(&present_lock);
+				continue;
+			}
+			break;
+		}
 	}
-	/* the stream reaches only the kernel's RAM (see above): a block in
-	 * the high pool is moved there first, once (it stays unless it is
-	 * swapped out or outgrows its room) */
-	if (!block_direct(mm->context.atrans_kva))
-		atrans_pool_lower(mm);
-	if (mutex_lock_interruptible(&present_lock))
-		return -EINTR;
-	if (mmap_read_lock_killable(mm)) {
-		mutex_unlock(&present_lock);
-		return -EINTR;
-	}
-	/* swapped out while it waited for the locks: back in (swap-out
-	 * can't take it again while the mmap lock is held) */
-	rp2350_atrans_swap_self(ATRANS_SWIN_LOCKED);
 	kva = mm->context.atrans_kva;
 	size = mm->context.atrans_size;
 	if (!kva || p.src < ATRANS_WINDOW + ATRANS_TPSIZE || p.src - ATRANS_WINDOW >= size ||
@@ -1282,74 +1286,91 @@ static long glass_present(struct rp_glass_present __user *up, bool chase)
 		rc = -ENOMEM;
 		goto out;
 	}
-	t0 = ktime_get();
-	/* watched (the checks know 640x480 only) */
-	vblank = !(glass_rd(RP_GLASS_FB_FORMAT_OFF) & 0xff00) && (chase ? vbl_check : present_vblank);
-	if (vblank || chase)
-		goto arm;
-	/* as the next frame starts: the copy, faster than the scan, keeps
-	 * ahead of it down the screen */
-	frames = glass_rd(RP_GLASS_FRAMES_OFF);
-	end = jiffies + msecs_to_jiffies(40);
-	while (glass_rd(RP_GLASS_FRAMES_OFF) == frames && time_before(jiffies, end))
-		usleep_range(200, 400);
-	t1 = ktime_get();
-	present_wait_us = ktime_us_delta(t1, t0);
-arm:
-	/* what the caller drew, out of the cache (if its block is the one
-	 * ATRANS4 shows; else switching away cleaned it) */
-	local_irq_save(flags);
-	if (loaded == kva)
-		xip_flush_all();
-	local_irq_restore(flags);
-	/* no stream left running, its FIFO empty */
-	writel(0, XIP_STREAM_CTR);
-	while (!(readl(XIP_STAT) & XIP_STAT_FIFO_EMPTY))
-		readl(XIP_STREAM_FIFO);
-	src = (u32)(kva + (p.src - ATRANS_WINDOW)) + XIP_NOCACHE;
-	writel(src, XIP_STREAM_ADDR);
-	writel(XIP_AUX_STREAM, GLASS_DMA + GLASS_DMA_READ);
-	writel((u32)g.phys + RP_GLASS_FB + p.off, GLASS_DMA + GLASS_DMA_WRITE);
-	writel(p.len / 4, GLASS_DMA + GLASS_DMA_COUNT);
-	writel(BIT(0) |				/* EN */
-	       2 << 2 |				/* words */
-	       BIT(6) |				/* INCR_WRITE (the FIFO stays put) */
-	       GLASS_DMA_CH << 13 |		/* CHAIN_TO itself: no chain */
-	       DREQ_XIP_STREAM << 17 |		/* paced by the FIFO */
-	       BIT(23),				/* IRQ_QUIET */
-	       GLASS_DMA + GLASS_DMA_CTRL);
-	t1 = ktime_get();
-	if (vblank) {
-		/* XIP_STREAM_CTR written by vbl_tick, or core 1 (chase) */
-		rc = glass_present_vbl(p.off, p.len, t0, chase);
-		t1 = vbl.t_start;
-	} else if (chase) {
-		chase_arm(p.off, p.len);
-	} else {
-		writel(p.len / 4, XIP_STREAM_CTR);	/* go */
-	}
-	end = jiffies + msecs_to_jiffies(100);
-	/* done: all written, and (chase) core 1 done with it, so that a next
-	 * copy finds it idle */
-	while (readl(GLASS_DMA + GLASS_DMA_CTRL) & GLASS_DMA_BUSY ||
-	       (chase && !rc && glass_rd(RP_GLASS_COPY_OFF))) {
-		if (rc || time_after(jiffies, end)) {
-			if (chase)
-				chase_drop();
-			writel(0, XIP_STREAM_CTR);
-			/* RP2350-E5: disabled before the abort */
-			writel(0, GLASS_DMA + GLASS_DMA_CTRL);
-			writel(BIT(GLASS_DMA_CH), GLASS_DMA_ABORT);
-			while (readl(GLASS_DMA_ABORT) & BIT(GLASS_DMA_CH))
-				cpu_relax();
-			while (!(readl(XIP_STAT) & XIP_STAT_FIFO_EMPTY))
-				readl(XIP_STREAM_FIFO);
-			rc = -ETIMEDOUT;
-			break;
+	/* Snapshot format geometry after locking so user writes to the mmap'd
+	 * glass header cannot cause a divide-by-zero in chase_arm/vbl_tick. */
+	{
+		u32 fmt = glass_rd(RP_GLASS_FB_FORMAT_OFF);
+		u32 stride = glass_stride_for(fmt);
+		u32 rows = glass_rows_for(fmt);
+
+		if (chase && (!stride || p.off % stride || p.len % stride ||
+			      glass_rd(RP_GLASS_SHOWN_AT_OFF) ||
+			      p.off + p.len > stride * rows)) {
+			rc = -EINVAL;
+			goto out;
 		}
-		usleep_range(100, 200);
+		t0 = ktime_get();
+		/* watched (the checks know 640x480 only, needs valid stride) */
+		vblank = !(fmt & 0xff00) && stride && (chase ? vbl_check : present_vblank);
+		if (!vblank && !chase) {
+			/* as the next frame starts: the copy, faster than the scan, keeps
+			 * ahead of it down the screen */
+			frames = glass_rd(RP_GLASS_FRAMES_OFF);
+			end = jiffies + msecs_to_jiffies(40);
+			while (glass_rd(RP_GLASS_FRAMES_OFF) == frames && time_before(jiffies, end))
+				usleep_range(200, 400);
+			t1 = ktime_get();
+			present_wait_us = ktime_us_delta(t1, t0);
+		}
+		/* what the caller drew, out of the cache (if its block is the one
+		 * ATRANS4 shows; else switching away cleaned it) */
+		local_irq_save(flags);
+		if (loaded == kva)
+			xip_flush_all();
+		local_irq_restore(flags);
+		/* no stream left running, its FIFO empty */
+		writel(0, XIP_STREAM_CTR);
+		while (!(readl(XIP_STAT) & XIP_STAT_FIFO_EMPTY))
+			readl(XIP_STREAM_FIFO);
+		src = (u32)(kva + (p.src - ATRANS_WINDOW)) + XIP_NOCACHE;
+		writel(src, XIP_STREAM_ADDR);
+		writel(XIP_AUX_STREAM, GLASS_DMA + GLASS_DMA_READ);
+		writel((u32)g.phys + RP_GLASS_FB + p.off, GLASS_DMA + GLASS_DMA_WRITE);
+		writel(p.len / 4, GLASS_DMA + GLASS_DMA_COUNT);
+		dsb(sy);
+		writel(BIT(0) |				/* EN */
+		       2 << 2 |				/* words */
+		       BIT(6) |				/* INCR_WRITE (the FIFO stays put) */
+		       GLASS_DMA_CH << 13 |		/* CHAIN_TO itself: no chain */
+		       DREQ_XIP_STREAM << 17 |		/* paced by the FIFO */
+		       BIT(23),				/* IRQ_QUIET */
+		       GLASS_DMA + GLASS_DMA_CTRL);
+		t1 = ktime_get();
+		if (vblank) {
+			/* XIP_STREAM_CTR written by vbl_tick, or core 1 (chase) */
+			vbl.t_start = t1;
+			rc = glass_present_vbl(p.off, p.len, stride, t0, chase);
+			t1 = vbl.t_start;
+		} else if (chase) {
+			chase_arm(p.off, p.len, stride);
+		} else {
+			writel(p.len / 4, XIP_STREAM_CTR);	/* go */
+		}
+		end = jiffies + msecs_to_jiffies(100);
+		/* done: all written, and (chase) core 1 done with it, so that a next
+		 * copy finds it idle; on error (rc != 0), always tear down */
+		while (rc || (readl(GLASS_DMA + GLASS_DMA_CTRL) & GLASS_DMA_BUSY) ||
+		       (chase && glass_rd(RP_GLASS_COPY_OFF))) {
+			if (rc || time_after(jiffies, end)) {
+				if (chase)
+					chase_drop();
+				writel(0, XIP_STREAM_CTR);
+				/* RP2350-E5: disabled before the abort, preserving
+				 * CHAIN_TO = self so no beat chains to ch 0 */
+				writel(GLASS_DMA_CH << 13, GLASS_DMA + GLASS_DMA_CTRL);
+				writel(BIT(GLASS_DMA_CH), GLASS_DMA_ABORT);
+				while (readl(GLASS_DMA_ABORT) & BIT(GLASS_DMA_CH))
+					cpu_relax();
+				while (!(readl(XIP_STAT) & XIP_STAT_FIFO_EMPTY))
+					readl(XIP_STREAM_FIFO);
+				if (!rc)
+					rc = -ETIMEDOUT;
+				break;
+			}
+			usleep_range(100, 200);
+		}
+		present_us = ktime_us_delta(ktime_get(), t1);
 	}
-	present_us = ktime_us_delta(ktime_get(), t1);
 out:
 	mmap_read_unlock(mm);
 	mutex_unlock(&present_lock);

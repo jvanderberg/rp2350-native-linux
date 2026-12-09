@@ -499,6 +499,7 @@ fn pio_nmi(m: &'static Mode, target: usize, dbg: &mut [u32; 10], list_addr: u32)
         out.put(pio::HALT);
     }
     st.pos = out.pos;
+    core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
     if !st.y_on {
         y_start();
         st.y_on = true;
@@ -746,7 +747,7 @@ fn copy_step(m: &'static Mode, f: Format, target: usize, k: Option<usize>) {
         BASE + area::COPY_STATUS_OFF,
         c.state | frame << 8 | read << 16,
     );
-    if limit > c.next && rd(XIP_STREAM_CTR) == 0 {
+    if limit > c.next && rd(XIP_STREAM_CTR) == 0 && !crate::io::park_requested() {
         wr(XIP_STREAM_CTR, (limit - c.next) * (f.stride() / 4) as u32);
         c.next = limit;
     }

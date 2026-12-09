@@ -1199,11 +1199,29 @@ fn parse_pins<const N: usize>(text: &[u8]) -> Option<[u8; N]> {
 
 #[inline(never)]
 fn finish_edit(st: &mut State) {
-    let Some(e) = st.edit.take() else { return };
-    if e.row == Row::RootPw {
-        root_password(st, e);
+    if st.edit.as_ref().is_some_and(|e| e.row == Row::RootPw) {
+        root_password(st);
         return;
     }
+    if st.edit.as_ref().is_some_and(|e| e.row == Row::Pass) {
+        if let Some(e) = st.edit.as_ref() {
+            if e.len != 0 && !(8..=63).contains(&e.len) {
+                clear_edit(&mut st.edit);
+                status(
+                    st,
+                    format_args!("A WPA passphrase is 8 to 63 characters (or none)."),
+                );
+                return;
+            }
+            st.cfg.pass = [0; 64];
+            st.cfg.pass[..e.len].copy_from_slice(&e.buf[..e.len]);
+            st.cfg.pass_len = e.len as u8;
+        }
+        clear_edit(&mut st.edit);
+        status(st, format_args!(""));
+        return;
+    }
+    let Some(e) = st.edit.take() else { return };
     let text = &e.buf[..e.len];
     let num = || -> Option<u8> {
         let s = core::str::from_utf8(text).ok()?.trim();
@@ -1239,18 +1257,7 @@ fn finish_edit(st: &mut State) {
             c.ssid[..e.len].copy_from_slice(text);
             c.ssid_len = e.len as u8;
         }
-        Row::Pass => {
-            if e.len != 0 && !(8..=63).contains(&e.len) {
-                status(
-                    st,
-                    format_args!("A WPA passphrase is 8 to 63 characters (or none)."),
-                );
-                return;
-            }
-            c.pass = [0; 64];
-            c.pass[..e.len].copy_from_slice(text);
-            c.pass_len = e.len as u8;
-        }
+        Row::Pass => unreachable!(),
         Row::Wifi(i) => {
             let Some(p) = num().filter(|&p| pins::exists(p)) else {
                 status(
@@ -1331,31 +1338,56 @@ fn finish_edit(st: &mut State) {
     status(st, format_args!(""));
 }
 
+/// Wipe an `Edit` buffer in place before clearing its `Option` so no copy of
+/// secret bytes remains behind in `State` or on the stack.
+fn clear_edit(slot: &mut Option<Edit>) {
+    if let Some(e) = slot.as_mut() {
+        wipe(&mut e.buf);
+        e.len = 0;
+    }
+    *slot = None;
+}
+
 /// The root password typed: the first time, ask for it again; the second,
 /// if the two match, keep its hash. Empty the first time: no password.
 #[inline(never)]
-fn root_password(st: &mut State, mut e: Edit) {
-    let first = st.pw_first.take();
-    if e.len == 0 && first.is_none() {
-        st.cfg.root = [0; rootpw::HASH_LEN];
-        status(
-            st,
-            format_args!("No root password: root logs in without one. Not saved yet."),
-        );
-        return;
-    }
-    let Some(mut f) = first else {
-        st.pw_first = Some(e);
-        st.edit = Some(Edit {
+fn root_password(st: &mut State) {
+    let e_len = match st.edit.as_ref() {
+        Some(e) => e.len,
+        None => return,
+    };
+    if st.pw_first.is_none() {
+        if e_len == 0 {
+            clear_edit(&mut st.edit);
+            st.cfg.root = [0; rootpw::HASH_LEN];
+            status(
+                st,
+                format_args!("No root password: root logs in without one. Not saved yet."),
+            );
+            return;
+        }
+        st.pw_first = Some(Edit {
             row: Row::RootPw,
             buf: [0; 64],
-            len: 0,
+            len: e_len,
         });
+        if let (Some(f), Some(e)) = (st.pw_first.as_mut(), st.edit.as_mut()) {
+            f.buf[..e_len].copy_from_slice(&e.buf[..e_len]);
+            wipe(&mut e.buf);
+            e.len = 0;
+        }
         status(st, format_args!("Once more, to check it, then Enter."));
         return;
+    }
+    let matched = match (st.pw_first.as_ref(), st.edit.as_ref()) {
+        (Some(f), Some(e)) => f.buf[..f.len] == e.buf[..e.len],
+        _ => false,
     };
-    if f.buf[..f.len] == e.buf[..e.len] {
-        st.cfg.root = rootpw::hash(&e.buf[..e.len], &salt(st.noise));
+    if matched {
+        let s = salt(st.noise);
+        if let Some(e) = st.edit.as_ref() {
+            st.cfg.root = rootpw::hash(&e.buf[..e.len], &s);
+        }
         status(st, format_args!("Root password set; not saved yet."));
     } else {
         status(
@@ -1363,18 +1395,99 @@ fn root_password(st: &mut State, mut e: Edit) {
             format_args!("The two didn't match: the root password is as it was."),
         );
     }
-    f.buf.fill(0);
-    e.buf.fill(0);
+    clear_edit(&mut st.pw_first);
+    clear_edit(&mut st.edit);
 }
 
-/// A salt for the root password: the key times (`State::noise`) and the
-/// time now, spread over its bytes (splitmix64). It only has to differ
-/// from board to board and from one password to the next.
+/// Zero a secret buffer with volatile writes so LLVM cannot elide the scrub.
+#[inline(never)]
+fn wipe(buf: &mut [u8]) {
+    for b in buf {
+        // SAFETY: `b` is a valid, aligned mutable reference inside `buf`.
+        unsafe { core::ptr::write_volatile(b, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+}
+
+/// Read up to 192 bits from the RP2350 hardware TRNG (0x400f0000), returning
+/// 0s on timeout so setup never hangs if the block fails its self-tests.
+#[inline(never)]
+fn trng_words() -> [u32; 6] {
+    const RESETS_CLR: usize = 0x4002_3000;
+    const RESETS_DONE: usize = 0x4002_0008;
+    const RST_TRNG: u32 = 1 << 25;
+    const TRNG: usize = 0x400f_0000;
+    const RNG_IMR: usize = TRNG + 0x100;
+    const RNG_ISR: usize = TRNG + 0x104;
+    const RNG_ICR: usize = TRNG + 0x108;
+    const TRNG_CONFIG: usize = TRNG + 0x10c;
+    const EHR_DATA0: usize = TRNG + 0x114;
+    const RND_SOURCE_ENABLE: usize = TRNG + 0x12c;
+    const SAMPLE_CNT1: usize = TRNG + 0x130;
+    const TRNG_DEBUG_CONTROL: usize = TRNG + 0x138;
+    const TRNG_SW_RESET: usize = TRNG + 0x140;
+    const RST_BITS_COUNTER: usize = TRNG + 0x1bc;
+    const SAMPLE_CNT: u32 = 1000;
+
+    let start = || {
+        io::wr(RND_SOURCE_ENABLE, 0);
+        io::wr(TRNG_SW_RESET, 1);
+        for _ in 0..1000 {
+            io::wr(SAMPLE_CNT1, SAMPLE_CNT);
+            if io::rd(SAMPLE_CNT1) == SAMPLE_CNT {
+                break;
+            }
+            let w0 = io::now_us();
+            while io::now_us().wrapping_sub(w0) < 1 {}
+        }
+        io::wr(RNG_IMR, 0xf);
+        io::wr(TRNG_CONFIG, 0);
+        io::wr(TRNG_DEBUG_CONTROL, 0);
+        io::wr(RNG_ICR, 0xf);
+        io::wr(RST_BITS_COUNTER, 1);
+        io::wr(RND_SOURCE_ENABLE, 1);
+    };
+
+    io::wr(RESETS_CLR, RST_TRNG);
+    let t0 = io::now_us();
+    while io::rd(RESETS_DONE) & RST_TRNG == 0 {
+        if io::now_us().wrapping_sub(t0) > 10_000 {
+            return [0; 6];
+        }
+    }
+    start();
+
+    let mut out = [0u32; 6];
+    let t1 = io::now_us();
+    while io::now_us().wrapping_sub(t1) < 100_000 {
+        let isr = io::rd(RNG_ISR);
+        if isr & (1 << 1) != 0 {
+            // AUTOCORR_ERR is sticky and halts the TRNG until SW reset.
+            start();
+        } else if isr & 0xc != 0 {
+            io::wr(RNG_ICR, isr & 0xc);
+        } else if isr & 1 != 0 {
+            for (i, w) in out.iter_mut().enumerate() {
+                *w = io::rd(EHR_DATA0 + 4 * i);
+            }
+            io::wr(RNG_ICR, 0xf);
+            break;
+        }
+    }
+    io::wr(RND_SOURCE_ENABLE, 0);
+    out
+}
+
+/// A salt for the root password: RP2350 hardware TRNG output mixed with key
+/// timestamps (`State::noise`) and the current timer.
 fn salt(noise: u64) -> [u8; rootpw::SALT_BYTES] {
-    let mut x = noise ^ io::now_us();
+    let hw = trng_words();
+    let mut x = noise ^ io::now_us() ^ (u64::from(hw[4]) | (u64::from(hw[5]) << 32));
     let mut s = [0u8; rootpw::SALT_BYTES];
-    for chunk in s.chunks_mut(8) {
-        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15);
+    for (idx, chunk) in s.chunks_mut(8).enumerate() {
+        let h =
+            u64::from(hw[(idx * 2) % hw.len()]) | (u64::from(hw[(idx * 2 + 1) % hw.len()]) << 32);
+        x = x.wrapping_add(0x9e37_79b9_7f4a_7c15) ^ h;
         let mut z = x;
         z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
         z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
@@ -1674,6 +1787,7 @@ fn reboot(hw: &mut Hw, st: &mut State, req: u32) {
     console::ring_write(b"\x1b[0m\x1b[2J\x1b[H\x1b[?25h");
     console::ring_print("nativeboot: rebooting\n");
     flush(hw);
+    console::ring_drain_input();
     wait_us(hw, 100_000);
     // the boot after counts from the start: this one was setup's
     boot::set_failed_boots(0);
@@ -1833,13 +1947,18 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: Option<Config>, why: Why) -> ! {
                     e.buf[e.len] = c;
                     e.len += 1;
                 }
-                Key::Back => e.len = e.len.saturating_sub(1),
+                Key::Back => {
+                    if e.len > 0 {
+                        e.len -= 1;
+                        // SAFETY: `e.len < e.buf.len()`.
+                        unsafe { core::ptr::write_volatile(&mut e.buf[e.len], 0) };
+                    }
+                }
                 Key::Enter => finish_edit(&mut st),
                 Key::Esc => {
                     // nothing typed for the root password stays behind
-                    for e in [st.edit.take(), st.pw_first.take()].iter_mut().flatten() {
-                        e.buf.fill(0);
-                    }
+                    clear_edit(&mut st.edit);
+                    clear_edit(&mut st.pw_first);
                     status(&mut st, format_args!(""));
                 }
                 Key::Redraw => redraw(hw, &mut st),

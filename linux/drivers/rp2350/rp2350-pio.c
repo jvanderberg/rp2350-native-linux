@@ -394,6 +394,7 @@ static int rp_dma_start(struct rp_pio *p, struct rp2350_pio_dma *d)
 	       DMA_REG(ch, DMA_TRANS_COUNT));
 	if (!(d->flags & RP2350_PIO_DMA_ENDLESS))
 		writel(BIT(DMA_CH0 + ch), DMA_INTE3 + RP_ALIAS_SET);
+	dsb(sy);
 	writel(ctrl, DMA_REG(ch, DMA_CTRL_TRIG));
 	d->channel = ch;
 	return 0;
@@ -428,7 +429,13 @@ static long rp_dma_ioctl(struct rp_pio *p, unsigned int cmd, unsigned long arg)
 		t = wait_event_interruptible_timeout(rp_dma.wq, rp_dma_over(p, d.channel), t);
 		if (t < 0)
 			return t;
+		mutex_lock(&p->lock);
+		if (!rp_dma_owns(p, d.channel)) {
+			mutex_unlock(&p->lock);
+			return -EINVAL;
+		}
 		rp_dma_status(d.channel, &d);
+		mutex_unlock(&p->lock);
 		if (!t && d.busy)
 			ret = -ETIMEDOUT;
 		break;

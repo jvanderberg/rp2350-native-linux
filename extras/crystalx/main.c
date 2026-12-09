@@ -49,8 +49,22 @@ struct fd_tag {
 
 static void reap_children(void)
 {
-    while (waitpid(-1, NULL, WNOHANG) > 0)
-        ;
+    pid_t pid;
+    int i, j;
+
+    while ((pid = waitpid(-1, NULL, WNOHANG)) > 0) {
+        http_reap_idle();
+
+        for (i = 0; i < MAX_WS; i++) {
+            struct ws_session *s = g_ws[i];
+            if (!s)
+                continue;
+            for (j = 0; j < MAX_TERMS; j++) {
+                if (s->terms[j].active && s->terms[j].pid == pid)
+                    s->terms[j].pid = -1;
+            }
+        }
+    }
 }
 
 static void detect_asset_dir(const char *argv0)
@@ -95,7 +109,7 @@ int main(int argc, char **argv)
     int port = 8080;
     const char *bind_addr = "0.0.0.0";
     int dir_explicit = 0, shell_explicit = 0;
-    int opt, lfd, one = 1, i, j;
+    int opt, lfd, one = 1, i, j, rc_exit = 0;
     struct sockaddr_in sin;
 
     while ((opt = getopt(argc, argv, "p:b:d:s:Ah")) != -1) {
@@ -148,12 +162,16 @@ int main(int argc, char **argv)
         g_http[i].file_fd = -1;
     }
 
-    if (write_xauthority() < 0)
-        fprintf(stderr, "crystalx-web: warning: failed to write Xauthority\n");
+    if (write_xauthority() < 0) {
+        fprintf(stderr, "crystalx-web: failed to write Xauthority\n");
+        rc_exit = 1;
+        goto cleanup;
+    }
 
     lfd = socket(AF_INET, SOCK_STREAM, 0);
     if (lfd < 0) {
         perror("socket");
+        rc_exit = 1;
         goto cleanup;
     }
     setsockopt(lfd, SOL_SOCKET, SO_REUSEADDR, &one, sizeof one);
@@ -163,16 +181,19 @@ int main(int argc, char **argv)
     if (inet_pton(AF_INET, bind_addr, &sin.sin_addr) != 1) {
         fprintf(stderr, "invalid bind address: %s\n", bind_addr);
         close(lfd);
+        rc_exit = 1;
         goto cleanup;
     }
     if (bind(lfd, (struct sockaddr *)&sin, sizeof sin) < 0) {
         perror("bind");
         close(lfd);
+        rc_exit = 1;
         goto cleanup;
     }
     if (listen(lfd, 8) < 0) {
         perror("listen");
         close(lfd);
+        rc_exit = 1;
         goto cleanup;
     }
     set_nonblock_cloexec(lfd);
@@ -202,6 +223,8 @@ int main(int argc, char **argv)
             tags[nfds].a = i;
             nfds++;
         }
+
+        http_reap_idle();
 
         for (i = 0; i < MAX_WS; i++) {
             struct ws_session *s = g_ws[i];
@@ -391,6 +414,8 @@ int main(int argc, char **argv)
             }
         }
 
+        http_reap_idle();
+
         for (i = 0; i < MAX_WS; i++) {
             if (g_ws[i] && g_ws[i]->closing) {
                 if (buf_avail(&g_ws[i]->out) > 0)
@@ -416,5 +441,5 @@ cleanup:
     if (g_xauth_path[0])
         unlink(g_xauth_path);
     reap_children();
-    return 0;
+    return rc_exit;
 }

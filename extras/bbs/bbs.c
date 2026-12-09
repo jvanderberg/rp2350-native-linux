@@ -155,7 +155,7 @@ static void bye(int rc)
 static void onsig(int s)
 {
     (void)s;
-    mud_gone();
+    /* Only async-signal-safe calls here; the kernel releases flock on exit. */
     _exit(0);
 }
 
@@ -1692,7 +1692,7 @@ out:
  * starts); returns the byte count or -1 */
 static long xrecv(int fd, long maxbytes)
 {
-    static unsigned char d[1028];
+    static unsigned char d[1029];
     long total = 0, size = -1;
     unsigned k;
     int c, b, i, len, expect = 1, tries = 0, started = 0, ymodem = 0;
@@ -1718,9 +1718,13 @@ static long xrecv(int fd, long maxbytes)
             }
             tries = 0;
             if (!started && d[0] == 0) {                    /* YMODEM block 0 */
+                size_t fnlen;
                 started = ymodem = 1;
+                d[2 + len] = 0;
                 if (!d[2]) { xc(ACK); return -1; }          /* empty batch */
-                size = atol((char *)d + 2 + strlen((char *)d + 2) + 1);
+                fnlen = strnlen((char *)d + 2, (size_t)len);
+                if (fnlen + 1 < (size_t)len)
+                    size = atol((char *)d + 2 + fnlen + 1);
                 xc(ACK);
                 xc('C');
                 continue;

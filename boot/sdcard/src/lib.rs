@@ -503,6 +503,8 @@ impl<B: SdBus> SdCard<B> {
     }
 
     /// The card answers CMD13 with no error bits set.
+    #[inline(never)]
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.sd_cold"))]
     fn status_ok(&mut self) -> bool {
         self.bus.select(true);
         let r = self.command(13, 0);
@@ -514,6 +516,8 @@ impl<B: SdBus> SdCard<B> {
     /// After a failed try: is the card still there and usable? A card that
     /// doesn't answer is initialised again; a different card (CID) is a
     /// removal (the next `poll` finds the new one).
+    #[inline(never)]
+    #[cfg_attr(target_os = "none", unsafe(link_section = ".text.sd_cold"))]
     fn recover(&mut self) -> bool {
         if self.status_ok() {
             return true;
@@ -734,6 +738,8 @@ impl<B: SdBus> SdCard<B> {
 }
 
 /// The card's size in 512-byte sectors, from its CSD.
+#[inline(never)]
+#[cfg_attr(target_os = "none", unsafe(link_section = ".text.sd_cold"))]
 fn csd_sectors(csd: &[u8; 16]) -> Option<u64> {
     match csd[0] >> 6 {
         0 => {

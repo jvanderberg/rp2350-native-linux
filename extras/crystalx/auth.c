@@ -203,14 +203,15 @@ static int cookie_matches(const char *req, size_t hdr_end, const char *shadow_ha
     return 0;
 }
 
-static void mint_token(const char *shadow_hash, char out_sid[AUTH_TOKEN_HEX + 1])
+static int mint_token(const char *shadow_hash, char out_sid[AUTH_TOKEN_HEX + 1])
 {
     static const char hex[] = "0123456789abcdef";
     uint8_t rnd[AUTH_TOKEN_HEX / 2];
     struct auth_token *slot = &g_tokens[g_token_next];
     size_t i;
 
-    random_bytes(rnd, sizeof rnd);
+    if (random_bytes(rnd, sizeof rnd) < 0)
+        return -1;
     for (i = 0; i < sizeof rnd; i++) {
         out_sid[i * 2]     = hex[(rnd[i] >> 4) & 0x0f];
         out_sid[i * 2 + 1] = hex[rnd[i] & 0x0f];
@@ -222,6 +223,7 @@ static void mint_token(const char *shadow_hash, char out_sid[AUTH_TOKEN_HEX + 1]
     memcpy(slot->sid, out_sid, AUTH_TOKEN_HEX + 1);
     snprintf(slot->hash, sizeof slot->hash, "%s", shadow_hash);
     g_token_next = (g_token_next + 1) % MAX_AUTH_TOKENS;
+    return 0;
 }
 
 static int ws_origin_ok(const char *req, size_t hdr_end)
@@ -250,10 +252,13 @@ static int ws_origin_ok(const char *req, size_t hdr_end)
     return strncasecmp(ohost, host, olen) == 0;
 }
 
-static int cooldown_active(struct timespec *now)
+static int cooldown_active(struct timespec *now, int *have_now)
 {
-    if (clock_gettime(CLOCK_MONOTONIC, now) != 0)
+    if (clock_gettime(CLOCK_MONOTONIC, now) != 0) {
+        *have_now = 0;
         return 0;
+    }
+    *have_now = 1;
     if (now->tv_sec < g_fail_until.tv_sec)
         return 1;
     if (now->tv_sec == g_fail_until.tv_sec && now->tv_nsec < g_fail_until.tv_nsec)
@@ -271,7 +276,8 @@ enum auth_result auth_check(const char *req, size_t hdr_end, int is_ws,
     char *colon;
     const char *b64;
     const char *crypted;
-    struct timespec now;
+    struct timespec now = {0, 0};
+    int have_now = 0;
     int ok = 0;
 
     out_new_sid[0] = '\0';
@@ -313,7 +319,7 @@ enum auth_result auth_check(const char *req, size_t hdr_end, int is_ws,
         return AUTH_DENY;
     }
 
-    if (cooldown_active(&now)) {
+    if (cooldown_active(&now, &have_now)) {
         wipe_mem(shadow_hash, sizeof shadow_hash);
         wipe_mem(auth_hdr, sizeof auth_hdr);
         return AUTH_DENY;
@@ -340,13 +346,15 @@ enum auth_result auth_check(const char *req, size_t hdr_end, int is_ws,
     wipe_mem(auth_hdr, sizeof auth_hdr);
 
     if (ok) {
-        mint_token(shadow_hash, out_new_sid);
+        int rc = mint_token(shadow_hash, out_new_sid);
         wipe_mem(shadow_hash, sizeof shadow_hash);
-        return AUTH_OK;
+        return rc == 0 ? AUTH_OK : AUTH_DENY;
     }
 
-    g_fail_until.tv_sec = now.tv_sec + 1;
-    g_fail_until.tv_nsec = now.tv_nsec;
+    if (have_now) {
+        g_fail_until.tv_sec = now.tv_sec + 1;
+        g_fail_until.tv_nsec = now.tv_nsec;
+    }
     wipe_mem(shadow_hash, sizeof shadow_hash);
     return AUTH_DENY;
 }

@@ -20,9 +20,14 @@ impl Field {
     /// The field's value in `data` (the report without its ID); 0 if the
     /// report is too short.
     pub fn get(&self, data: &[u8]) -> i32 {
+        if self.size == 0 || self.size > 32 {
+            return 0;
+        }
         let mut v: u32 = 0;
         for i in 0..u16::from(self.size) {
-            let b = self.bit + i;
+            let Some(b) = self.bit.checked_add(i) else {
+                return 0;
+            };
             let Some(&byte) = data.get(usize::from(b / 8)) else {
                 return 0;
             };
@@ -175,44 +180,59 @@ pub fn parse(desc: &[u8]) -> Option<Mouse> {
                     None => return None,
                 };
                 let (constant, variable) = (u & 1 != 0, u & 2 != 0);
-                for k in 0..count {
-                    let at = bits[slot].1 + k * size;
-                    let usage = if nusages > 0 {
-                        Some(usages[(k as usize).min(nusages - 1)])
-                    } else {
-                        match (umin, umax) {
-                            (Some(a), Some(b)) => Some((a + k).min(b)),
-                            _ => None,
+                // Cap per-item field count and use checked arithmetic so a
+                // crafted USB descriptor cannot hang core 1 or overflow u32.
+                let total_bits = count.checked_mul(size)?;
+                let next_bits = bits[slot].1.checked_add(total_bits)?;
+                if next_bits > u32::from(u16::MAX) {
+                    return None;
+                }
+                if !constant && variable && size > 0 && size <= 32 {
+                    let iter_count = count.min(256);
+                    for k in 0..iter_count {
+                        let Some(at) = k
+                            .checked_mul(size)
+                            .and_then(|o| bits[slot].1.checked_add(o))
+                        else {
+                            break;
+                        };
+                        let usage = if nusages > 0 {
+                            Some(usages[(k as usize).min(nusages - 1)])
+                        } else {
+                            match (umin, umax) {
+                                (Some(a), Some(b)) => Some(a.saturating_add(k).min(b)),
+                                _ => None,
+                            }
+                        };
+                        let Some(usage) = usage else { continue };
+                        if at > u32::from(u16::MAX) {
+                            break;
                         }
-                    };
-                    let Some(usage) = usage else { continue };
-                    if constant || !variable || size == 0 || size > 32 || at > u32::from(u16::MAX) {
-                        continue;
-                    }
-                    let up = if usage >> 16 != 0 {
-                        (usage >> 16) as u16
-                    } else {
-                        page
-                    };
-                    let f = Found {
-                        id,
-                        f: Field {
-                            bit: at as u16,
-                            size: size as u8,
-                            signed: lmin < 0,
-                        },
-                    };
-                    match (up, usage as u16) {
-                        (PAGE_DESKTOP, USAGE_X) if x.is_none() => x = Some(f),
-                        (PAGE_DESKTOP, USAGE_Y) if y.is_none() => y = Some(f),
-                        (PAGE_DESKTOP, USAGE_WHEEL) if wheel.is_none() => wheel = Some(f),
-                        (PAGE_BUTTON, b @ 1..=5) if buttons[usize::from(b - 1)].is_none() => {
-                            buttons[usize::from(b - 1)] = Some(f)
+                        let up = if usage >> 16 != 0 {
+                            (usage >> 16) as u16
+                        } else {
+                            page
+                        };
+                        let f = Found {
+                            id,
+                            f: Field {
+                                bit: at as u16,
+                                size: size as u8,
+                                signed: lmin < 0,
+                            },
+                        };
+                        match (up, usage as u16) {
+                            (PAGE_DESKTOP, USAGE_X) if x.is_none() => x = Some(f),
+                            (PAGE_DESKTOP, USAGE_Y) if y.is_none() => y = Some(f),
+                            (PAGE_DESKTOP, USAGE_WHEEL) if wheel.is_none() => wheel = Some(f),
+                            (PAGE_BUTTON, b @ 1..=5) if buttons[usize::from(b - 1)].is_none() => {
+                                buttons[usize::from(b - 1)] = Some(f)
+                            }
+                            _ => {}
                         }
-                        _ => {}
                     }
                 }
-                bits[slot].1 += count * size;
+                bits[slot].1 = next_bits;
             }
             // Output, Feature, Collection, End Collection: only the locals go
             (0, _) => {}
@@ -380,5 +400,26 @@ pub mod tests {
         );
         assert_eq!(boot(&[0, 0, 0, 1]).map(|m| m.wheel), Some(1));
         assert_eq!(boot(&[0, 0]), None);
+    }
+
+    #[test]
+    fn malicious_huge_report_count_and_overflow() {
+        // Report Size = 8, Report Count = 0xFFFF_FFFF, Input (Data, Var)
+        let bad_count = [
+            0x05, 0x01, // Usage Page (Generic Desktop)
+            0x09, 0x30, // Usage (X)
+            0x75, 0x08, // Report Size (8)
+            0x97, 0xff, 0xff, 0xff, 0xff, // Report Count (4294967295)
+            0x81, 0x02, // Input (Data, Var, Abs)
+        ];
+        assert_eq!(parse(&bad_count), None);
+
+        // Field::get near u16::MAX must not panic on bit + i overflow
+        let f = Field {
+            bit: u16::MAX - 2,
+            size: 8,
+            signed: false,
+        };
+        assert_eq!(f.get(&[0xff; 4]), 0);
     }
 }

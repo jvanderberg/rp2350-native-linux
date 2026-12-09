@@ -460,8 +460,8 @@ class _Block:
             raise OSError(28)  # ENOSPC
         for i in range(n):
             ins = code[i]
-            if ins >> 13 == 0:  # JMP: relative to the program's start
-                ins += off
+            if ins >> 13 == 0:  # JMP: relative to the program's start (5-bit target)
+                ins = (ins & ~0x1F) | ((ins + off) & 0x1F)
             self.wr(_INSTR_MEM + 4 * i + 4 * off, ins)
         self.used |= mask << off
         self.progs[k] = (prog, off)
@@ -485,9 +485,10 @@ class _Block:
             flags = ints >> 8 & 0xFF
             self.wr(_IRQ, flags)
             for f in range(8):
-                if flags >> f & 1 and f in self.handlers:
-                    h, o = self.handlers[f]
-                    h(o)
+                if flags >> f & 1:
+                    pair = self.handlers.get(f)
+                    if pair is not None:
+                        pair[0](pair[1])
 
     def set_handler(self, flag, handler, obj):
         if handler is None:
@@ -652,7 +653,17 @@ class StateMachine:
         pins = {}
         in_base, out_base, set_base = _pin(in_base), _pin(out_base), _pin(set_base)
         jmp_pin, sideset_base = _pin(jmp_pin), _pin(sideset_base)
-        used = [p for p in (in_base, out_base, set_base, jmp_pin, sideset_base) if p is not None]
+        used = []
+        for p, cnt in (
+            (in_base, 1),
+            (out_base, max(len(outs), 1)),
+            (set_base, max(len(sets), 1)),
+            (jmp_pin, 1),
+            (sideset_base, max(len(sides), 1)),
+        ):
+            if p is not None:
+                used.append(p)
+                used.append(p + cnt - 1)
         # GPIOBASE: 16 for pins above 31, else 0; a machine without pins
         # leaves it as it is
         base = b.rd(_GPIOBASE) & 16
@@ -890,10 +901,18 @@ class DMA:
         nbytes = (1 << ring) if ring else count * size
         off = self._buffer(nbytes)
         view = uctypes.bytearray_at(self._b.dma[0] + off, nbytes)
-        if not from_sm:
+        dst_nbytes = 0
+        if from_sm:
+            if isinstance(buf, bytes):
+                raise TypeError("DMA write target must be writable (not bytes)")
+            mv = memoryview(buf)
+            if len(mv):
+                mv[0] = mv[0]
+            dst_nbytes = len(buf) if isinstance(buf, bytearray) else len(bytes(buf))
+        else:
             data = bytes(buf)[:nbytes]
             view[: len(data)] = data
-        return sm, buf, from_sm, size, off, ring, view
+        return sm, buf, from_sm, size, off, ring, view, dst_nbytes
 
     def _count(self):
         # TRANS_COUNT's MODE, as on the chip: 0xF in the top four bits is
@@ -912,7 +931,7 @@ class DMA:
                 self._done()
             return bool(busy)
         if value:
-            sm, buf, from_sm, size, off, ring, view = self._setup()
+            sm, buf, from_sm, size, off, ring, view, dst_nbytes = self._setup()
             count, endless = self._count()
             d = struct.pack(
                 _DMA_FMT,
@@ -928,7 +947,7 @@ class DMA:
             d = bytearray(d)
             fcntl.ioctl(self._b.fd, _IOC_DMA_START, d)
             self.channel = struct.unpack_from("<I", d, 0)[0]
-            self._pending = (buf, from_sm, view)
+            self._pending = (buf, from_sm, view, dst_nbytes)
         elif self.channel is not None:
             self._stop()
 
@@ -943,11 +962,11 @@ class DMA:
     def _done(self):
         p = getattr(self, "_pending", None)
         if p:
-            buf, from_sm, view = p
-            if from_sm:
-                n = min(len(bytes(buf)), len(view))
-                uctypes.bytearray_at(uctypes.addressof(buf), n)[:] = view[:n]
             self._pending = None
+            buf, from_sm, view, dst_nbytes = p
+            if from_sm:
+                n = min(dst_nbytes, len(view))
+                uctypes.bytearray_at(uctypes.addressof(buf), n)[:] = view[:n]
 
     def wait(self, timeout_ms=0):
         """Until the transfer is done (the rp2 port has no such call)."""

@@ -83,6 +83,8 @@ static int rpfl_call(struct rpfl *f, u32 op, u32 addr)
 	/* pcsample's NMI would fetch its vector and code with XIP stopped */
 	nmi = readl_relaxed(EPPB_NMI_MASK0);
 	writel_relaxed(0, EPPB_NMI_MASK0);
+	dsb(sy);
+	isb();
 #endif
 #if IS_ENABLED(CONFIG_RP2350_PIO)
 	{

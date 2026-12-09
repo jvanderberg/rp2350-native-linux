@@ -141,8 +141,11 @@ unsigned long rp2350_atrans_dev_mmap(struct file *file, unsigned long len, unsig
 		return -EINVAL;
 	if (prot & PROT_EXEC)
 		return -EPERM;
-	if (((prot & PROT_READ) && !(file->f_mode & FMODE_READ)) ||
-	    ((prot & PROT_WRITE) && !(file->f_mode & FMODE_WRITE)))
+	/* ARMv8-M PMSAv8 has no Priv-RW / Unpriv-RO MPU encoding (AP=0b11
+	 * makes the region RO for the kernel too, faulting kernel MMIO writes),
+	 * so direct device mappings are always RW and require PROT_WRITE. */
+	if (!(prot & PROT_WRITE) || !(file->f_mode & FMODE_WRITE) ||
+	    ((prot & PROT_READ) && !(file->f_mode & FMODE_READ)))
 		return -EACCES;
 	if (!len)
 		return -EINVAL;
@@ -194,7 +197,7 @@ bool rp2350_atrans_dev_munmap(struct mm_struct *mm, unsigned long start, size_t 
 	for (i = 0; i < ATRANS_NDEV; i++) {
 		struct rp2350_atrans_dev *d = &a->dev[i];
 
-		if (!d->file || start != d->start)
+		if (!d->file || start != d->start || PAGE_ALIGN(len) != d->end - d->start)
 			continue;
 		if (--d->users)
 			return true;

@@ -33,8 +33,12 @@ SECTOR = 4096
 FLASH = (0x10000000, 0x11000000)
 ABS_BLOCK_LOC = 0x11000000 - PAGE
 
-# never written: /home's jffs2 and the board config (load.sh, flash map)
-KEEP = [(0x10100000, 0x10200000, "/home"), (0x103FF000, 0x10400000, "the board config")]
+# never written: /home's jffs2, the board config, and scratch (load.sh, flash map)
+KEEP = [
+    (0x10100000, 0x10200000, "/home"),
+    (0x103FF000, 0x10400000, "the board config"),
+    (0x10FF0000, 0x11000000, "scratch"),
+]
 
 
 def fail(msg):

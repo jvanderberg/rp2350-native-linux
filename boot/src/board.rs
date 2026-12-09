@@ -220,7 +220,6 @@ const CMD_RESET: u32 = 0x99;
 const CMD_READ_ID: u32 = 0x9f;
 const KGD_PASS: u8 = 0x5d;
 
-pub const PSRAM_UNCACHED: usize = 0x1500_0000;
 const PSRAM_WINDOW: u32 = 16 << 20;
 const PSRAM_MAX_CSR_CLK: u32 = 5_000_000;
 
@@ -480,7 +479,7 @@ pub fn psram_probe(cs: u8, sys_hz: u32) -> Option<[u8; 8]> {
 
 /// Bring up the PSRAM with its chip select on `cs`, or on the first of
 /// `candidates` that answers if `cs` is None, and map it writable at
-/// 0x11000000 (cached) / `PSRAM_UNCACHED`, its SCK at most `qmi_max_hz`.
+/// 0x11000000 (cached) / 0x15000000 (uncached), its SCK at most `qmi_max_hz`.
 pub fn psram_init(
     cs: Option<u8>,
     candidates: &[u8],
@@ -553,16 +552,18 @@ pub fn psram_test(size: u32, mut progress: impl FnMut(u32)) -> Result<(), (u32, 
 }
 
 /// Smallest power of two at which the PSRAM address space wraps.
+/// Uses the uncached, untranslated alias (`PSRAM_NOTRANS`) so stale ATRANS4-7
+/// mappings left over from a core-only or debugger reset cannot skew probing.
 fn detect_size() -> u32 {
     let mut sz = 1u32 << 20;
     while sz < PSRAM_WINDOW {
-        wr(PSRAM_UNCACHED, 0);
-        wr(PSRAM_UNCACHED + sz as usize, 0xc0ff_ee42);
-        if rd(PSRAM_UNCACHED) == 0xc0ff_ee42 {
-            wr(PSRAM_UNCACHED, 0);
+        wr(PSRAM_NOTRANS, 0);
+        wr(PSRAM_NOTRANS + sz as usize, 0xc0ff_ee42);
+        if rd(PSRAM_NOTRANS) == 0xc0ff_ee42 {
+            wr(PSRAM_NOTRANS, 0);
             return sz;
         }
-        wr(PSRAM_UNCACHED + sz as usize, 0);
+        wr(PSRAM_NOTRANS + sz as usize, 0);
         sz <<= 1;
     }
     PSRAM_WINDOW

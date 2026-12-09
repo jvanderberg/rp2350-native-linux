@@ -182,7 +182,18 @@ fi
 # reboot, as any change outside /home does.
 h=
 [ -e /proc/rp2350/root_hash ] && read -r h < /proc/rp2350/root_hash
-[ -n "$h" ] && $bb sed -i "s|^root:[^:]*:|root:$h:|" etc/shadow
+if [ -n "$h" ]; then
+  # Rewrite root's shadow hash without sed replacement metacharacter expansion,
+  # keeping PID 1 on FDPIC $bb and without mutating IFS.
+  {
+    while IFS= read -r line || [ -n "$line" ]; do
+      case "$line" in
+        root:*) printf 'root:%s:%s\n' "$h" "${line#root:*:}" ;;
+        *) printf '%s\n' "$line" ;;
+      esac
+    done < etc/shadow
+  } > etc/shadow.new && $bb chmod 600 etc/shadow.new && $bb mv etc/shadow.new etc/shadow || $bb rm -f etc/shadow.new
+fi
 # /home: jffs2 on the flash region at 0x10100000 (the MTD device "home",
 # rp2350-flash.c), kept across reboots; /root lives in it as /home/root.
 # It is mounted only if it already holds jffs2 (an erase block that starts
@@ -514,7 +525,10 @@ read -r host < /proc/sys/kernel/hostname
 while :; do
   printf '%s login: ' "$host"
   read -r user || exit 1
-  [ -n "$user" ] && exec /bin/login "$user"
+  case "$user" in
+    ''|-*) continue ;;
+  esac
+  exec /bin/login -- "$user"
 done
 S
 chmod 755 "$T/sbin/glass-login"

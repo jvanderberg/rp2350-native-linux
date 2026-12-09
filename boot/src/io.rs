@@ -27,7 +27,7 @@
 //! core 1 from `wfi`.
 
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicBool, Ordering, fence};
+use core::sync::atomic::{AtomicU32, Ordering, fence};
 
 pub const IO: usize = 0x2006_8000;
 pub const IO_SIZE: usize = 0x4000;
@@ -129,6 +129,7 @@ pub const SND_STREAM_RD: usize = SND + 0xa0; // core 1: stream frames consumed
 pub const SND_STREAM_WR: usize = SND + 0xa4; // Linux: stream frames written
 const _: () = assert!(SND_STREAM_WR + 4 <= IO + 0x400);
 
+pub const FL_STACK_LIMIT: usize = IO + 0x400;
 pub const FL_STACK_TOP: usize = IO + 0x800;
 
 // core 1's counters (diagnostics; rp2350-net shows them as core1_stats)
@@ -228,27 +229,38 @@ pub fn init() {
 
 // ---- park: core 1 off XIP while core 0 writes flash -----------------------------
 
-pub static PARK_REQ: AtomicBool = AtomicBool::new(false);
-pub static PARK_ACK: AtomicBool = AtomicBool::new(false);
+/// Monotonic park epoch: odd values mean core 0 is requesting core 1 to park
+/// in SRAM; even values mean core 1 may run freely. Using an epoch instead of
+/// a bool prevents a stale `PARK_ACK` after a timeout from fooling the next
+/// flash call.
+pub static PARK_REQ: AtomicU32 = AtomicU32::new(0);
+pub static PARK_ACK: AtomicU32 = AtomicU32::new(0);
+
+/// Whether core 0 is currently asking core 1 to stay out of XIP flash/PSRAM.
+#[inline(always)]
+pub fn park_requested() -> bool {
+    PARK_REQ.load(Ordering::Acquire) & 1 != 0
+}
 
 /// Core 1, at the top of its loop: if core 0 asked, wait in SRAM until it
 /// lets go.
 #[inline(always)]
 pub fn serve_park() {
-    if PARK_REQ.load(Ordering::Acquire) {
-        parked();
+    let req = PARK_REQ.load(Ordering::Acquire);
+    if req & 1 != 0 {
+        parked(req);
     }
 }
 
 /// A leaf in SRAM: no flash or PSRAM access until core 0 is done.
 #[inline(never)]
 #[unsafe(link_section = ".data.ram_func.parked")]
-fn parked() {
-    PARK_ACK.store(true, Ordering::Release);
-    while PARK_REQ.load(Ordering::Acquire) {
+fn parked(req: u32) {
+    PARK_ACK.store(req, Ordering::Release);
+    while PARK_REQ.load(Ordering::Acquire) == req {
         core::hint::spin_loop();
     }
-    PARK_ACK.store(false, Ordering::Release);
+    PARK_ACK.store(req.wrapping_add(1), Ordering::Release);
 }
 
 // ---- frame rings ------------------------------------------------------------------
@@ -284,6 +296,7 @@ impl Ring {
         if !self.has_room() {
             return false;
         }
+        fence(Ordering::Acquire);
         let t = rd(self.tail);
         let slot = self.base + (t % NET_SLOTS) as usize * NET_SLOT;
         // SAFETY: a free slot of the ring, which the consumer leaves alone

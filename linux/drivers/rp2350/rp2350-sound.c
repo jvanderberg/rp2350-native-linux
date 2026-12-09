@@ -429,7 +429,8 @@ static long rpsnd_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			ret = -EFAULT;
 			break;
 		}
-		if (m.len < 4 || m.len > MAX_MUSIC_LEN) {
+		if (m.len < 4 || m.len > MAX_MUSIC_LEN || (m.len & 3) ||
+		    m.start_off >= m.len || (m.start_off & 3)) {
 			ret = -EINVAL;
 			break;
 		}
@@ -581,7 +582,9 @@ static long rpsnd_ioctl(struct file *file, unsigned int cmd, unsigned long arg)
 			break;
 		}
 		if (sl.id >= RP_SND_MAX_SAMPLES || sl.len == 0 || sl.len > MAX_SAMPLE_LEN ||
-		    sl.rate_hz == 0 || sl.fmt > RP_SND_FMT_S16_STEREO) {
+		    sl.rate_hz == 0 || sl.fmt > RP_SND_FMT_S16_STEREO ||
+		    (sl.fmt == RP_SND_FMT_S16_MONO && (sl.len < 2 || (sl.len & 1))) ||
+		    (sl.fmt == RP_SND_FMT_S16_STEREO && (sl.len < 4 || (sl.len & 3)))) {
 			ret = -EINVAL;
 			break;
 		}
@@ -981,7 +984,11 @@ static ssize_t rpsnd_write(struct file *file, const char __user *ubuf,
 	if (!strcmp(tok, "stop")) {
 		ret = rpsnd_send(s, CMD_RESET, 0, 0, 0);
 		if (!ret) {
+			int i;
+
 			s->sustained_voices = 0;
+			for (i = 0; i < ARRAY_SIZE(s->chan_slot); i++)
+				s->chan_slot[i] = -1;
 			if (s->stream_buf || s->stream_state != RPSND_STREAM_IDLE) {
 				ret = rpsnd_sync(s);
 				if (!ret)

@@ -26,6 +26,8 @@
 #define S_X11_CLOSE   0x86  /* [u32 conn_id] */
 
 #define MAX_HTTP      6
+#define HTTP_TIMEOUT_S 15
+#define PEER_OUT_MAX  (256 * 1024)
 #define MAX_WS        2
 #define MAX_TERMS     8
 #define MAX_X11       32
@@ -62,6 +64,7 @@ enum http_state {
 struct http_conn {
     enum http_state state;
     int fd;
+    long last_active;
     char rbuf[HTTP_REQ_MAX];
     size_t rlen;
     uint8_t wbuf[FILE_CHUNK];
@@ -126,7 +129,8 @@ void set_nonblock_cloexec(int fd);
 void set_nodelay(int fd);
 const char *base_name(const char *p);
 int file_exists(const char *path);
-void random_bytes(uint8_t *dst, size_t n);
+long monotonic_sec(void);
+int random_bytes(uint8_t *dst, size_t n);
 int write_xauthority(void);
 int bind_x11_listener(uint32_t *out_display, char *out_path, size_t path_cap);
 
@@ -156,6 +160,7 @@ int http_find_header(const char *req, size_t req_len, const char *name,
 void http_close(struct http_conn *h);
 void http_on_read(struct http_conn *h);
 void http_on_write(struct http_conn *h);
+void http_reap_idle(void);
 void accept_http(int lfd);
 
 #endif

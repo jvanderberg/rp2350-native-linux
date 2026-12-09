@@ -141,6 +141,7 @@ pub struct Net {
 struct Cookie {
     domain: String,
     host_only: bool,
+    secure: bool,
     path: String,
     name: String,
     value: String,
@@ -396,12 +397,19 @@ impl Net {
             .cookies
             .iter()
             .filter(|c| {
+                if c.secure && u.scheme != "https" {
+                    return false;
+                }
                 let host_ok = if c.host_only {
                     u.host == c.domain
                 } else {
                     u.host == c.domain || u.host.ends_with(&format!(".{}", c.domain))
                 };
-                host_ok && path.starts_with(&c.path)
+                let path_ok = path == c.path
+                    || (path.starts_with(&c.path)
+                        && (c.path.ends_with('/')
+                            || path.as_bytes().get(c.path.len()) == Some(&b'/')));
+                host_ok && path_ok
             })
             .map(|c| format!("{}={}", c.name, c.value))
             .collect();
@@ -419,6 +427,7 @@ impl Net {
         }
         let mut domain = u.host.clone();
         let mut host_only = true;
+        let mut secure = false;
         let mut path = "/".to_string();
         let mut delete = false;
         for p in parts {
@@ -434,6 +443,7 @@ impl Net {
                     }
                 }
                 "path" if v.starts_with('/') => path = v.to_string(),
+                "secure" => secure = true,
                 "max-age" => delete = v.parse::<i64>().is_ok_and(|n| n <= 0),
                 _ => {}
             }
@@ -447,6 +457,7 @@ impl Net {
             self.cookies.push(Cookie {
                 domain,
                 host_only,
+                secure,
                 path,
                 name,
                 value,
@@ -706,6 +717,9 @@ impl Fetch {
             match self.chunk {
                 Chunk::Size | Chunk::Trailer | Chunk::DataEnd => {
                     let Some(nl) = buf[pos..].iter().position(|&b| b == b'\n') else {
+                        if buf.len() - pos > 8192 {
+                            break Err("chunked header line too long".to_string());
+                        }
                         break Ok(());
                     };
                     let line = String::from_utf8_lossy(&buf[pos..pos + nl])
@@ -1028,8 +1042,19 @@ pub fn clock_is_set() -> bool {
 }
 
 fn learn_time(t: u64) {
+    // Never wind the certificate-verification clock backward below build_time()
+    // (or behind a previously learned time).
+    let floor = build_time();
+    if t < floor {
+        return;
+    }
     if let Ok(mut l) = LEARNED.lock() {
-        *l = Some((t, Instant::now()));
+        let cur = l.map_or(floor, |(prev, at)| {
+            prev.saturating_add(at.elapsed().as_secs())
+        });
+        if t > cur {
+            *l = Some((t, Instant::now()));
+        }
     }
 }
 
@@ -1100,8 +1125,11 @@ pub fn parse_http_date(s: &str) -> Option<u64> {
     if y < 100 {
         y += 2000;
     }
+    if !(1970..=9999).contains(&y) {
+        return None;
+    }
     let t: Vec<u64> = p[4].split(':').filter_map(|x| x.parse().ok()).collect();
-    if t.len() != 3 || !(1..=31).contains(&day) {
+    if t.len() != 3 || !(1..=31).contains(&day) || t[0] > 23 || t[1] > 59 || t[2] > 60 {
         return None;
     }
     // days from civil (Howard Hinnant)
@@ -1169,6 +1197,20 @@ mod tests {
             parse_http_date("Sat, 05 Dec 2026 23:05:57 GMT"),
             Some(1796511957)
         );
+        // Pre-1970 dates must not underflow u64
+        assert_eq!(parse_http_date("Sun, 01 Jan 1900 00:00:00 GMT"), None);
+    }
+
+    #[test]
+    fn cookies_secure_and_path() {
+        let mut net = Net::new("xweb-test");
+        let https_app = Url::parse("https://example.com/app/page").unwrap();
+        let http_app = Url::parse("http://example.com/app/page").unwrap();
+        let https_apple = Url::parse("https://example.com/apple").unwrap();
+        net.set_cookie(&https_app, "sid=secret; Path=/app; Secure");
+        assert_eq!(net.cookie_header(&https_app).as_deref(), Some("sid=secret"));
+        assert_eq!(net.cookie_header(&http_app), None);
+        assert_eq!(net.cookie_header(&https_apple), None);
     }
 
     #[test]

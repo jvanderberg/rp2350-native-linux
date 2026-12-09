@@ -518,7 +518,7 @@ static unsigned long pool_fit_hard(struct pool *p, unsigned long size, struct po
 {
 	unsigned long kva = 0;
 
-	if (p->end == p->base || size > p->end - p->base)
+	if (p->end == p->base || size > p->hi - p->base)
 		return 0;
 	if (pool_grow(p, size - min(size, p->end - top_start(p))))
 		kva = fit(p, size, after);
@@ -541,8 +541,8 @@ unsigned long atrans_pool_alloc(unsigned long size)
 	struct pool *p = &hi;
 	unsigned long kva;
 
-	if ((lo.end == lo.base || size > lo.end - lo.base) &&
-	    (hi.end == hi.base || size > hi.end - hi.base))
+	if ((lo.end == lo.base || size > lo.hi - lo.base) &&
+	    (hi.end == hi.base || size > hi.hi - hi.base))
 		return 0;
 	e = kzalloc(sizeof(*e), GFP_KERNEL);
 	if (!e)

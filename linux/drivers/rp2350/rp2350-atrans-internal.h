@@ -175,6 +175,7 @@ static inline bool block_direct(unsigned long kva)
  * program's file can't be read back) */
 void rp2350_atrans_text_out(struct mm_struct *mm);
 int rp2350_atrans_text_in(struct mm_struct *mm);
+bool rp2350_atrans_text_needs_in(struct mm_struct *mm);
 
 /* cache and windows (interrupts off) */
 void xip_flush_all(void);			/* clean + invalidate everything */

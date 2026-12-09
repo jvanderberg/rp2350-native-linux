@@ -89,6 +89,7 @@ const DMA_READ_ADDR: usize = DMA_BASE;
 const DMA_WRITE_ADDR: usize = DMA_BASE + 0x04;
 const DMA_TRANS_COUNT: usize = DMA_BASE + 0x08;
 const DMA_CTRL_TRIG: usize = DMA_BASE + 0x0c;
+const DMA_AL1_CTRL: usize = DMA_BASE + 0x10;
 const DMA_CHAN_ABORT: usize = 0x5000_0464;
 /// CTRL: enable, words, write address increments, paced by PIO0 SM0's RX
 /// FIFO (DREQ 4), chained to itself (no chain), no interrupt.
@@ -357,6 +358,7 @@ impl PioSpi {
             wr(DMA_READ_ADDR, PIO_RXF0 as u32);
             wr(DMA_WRITE_ADDR, read.as_mut_ptr() as u32);
             wr(DMA_TRANS_COUNT, read.len() as u32);
+            core::sync::atomic::fence(core::sync::atomic::Ordering::Release);
             wr(DMA_CTRL_TRIG, DMA_RX_CTRL);
         }
         if !self.push(deadline, cmd) {
@@ -376,8 +378,10 @@ impl PioSpi {
     }
 
     /// Stop the read DMA (a transfer that timed out).
+    /// RP2350-E5: disable the channel before aborting it.
     #[inline(always)]
     fn dma_abort(&mut self) {
+        wr(DMA_AL1_CTRL, DMA_RX_CTRL & !1);
         wr(DMA_CHAN_ABORT, 1 << DMA_CH);
         while rd(DMA_CHAN_ABORT) & (1 << DMA_CH) != 0 {}
     }
@@ -543,7 +547,8 @@ static mut STATE: cyw43::State = cyw43::State::new();
 static mut NET: Option<cyw43::NetDriver<'static>> = None;
 static READY: AtomicBool = AtomicBool::new(false);
 
-fn net() -> Option<&'static mut cyw43::NetDriver<'static>> {
+/// SAFETY: caller must ensure no other reference to `NET` is live.
+unsafe fn net() -> Option<&'static mut cyw43::NetDriver<'static>> {
     // SAFETY: only core1's radio service touches it, from one place at a
     // time (the driver future publishes it before the service reads it).
     unsafe { (*addr_of_mut!(NET)).as_mut() }
@@ -941,7 +946,7 @@ pub struct RadioService<F> {
 }
 
 // SAFETY: built on core 0 before core 1 starts, then used by core 1 only.
-unsafe impl<F> Send for RadioService<F> {}
+unsafe impl<F: Send> Send for RadioService<F> {}
 
 impl<F: Future<Output = ()>> RadioService<F> {
     /// `bring_up_ms`: how long the chip may take to come up before the
@@ -1040,14 +1045,18 @@ impl<F: Future<Output = ()>> RadioService<F> {
     /// Not inlined: it is placed in SRAM by name (core1.x), and inlined
     /// into core1_loop it would grow that past what SRAM has room for.
     #[inline(never)]
-    pub fn poll(&mut self) {
+    pub fn poll(self: Pin<&mut Self>) {
+        // SAFETY: `self` is pinned; only `self.fut` is structurally pinned
+        // and we never move `self.fut` out.
+        let this = unsafe { self.get_unchecked_mut() };
         let mut cx = Context::from_waker(waker());
         // Linux -> radio: as many frames as the driver takes. A frame
         // Linux has queued starts the stall clock, sent or not.
-        if !io::TX.is_empty() && self.unanswered_since == 0 {
-            self.unanswered_since = io::now_us();
+        if !io::TX.is_empty() && this.unanswered_since == 0 {
+            this.unanswered_since = io::now_us();
         }
-        if let Some(d) = net() {
+        // SAFETY: core1's radio service is the sole consumer of `NET`.
+        if let Some(d) = unsafe { net() } {
             while !io::TX.is_empty() {
                 let Some(tx) = d.transmit(&mut cx) else { break };
                 io::TX.pop_with(|f| tx.consume(f.len(), |b| b.copy_from_slice(f)));
@@ -1057,17 +1066,17 @@ impl<F: Future<Output = ()>> RadioService<F> {
                 }
             }
         }
-        self.set_rx_room();
-        self.poll_driver();
+        this.set_rx_room();
+        this.poll_driver();
         if RX_HELD.swap(false, Ordering::Relaxed) {
-            self.rx_held = self.rx_held.wrapping_add(1);
-            io::wr(io::DBG_NET_RX_HELD, self.rx_held);
+            this.rx_held = this.rx_held.wrapping_add(1);
+            io::wr(io::DBG_NET_RX_HELD, this.rx_held);
         }
         if RADIO.load(Ordering::Relaxed) == RADIO_STARTING && !READY.load(Ordering::Relaxed) {
             let now = io::now_us();
-            if self.t0 == 0 {
-                self.t0 = now;
-            } else if now - self.t0 > self.bring_up_us {
+            if this.t0 == 0 {
+                this.t0 = now;
+            } else if now - this.t0 > this.bring_up_us {
                 rprintln!("[wifi] radio did not come up; eth0 stays down");
                 RADIO.store(RADIO_ABSENT, Ordering::Release);
                 io::wr(io::NET_RADIO, RADIO_ABSENT);
@@ -1075,16 +1084,17 @@ impl<F: Future<Output = ()>> RadioService<F> {
             }
             return;
         }
-        let Some(d) = net() else { return };
+        // SAFETY: core1's radio service is the sole consumer of `NET`.
+        let Some(d) = (unsafe { net() }) else { return };
         // radio -> Linux, while there's room (the rest waits in the driver,
         // and then in the chip: `rx_gate`)
         let mut got = false;
-        self.rx_unknown = false;
+        this.rx_unknown = false;
         loop {
             let room = io::RX.has_room();
             if room {
-                self.rx_head_at = 0;
-            } else if !self.linux_rx_stalled() {
+                this.rx_head_at = 0;
+            } else if !this.linux_rx_stalled() {
                 break;
             }
             let Some((rx, _tx)) = d.receive(&mut cx) else {
@@ -1093,21 +1103,21 @@ impl<F: Future<Output = ()>> RadioService<F> {
                     // the channel is empty: whatever `RX_READ` counted that
                     // never reached it (a frame the driver couldn't parse)
                     // is gone
-                    self.rx_taken = RX_READ.load(Ordering::Relaxed);
+                    this.rx_taken = RX_READ.load(Ordering::Relaxed);
                 } else {
-                    self.rx_unknown = true;
+                    this.rx_unknown = true;
                 }
                 break;
             };
-            self.rx_taken = self.rx_taken.wrapping_add(1);
+            this.rx_taken = this.rx_taken.wrapping_add(1);
             if !room {
                 rx.consume(|_| ());
-                self.rx_discarded = self.rx_discarded.wrapping_add(1);
-                io::wr(io::DBG_NET_RX_DISCARDED, self.rx_discarded);
+                this.rx_discarded = this.rx_discarded.wrapping_add(1);
+                io::wr(io::DBG_NET_RX_DISCARDED, this.rx_discarded);
                 continue;
             }
-            let answered = &mut self.unanswered_since;
-            let lease = &mut self.lease;
+            let answered = &mut this.unanswered_since;
+            let lease = &mut this.lease;
             io::RX.push_with(|slot| {
                 rx.consume(|b| {
                     // a unicast frame (to us): the link passes traffic
@@ -1154,20 +1164,20 @@ impl<F: Future<Output = ()>> RadioService<F> {
             // Linux asked for a rejoin (/sys/class/net/eth0/rejoin): handled
             // as a stalled link, so it tests that path
             io::wr(io::NET_CMD, 0);
-            self.unanswered_since = 0;
+            this.unanswered_since = 0;
             STALLED.store(true, Ordering::Relaxed);
         } else if !up {
             // a link that is down is the control task's to handle
-            self.unanswered_since = 0;
-        } else if self.unanswered_since != 0 && io::now_us() - self.unanswered_since > self.stall_us
+            this.unanswered_since = 0;
+        } else if this.unanswered_since != 0 && io::now_us() - this.unanswered_since > this.stall_us
         {
-            self.unanswered_since = 0;
+            this.unanswered_since = 0;
             STALLED.store(true, Ordering::Relaxed);
-        } else if self.lease.0 != [0; 4]
-            && self.lease.1 != [0; 4]
-            && io::now_us() >= self.next_keepalive
+        } else if this.lease.0 != [0; 4]
+            && this.lease.1 != [0; 4]
+            && io::now_us() >= this.next_keepalive
         {
-            self.cold_keepalive(d, &mut cx);
+            this.cold_keepalive(d, &mut cx);
         }
         if got {
             io::ring_other(BELL_NET);

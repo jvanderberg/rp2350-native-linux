@@ -16,6 +16,7 @@
 #include <fcntl.h>
 #include <errno.h>
 #include <signal.h>
+#include <limits.h>
 #include <dirent.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -26,6 +27,29 @@
 #define REQ_MAX  2048
 #define IO_BUF   4096
 #define TIMEOUT  10             /* seconds a client may stall */
+
+static char docroot[PATH_MAX];
+static size_t docroot_len;
+
+static int inside_docroot(const char *fspath)
+{
+    char resolved[PATH_MAX];
+
+    if (!realpath(fspath, resolved))
+        return 0;
+    if (docroot_len == 1 && docroot[0] == '/')
+        return resolved[0] == '/';
+    return strncmp(resolved, docroot, docroot_len) == 0 &&
+           (resolved[docroot_len] == '\0' || resolved[docroot_len] == '/');
+}
+
+static void log_sanitized(const char *s)
+{
+    for (; *s; s++) {
+        unsigned char c = (unsigned char)*s;
+        putchar(c >= 0x20 && c != 0x7f ? (int)c : '?');
+    }
+}
 
 static const struct { const char *ext, *type; } mime[] = {
     { "html", "text/html; charset=utf-8" },
@@ -190,12 +214,12 @@ static int send_listing(int fd, const char *fspath, const char *urlpath,
     }
     for (i = 0; i < n; i++) {
         if (f) {
-            char full[1024];
+            char full[REQ_MAX + 280];
             struct stat st;
             int isdir;
 
-            snprintf(full, sizeof full, "%s/%s", fspath, list[i]->d_name);
-            if (stat(full, &st) == 0) {
+            if (snprintf(full, sizeof full, "%s/%s", fspath, list[i]->d_name) < (int)sizeof full &&
+                inside_docroot(full) && stat(full, &st) == 0) {
                 isdir = S_ISDIR(st.st_mode);
                 fputs("<a href=\"", f);
                 put_url(f, list[i]->d_name);
@@ -279,12 +303,15 @@ static int serve(int fd, char *req, char **path_out)
 
     if (path[0] != '/' || url_decode(path) < 0)
         return reply(fd, 400, "Bad Request", NULL, head_only);
+    /* Collapse leading slashes so GET //dir cannot emit Location: //dir/. */
+    while (path[0] == '/' && path[1] == '/')
+        path++;
     *path_out = path;
     if (strstr(path, "/."))
         return reply(fd, 404, "Not Found", NULL, head_only);
 
     snprintf(fspath, sizeof fspath, ".%s", path);
-    if (stat(fspath, &st) < 0)
+    if (!inside_docroot(fspath) || stat(fspath, &st) < 0)
         return reply(fd, 404, "Not Found", NULL, head_only);
 
     if (S_ISDIR(st.st_mode)) {
@@ -311,7 +338,7 @@ static int serve(int fd, char *req, char **path_out)
             return 301;
         }
         strcat(fspath, "index.html");
-        if (stat(fspath, &st) == 0 && S_ISREG(st.st_mode))
+        if (inside_docroot(fspath) && stat(fspath, &st) == 0 && S_ISREG(st.st_mode))
             return send_file(fd, fspath, &st, head_only);
         fspath[strlen(fspath) - 10] = 0;
         return send_listing(fd, fspath, path, head_only);
@@ -339,10 +366,11 @@ int main(int argc, char **argv)
         }
     if (optind < argc)
         dir = argv[optind];
-    if (chdir(dir) < 0) {
+    if (chdir(dir) < 0 || !realpath(".", docroot)) {
         perror(dir);
         return 1;
     }
+    docroot_len = strlen(docroot);
     signal(SIGPIPE, SIG_IGN);
 
     srv = socket(AF_INET, SOCK_STREAM, 0);
@@ -383,7 +411,9 @@ int main(int argc, char **argv)
         code = serve(fd, req, &path);
         close(fd);
         if (!quiet && code) {
-            printf("%s %d %s\n", inet_ntoa(peer.sin_addr), code, path);
+            printf("%s %d ", inet_ntoa(peer.sin_addr), code);
+            log_sanitized(path);
+            putchar('\n');
             fflush(stdout);
         }
     }

@@ -70,6 +70,30 @@ docker run --rm -v "$PWD/out:/out" -v "$PWD:/native:ro" -v $WORK_VOLUME:/work --
     chown builder /work; chown -R builder /out
     su builder -c "/native/tools/extras-gcc.sh /out/release/rp2350-extras-$2.zip /native/tinyrust-board/target/tinyrust-board.tar /out/tinyrust/obj /out/xweb/xweb"
   ' _ "$(id -u):$(id -g)" "$V" 2>&1 | tee out/extras-gcc.log
+cat > "$R/NOTICE.txt" <<EOF
+rp2350-native-linux $V — Third-Party Licenses and Source Notices
+
+Project source and build scripts (MIT, with Linux kernel drivers under GPL-2.0-only):
+  https://github.com/jvanderberg/rp2350-native-linux (tag/commit $V)
+
+1. Infineon CYW43439 Wi-Fi Firmware (embedded in nativeboot inside the UF2):
+   Redistributed under the Infineon Permissive Binary License v1.0.
+EOF
+cat boot/firmware/LICENSE-permissive-binary-license-1.0.txt >> "$R/NOTICE.txt"
+cat >> "$R/NOTICE.txt" <<EOF
+
+2. Open-Source Components (GPL-2.0 / GPL-3.0 / LGPL-2.1 / MIT / BSD):
+   The UF2 image contains compiled binaries including Linux 6.12 (GPL-2.0-only),
+   BusyBox (GPL-2.0), uClibc-ng (LGPL-2.1), musl (MIT), TinyCC (LGPL-2.1-or-later),
+   Dropbear (MIT), htop (GPL-2.0), nano (GPL-3.0), bc (GPL-2.0+/LGPL-2.1+), lrzsz (GPL-2.0),
+   libgpiod (LGPL-2.1), and i2c-tools (GPL-2.0). Complete corresponding source
+   build definitions, pinned upstream revisions, and patches are provided in
+   the repository at tag/commit $V.
+
+3. Extras bundle (rp2350-extras-$V.zip):
+   Includes sources and license texts for extras (Wolf4SDL, doomgeneric,
+   Vim, zip/unzip), tinyrust, xweb, and MMBasic Anywhere.
+EOF
 if command -v sha256sum >/dev/null; then sum="sha256sum"; else sum="shasum -a 256"; fi
-(cd $R && $sum -- *.uf2 *.zip > SHA256SUMS)
+(cd $R && $sum -- *.uf2 *.zip NOTICE.txt > SHA256SUMS)
 ls -l $R

@@ -12,9 +12,10 @@ typed on with USB keyboards. Setup turns both on. The text is a grid of
 character cells that Linux writes into SRAM, each a glyph and one of 256
 colour pairs. Core 1 turns each line into a few words for a PIO state
 machine, which makes the line's pixels, and the DMA sends them to the
-RP2350's HSTX, which serialises them as TMDS on GP12–GP19. There is no
-framebuffer: the grid, its font, the pairs and the PIO's words fit in
-64 KiB. The board boots into glassterm on the display
+RP2350's HSTX, which serialises them as TMDS on GP12–GP19. The same
+172 KiB SRAM display area doubles as a graphics framebuffer when a console
+switches to graphics mode (for `crystalx`, Doom, Wolfenstein 3D, or MMBasic).
+The board boots into glassterm on the display
 ([`extras/glassterm`](../extras/glassterm/README.md)), a terminal with 256
 colours; the kernel's console itself has 16.
 
@@ -113,7 +114,7 @@ changes. `off` stops the HSTX, its clock and its DMA (nothing toggles near
 the radio) and keeps the grid, which comes back with the display; with the
 USB port taking keyboards it would leave no console, so it needs `-f`.
 
-The display can't be turned on under Linux if setup had it off: its 64 KiB
+The display can't be turned on under Linux if setup had it off: its 172 KiB
 of SRAM are then Linux's (`sram-text`).
 
 Underneath, `/sys/module/rp2350_glass/parameters/mode` takes a number
@@ -130,7 +131,7 @@ are on the USB console only, and the screen shows a test pattern (the 16
 palette colours in a white frame) until Linux's console driver takes it.
 
 With the display on, the stub (`boot/src/fdt.rs`) turns on the
-`display@20058000` node, takes 64 KiB from the top of `sram-text` for the
+`display@2003d000` node, takes 172 KiB from the top of `sram-text` for the
 display area, and adds the display to the kernel's consoles:
 
 | USB port | Kernel consoles | `/dev/console` and its getty |
@@ -188,7 +189,7 @@ black, so the screen would show black bands. Choose another font then
 **The display area** (`boot/glass/src/area.rs`, mirrored in
 `rp2350-glass.h`) is 172 KiB at 0x2003D000, all of `sram-text` but its
 first 4 KiB (the MTD stays, so the kernel's root keeps its number). Its
-first 0x25900 bytes are Linux's: a header (the mode, the modes there are,
+first 0x25940 bytes are Linux's: a header (the mode, the modes there are,
 a mode change and its acknowledgement, what is shown, the grid's shape and
 cell size, the cursor, a blank flag, a framebuffer's format and palette),
 then either text or a framebuffer over the same SRAM. Text is the grid
@@ -204,10 +205,10 @@ glassterm draws, and the board's X server (`xserver/`).
 **The framebuffer** (`boot/glass/src/fb.rs`): 640x480 or 320x200 pixels
 of 4 bits (16 colours) or 2 (4), from a palette of 16 RGB565 colours, at
 0x100 in the area (over the text), shown 640 wide in the middle of the mode (320x200
-doubled to 640x400, black above and below). 320x200 can also have 8-bit
-pixels (256 colours, `FEATURE_DEPTH8`), from a palette of 256 RGB565
-colours at 0x25700, just under the pointer's picture; two such
-framebuffers fit, so it flips too (Doom uses it, `extras/doom/`). Only the console on view
+doubled to 640x400, black above and below). 320x200 and 320x240 (`FEATURE_TALL8`)
+can also have 8-bit pixels (256 colours, `FEATURE_DEPTH8`), from a palette of
+256 RGB565 colours at 0x25700, just under the pointer's picture; two 320x200x8
+framebuffers fit for page flipping (Doom and Wolfenstein 3D use it). Only the console on view
 has the display, so text and a framebuffer never need the SRAM at once:
 the driver keeps the console's font and puts it back when a console
 takes the display back. A program shows its framebuffer by writing the

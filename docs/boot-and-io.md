@@ -77,17 +77,17 @@ covered by the CRC.
 ### The root password
 
 Setup keeps root's password as a SHA-256-crypt hash (`$5$`, 5000 rounds, a
-16-character salt from the times of the keys pressed in setup:
-`boot/rootpw`), never the password itself. The stub hands it to Linux in
-the device tree (`/chosen/rp2350,root-hash`). The kernel takes the property
-out of the live tree and wipes it there, because `/proc/device-tree` is
-readable by everyone, and offers the hash to root alone as
+16-character salt mixed from the RP2350 hardware TRNG and setup keystroke
+timings: `boot/rootpw`), never the password itself. The stub hands it to
+Linux in the device tree (`/chosen/rp2350,root-hash`). The kernel takes the
+property out of the live tree and wipes it there, because `/proc/device-tree`
+is readable by everyone, and offers the hash to root alone as
 `/proc/rp2350/root_hash` (`linux/mach-rp2350/board.c`). `overlay-init`
 writes it into root's `/etc/shadow` entry in the overlay. So the console,
-telnet and SSH logins all ask for it, and Dropbear accepts it as well as
-public keys. A `passwd` lasts until reboot, as any change outside `/home`
-does: each boot starts from setup's password. With none set, root's
-password stays empty, as in the image.
+telnet, and `crystalx-web` logins all require it; Dropbear SSH is built for
+public-key logins only (`atrans/dropbear-localoptions.h`). A `passwd` lasts
+until reboot, as any change outside `/home` does: each boot starts from
+setup's password. With none set, root's password stays empty, as in the image.
 
 **When setup opens.** When the sector holds no valid config (a new board
 starts in setup and waits for a terminal); after two boots in a row that
@@ -206,7 +206,7 @@ and those of the Linux peripherals that stay on; and `status = "disabled"`
 on i2c0, i2c1, spi0 or the ADC when core 1 has one of their pins, or SPI0
 for the SD card. On an RP2350A, GP30–47 are reserved and the ADC is off.
 The boot banner lists what was turned off. With the HDMI display on, it
-also turns on the display (and keyboard) nodes, takes the display's 64 KiB
+also turns on the display (and keyboard) nodes, takes the display's 172 KiB
 from `sram-text`, and adds `tty0` to the kernel's consoles
 ([display.md](display.md#what-linux-sees)).
 

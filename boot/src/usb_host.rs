@@ -307,7 +307,7 @@ impl Bus for RpBus {
         let mut data1 = true;
         while got < want {
             let n = self.transaction(t, SIE_RECEIVE_DATA, mps, data1).await?;
-            let n = n.min(want - got);
+            let n = n.min(want - got).min(mps);
             for i in 0..n {
                 // SAFETY: DPRAM, read a byte at a time
                 buf[got + i] = unsafe { core::ptr::read_volatile((EPX_DATA + i) as *const u8) };
@@ -447,7 +447,9 @@ impl IoKeys {
     /// carry; what doesn't fit waits for the next call.
     fn flush(&mut self) {
         while let Some(mut h) = self.held {
-            if io::KBD_SLOTS - rd(io::KBD_TAIL).wrapping_sub(rd(io::KBD_HEAD)) < MOUSE_ROOM {
+            if io::KBD_SLOTS.saturating_sub(rd(io::KBD_TAIL).wrapping_sub(rd(io::KBD_HEAD)))
+                < MOUSE_ROOM
+            {
                 return;
             }
             let take = |v: &mut i32| {

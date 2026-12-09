@@ -956,7 +956,7 @@ static int row_at(int x, int y)
     if (x < b_procs.x || x >= b_procs.x + b_procs.w || y < rows_y)
         return -1;
     r = (y - rows_y) / row_h;
-    return r < rows_visible && scroll + r < nprocs ? scroll + r : -1;
+    return r >= 0 && r < rows_visible && r < MAXROWS && scroll + r < nprocs ? scroll + r : -1;
 }
 
 /* The column heading at (x, y), or -1. */

@@ -201,9 +201,9 @@ int pio_add_program_at_offset(PIO pio, const pio_program_t *p, uint offset)
     }
     for (uint i = 0; i < p->length; i++) {
         uint16_t ins = p->instructions[i];
-        /* JMPs are relative to the program's start */
+        /* JMPs are relative to the program's start (5-bit PC in bits 4:0) */
         if (ins >> 13 == 0)
-            ins += offset;
+            ins = (uint16_t)((ins & ~0x1fu) | ((ins + offset) & 0x1fu));
         pio->instr_mem[offset + i] = ins;
     }
     b->used |= prog_mask(p, offset);
@@ -409,14 +409,29 @@ static uint rel(PIO pio, uint n)
 static int bases_for(const pio_sm_config *c)
 {
     uint8_t pins[5] = { c->out_base, c->set_base, c->in_base, c->sideset_base, c->jmp_pin };
+    uint counts[5] = {
+        (c->pinctrl >> 20) & 0x3fu,
+        (c->pinctrl >> 26) & 7u,
+        c->shiftctrl & 0x1fu,
+        ((c->pinctrl >> 29) & 7u) > ((c->execctrl >> 30) & 1u)
+            ? ((c->pinctrl >> 29) & 7u) - ((c->execctrl >> 30) & 1u)
+            : 1u,
+        1u,
+    };
     int ok = 3;
 
     for (int i = 0; i < 5; i++) {
+        uint lo, hi;
+
         if (!(c->pins_set >> i & 1))
             continue;
-        if (pins[i] >= 32)
+        lo = pins[i];
+        hi = lo + (counts[i] > 1 ? counts[i] - 1 : 0);
+        if (hi >= 48)
+            return 0;
+        if (hi >= 32)
             ok &= ~1;
-        if (pins[i] < 16)
+        if (lo < 16)
             ok &= ~2;
     }
     return ok;
@@ -425,13 +440,13 @@ static int bases_for(const pio_sm_config *c)
 int pio_sm_set_config(PIO pio, uint sm, const pio_sm_config *c)
 {
     int ok = bases_for(c);
-    uint base = pio->gpiobase & 16;
+    struct block *b = blk(pio);
 
-    if (sm > 3 || !ok) {
+    if (!b || sm > 3 || !ok) {
         errno = EINVAL;
         return -1;
     }
-    struct block *b = blk(pio);
+    uint base = pio->gpiobase & 16;
     if (!(ok >> (base ? 1 : 0) & 1)) {
         /* the other base: only while nothing runs on this one and no other
          * machine has pins set for it (they would point elsewhere) */
@@ -615,7 +630,7 @@ int pio_sm_set_consecutive_pindirs(PIO pio, uint sm, uint pin, uint count, bool 
 {
     uint64_t m;
 
-    if (pin + count > 48 || count > 32) {
+    if (pin > 48 || count > 32 || count > 48 - pin) {
         errno = EINVAL;
         return -1;
     }

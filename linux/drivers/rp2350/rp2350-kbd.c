@@ -103,7 +103,7 @@ static irqreturn_t rpkbd_irq(int irq, void *data)
 		return IRQ_NONE;
 	head = readl(k->io + RPIO_KBD_HEAD);
 	tail = readl(k->io + RPIO_KBD_TAIL);
-	rmb();
+	rpio_rmb();
 	while (head != tail) {
 		void __iomem *slot = k->io + RPIO_KBD_RING + (head % RPIO_KBD_SLOTS) * RPIO_KBD_SLOT;
 		u32 w = readl(slot);
@@ -123,7 +123,7 @@ static irqreturn_t rpkbd_irq(int irq, void *data)
 		}
 		head++;
 	}
-	mb();
+	rpio_mb();
 	writel(head, k->io + RPIO_KBD_HEAD);
 	return IRQ_HANDLED;
 }

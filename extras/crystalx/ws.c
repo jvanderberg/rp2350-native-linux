@@ -314,8 +314,12 @@ static void ws_handle_app_msg(struct ws_session *s, const uint8_t *msg, size_t l
     case C_TERM_INPUT:
         if (len > 5) {
             struct term_slot *t = find_term(s, get_u32_le(msg + 1));
-            if (t)
-                buf_append(&t->pty_out, msg + 5, len - 5);
+            if (t) {
+                size_t add = len - 5;
+                if (buf_avail(&t->pty_out) + add > PEER_OUT_MAX ||
+                    buf_append(&t->pty_out, msg + 5, add) < 0)
+                    term_close_slot(s, t, 1);
+            }
         }
         break;
     case C_TERM_RESIZE:
@@ -342,8 +346,12 @@ static void ws_handle_app_msg(struct ws_session *s, const uint8_t *msg, size_t l
     case C_X11_DATA:
         if (len > 5) {
             struct x11_conn *x = find_x11(s, get_u32_le(msg + 1));
-            if (x)
-                buf_append(&x->out, msg + 5, len - 5);
+            if (x) {
+                size_t add = len - 5;
+                if (buf_avail(&x->out) + add > PEER_OUT_MAX ||
+                    buf_append(&x->out, msg + 5, add) < 0)
+                    x11_close_slot(s, x, 1);
+            }
         }
         break;
     case C_X11_CLOSE:
@@ -417,12 +425,22 @@ void ws_parse_frames(struct ws_session *s)
             s->closing = 1;
             break;
         } else if (opcode == 0x9) {
-            if (ws_queue_frame(s, 0xa, payload, (size_t)plen) < 0)
+            if (!fin || plen > 125 || ws_queue_frame(s, 0xa, payload, (size_t)plen) < 0) {
                 s->closing = 1;
+                break;
+            }
         } else if (opcode == 0xa) {
-            /* Pong */
+            if (!fin || plen > 125) {
+                s->closing = 1;
+                break;
+            }
         } else if (opcode == 0x1 || opcode == 0x2) {
-            if (fin && s->frag_opcode == 0) {
+            if (s->frag_opcode != 0) {
+                /* RFC 6455: new data frame while a fragmented message is open */
+                s->closing = 1;
+                break;
+            }
+            if (fin) {
                 if (opcode == 0x2)
                     ws_handle_app_msg(s, payload, (size_t)plen);
             } else {

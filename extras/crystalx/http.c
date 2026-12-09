@@ -181,8 +181,14 @@ static void upgrade_to_ws(struct http_conn *h, const char *ws_key, size_t hdr_en
     memcpy(hello + 17, g_hostname, hlen_host);
     ws_queue_frame(s, 0x2, hello, 17 + hlen_host);
 
-    if (h->rlen > hdr_end)
-        buf_append(&s->in, h->rbuf + hdr_end, h->rlen - hdr_end);
+    if (h->rlen > hdr_end) {
+        if (buf_append(&s->in, h->rbuf + hdr_end, h->rlen - hdr_end) < 0) {
+            s->fd = -1;
+            ws_destroy(s);
+            http_send_error(h, 500, "Out of Memory");
+            return;
+        }
+    }
 
     g_ws[slot] = s;
     h->fd = -1;
@@ -337,6 +343,7 @@ void http_on_read(struct http_conn *h)
         return;
     }
     h->rlen += (size_t)r;
+    h->last_active = monotonic_sec();
     h->rbuf[h->rlen] = '\0';
 
     for (i = 0; i + 3 < h->rlen; i++) {
@@ -364,6 +371,7 @@ void http_on_write(struct http_conn *h)
                 return;
             }
             h->woff += (size_t)w;
+            h->last_active = monotonic_sec();
             if (h->woff < h->wlen)
                 return;
         }
@@ -388,6 +396,19 @@ void http_on_write(struct http_conn *h)
     }
 }
 
+void http_reap_idle(void)
+{
+    long now = monotonic_sec();
+    int i;
+
+    for (i = 0; i < MAX_HTTP; i++) {
+        if (g_http[i].state != HTTP_FREE &&
+            now - g_http[i].last_active >= HTTP_TIMEOUT_S) {
+            http_close(&g_http[i]);
+        }
+    }
+}
+
 void accept_http(int lfd)
 {
     for (;;) {
@@ -405,6 +426,7 @@ void accept_http(int lfd)
                 g_http[i].state = HTTP_READ_REQ;
                 g_http[i].fd = cfd;
                 g_http[i].file_fd = -1;
+                g_http[i].last_active = monotonic_sec();
                 placed = 1;
                 break;
             }

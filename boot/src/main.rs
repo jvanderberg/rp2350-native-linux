@@ -130,12 +130,12 @@ fn core1_loop(io: Io, sys_hz: u32) -> ! {
     }
     let mut con = Some(io.con);
     // the radio's service (and its driver future) stays in this frame
-    let mut radio = wifi::RadioService::new(io.radio.run(), RADIO_BRING_UP_MS);
+    let mut radio = core::pin::pin!(wifi::RadioService::new(io.radio.run(), RADIO_BRING_UP_MS));
     let mut sd = io.sd;
-    let mut sound_buf = sound::DmaBuf::new();
+    let sound_buf = sound::DmaBuf::new();
     let mut sound = io
         .sound
-        .map(|cfg| sound::SoundService::start(&mut sound_buf, cfg, sys_hz));
+        .map(|cfg| sound::SoundService::start(&sound_buf, cfg, sys_hz));
     let started = io::now_us();
     // wake sources for wfi; nothing is taken (PRIMASK stays set), but for
     // the display's NMI, which PRIMASK doesn't mask
@@ -174,7 +174,7 @@ fn core1_loop(io: Io, sys_hz: u32) -> ! {
         if let Some(s) = sound.as_mut() {
             s.poll();
         }
-        radio.poll();
+        radio.as_mut().poll();
         if let Some(s) = sound.as_mut() {
             s.poll();
         }
@@ -194,7 +194,7 @@ fn core1_loop(io: Io, sys_hz: u32) -> ! {
             {
                 // the console's done: the port is a host from here
                 drop(con.take());
-                keyboard_loop(&mut radio, &mut sd, &mut sound);
+                keyboard_loop(radio.as_mut(), &mut sd, &mut sound);
             }
         }
         sleep(io.display);
@@ -205,7 +205,7 @@ fn core1_loop(io: Io, sys_hz: u32) -> ! {
 /// console. In flash (not core1.x's `core1_loop`): the host isn't a hot path.
 #[inline(never)]
 fn keyboard_loop<F: core::future::Future<Output = ()>>(
-    radio: &mut wifi::RadioService<F>,
+    mut radio: core::pin::Pin<&mut wifi::RadioService<F>>,
     sd: &mut sd::SdService,
     sound: &mut Option<sound::SoundService<'_>>,
 ) -> ! {
@@ -228,7 +228,7 @@ fn keyboard_loop<F: core::future::Future<Output = ()>>(
         if let Some(s) = sound.as_mut() {
             s.poll();
         }
-        radio.poll();
+        radio.as_mut().poll();
         if let Some(s) = sound.as_mut() {
             s.poll();
         }
@@ -247,7 +247,7 @@ fn keyboard_loop<F: core::future::Future<Output = ()>>(
 #[inline(always)]
 fn sleep(display: bool) {
     loop {
-        if io::PARK_REQ.load(Ordering::Relaxed) {
+        if io::park_requested() {
             return;
         }
         cortex_m::asm::wfi();
@@ -628,6 +628,7 @@ fn boot_linux(r: Rest) -> ! {
     let sd = sd::SdService::new(
         sd::BoardSd::new(sd::SdPins(cfg.sd), resets, peri_hz, sys_hz, cfg.pio0_base()),
         cfg.sd_hz(sys_hz),
+        mem,
     );
     let bus = match config::sd_spi(cfg.sd) {
         Some(0) => "SPI0",

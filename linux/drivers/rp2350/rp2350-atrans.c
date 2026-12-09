@@ -142,7 +142,7 @@ void xip_flush_all(void)
 		XF(0); XF(1); XF(2); XF(3); XF(4); XF(5); XF(6); XF(7);
 #undef XF
 	}
-	mb();
+	dsb(sy);
 }
 
 /*
@@ -408,7 +408,7 @@ bool rp2350_atrans_access_ok(unsigned long addr, unsigned long size)
 	 * second iovec must succeed, as on stock Linux */
 	if (!size)
 		return true;
-	if (addr - ATRANS_WINDOW < ATRANS_MAX)
+	if (addr - ATRANS_WINDOW < ATRANS_MAX || addr - ATRANS_TEXT < ATRANS_TMAX)
 		atrans_self_in(mm, ATRANS_SWIN_UACCESS);	/* back from swap */
 	/* not the thread pointer word: user mode may not write it, and a
 	 * privileged write there faults (MPU region 1 is read-only) */
@@ -418,9 +418,13 @@ bool rp2350_atrans_access_ok(unsigned long addr, unsigned long size)
 		return true;
 	/* the shared text and SRAM text, for reading: the write paths (put_user,
 	 * copy_to_user, clear_user, futex ops) refuse them, patched in
-	 * asm/uaccess.h and asm/futex.h (rp2350_atrans_ro) */
+	 * asm/uaccess.h and asm/futex.h (rp2350_atrans_ro). Only accept the text
+	 * window while both the process (ATRANS7 mapped) and its text block are
+	 * resident. */
 	win = mm_tsize(mm);
-	if (win && addr >= ATRANS_TEXT && size <= win && addr - ATRANS_TEXT <= win - size)
+	if (mm->context.atrans_kva && win && mm->context.atrans->text &&
+	    READ_ONCE(mm->context.atrans->text->kva) &&
+	    addr >= ATRANS_TEXT && size <= win && addr - ATRANS_TEXT <= win - size)
 		return true;
 	win = mm_hsize(mm);
 	return win && addr >= RP2350_SRAM_UTEXT && size <= win &&
@@ -443,7 +447,15 @@ bool rp2350_atrans_gone(unsigned long addr)
 	struct mm_struct *mm = current->mm;
 
 	atrans_self_in(mm, ATRANS_SWIN_UACCESS);	/* back from swap */
-	return !mm || !mm->context.atrans_kva || addr - ATRANS_WINDOW >= mm->context.atrans_size;
+	if (!mm || !mm->context.atrans_kva)
+		return true;
+	if (addr - ATRANS_TEXT < ATRANS_TMAX) {
+		struct rp2350_atrans_mm *a = mm->context.atrans;
+
+		return !a || !a->text || !READ_ONCE(a->text->kva) ||
+		       addr - ATRANS_TEXT >= a->text->size;
+	}
+	return addr - ATRANS_WINDOW >= mm->context.atrans_size;
 }
 EXPORT_SYMBOL(rp2350_atrans_gone);
 
@@ -482,9 +494,15 @@ EXPORT_SYMBOL(rp2350_atrans_task_size_max);
 unsigned long rp2350_atrans_str_max(unsigned long addr)
 {
 	struct mm_struct *mm = current->mm;
-	unsigned long tsize = mm_tsize(mm), hsize = mm_hsize(mm);
+	unsigned long tsize, hsize;
 
-	if (tsize && addr >= ATRANS_TEXT && addr < ATRANS_TEXT + tsize)
+	if (mm && mm->context.atrans && addr - ATRANS_TEXT < ATRANS_TMAX)
+		atrans_self_in(mm, ATRANS_SWIN_UACCESS);
+	tsize = mm_tsize(mm);
+	hsize = mm_hsize(mm);
+	if (tsize && mm && mm->context.atrans_kva && mm->context.atrans &&
+	    mm->context.atrans->text && READ_ONCE(mm->context.atrans->text->kva) &&
+	    addr >= ATRANS_TEXT && addr < ATRANS_TEXT + tsize)
 		return ATRANS_TEXT + tsize;
 	if (hsize && addr >= RP2350_SRAM_UTEXT && addr < RP2350_SRAM_UTEXT + hsize)
 		return RP2350_SRAM_UTEXT + hsize;
@@ -988,8 +1006,6 @@ void set_block(struct mm_struct *mm, unsigned long kva, unsigned long size)
 	mm->total_vm = size >> PAGE_SHIFT;	/* swap-out sets the size it had */
 	atrans_rss_set(mm, MM_ANONPAGES, size >> PAGE_SHIFT);
 	atrans_rss_set(mm, MM_FILEPAGES, mm_tsize(mm) >> PAGE_SHIFT);
-	if (kva && atrans_pool_has(kva))
-		atrans_pool_own(kva, mm, NULL);		/* movable from now on */
 }
 
 /* May the pool move this block now? (rp2350-atrans-pool.c) */
@@ -1317,15 +1333,26 @@ in_place:
 		 * have no kva lines (block_alloc).
 		 */
 		if (!atrans_pool_has(okva) || loaded != okva) {
+			bool reload = loaded != okva;
+
 			xip_flush_all();
-			*clean = ATRANS_WINDOW;
+			*clean = reload ? ATRANS_WINDOW + ATRANS_TPSIZE : ATRANS_WINDOW;
+			atrans_map(okva, size);
+			set_block(mm, okva, size);
+			if (reload)
+				text_map(mm);
+			mpu_confine(mm);
+			if (reload)
+				tp_store(current_thread_info()->tp_value[0]);
 		} else {
 			*clean = ATRANS_WINDOW + old;
+			atrans_map(okva, size);
+			set_block(mm, okva, size);
+			mpu_confine(mm);
 		}
-		atrans_map(okva, size);
-		set_block(mm, okva, size);
-		mpu_confine(mm);
 		local_irq_restore(flags);
+		if (atrans_pool_has(okva))
+			atrans_pool_own(okva, mm, NULL);
 		st.live_bytes += size - old;
 		st.grows_inplace++;
 		return 0;
@@ -1366,6 +1393,8 @@ in_place:
 	mpu_confine(mm);
 	tp_store(current_thread_info()->tp_value[0]);	/* not copied */
 	local_irq_restore(flags);
+	if (atrans_pool_has(kva))
+		atrans_pool_own(kva, mm, NULL);
 	*clean = ATRANS_WINDOW + ATRANS_TPSIZE;		/* (tp_store's line) */
 	block_free(okva, old);
 	c = cycles() - c0;
@@ -1856,6 +1885,14 @@ void rp2350_atrans_text_out(struct mm_struct *mm)
 	text_maybe_evict(t);
 }
 
+bool rp2350_atrans_text_needs_in(struct mm_struct *mm)
+{
+	struct rp2350_atrans_mm *a = mm->context.atrans;
+	struct atrans_text *t = a ? a->text : NULL;
+
+	return t && (a->text_out || !READ_ONCE(t->kva));
+}
+
 int rp2350_atrans_text_in(struct mm_struct *mm)
 {
 	struct rp2350_atrans_mm *a = mm->context.atrans;
@@ -1863,10 +1900,12 @@ int rp2350_atrans_text_in(struct mm_struct *mm)
 
 	if (!t)
 		return 0;
-	if (a->text_out) {
+	if (READ_ONCE(a->text_out)) {
 		mutex_lock(&text_lock);
-		a->text_out = false;
-		t->out--;
+		if (a->text_out) {
+			a->text_out = false;
+			t->out--;
+		}
 		mutex_unlock(&text_lock);
 	}
 	return READ_ONCE(t->kva) ? 0 : text_load(t);
@@ -2289,12 +2328,18 @@ int rp2350_atrans_dup(struct mm_struct *oldmm, struct mm_struct *mm)
 	mm->total_vm = 0;
 	if (oldmm != current->mm)
 		return -EINVAL;
-	/* swapped out while fork slept (allocating, or for the mmap lock,
-	 * which dup_mmap has let go of by now) */
-	if (atrans_self_in(oldmm, ATRANS_SWIN_LOCKED))
+	/* Hold oldmm->mmap_lock for write so no sibling thread mutates brk/mmap
+	 * or pins oldmm while TIF_ATRANS_LOCKED lets compaction move oldmm's block. */
+	mmap_write_lock(oldmm);
+	/* swapped out while fork slept (allocating, or waiting for mmap_lock) */
+	if (atrans_self_in(oldmm, ATRANS_SWIN_LOCKED)) {
+		mmap_write_unlock(oldmm);
 		return -ENOMEM;
-	if (!oldmm->context.atrans_kva)
+	}
+	if (!oldmm->context.atrans_kva) {
+		mmap_write_unlock(oldmm);
 		return -EINVAL;
+	}
 	/*
 	 * From here on the parent copies from its window, and anything that
 	 * sleeps (kmemdup's reclaim too) would let another task's reclaim
@@ -2306,6 +2351,7 @@ int rp2350_atrans_dup(struct mm_struct *oldmm, struct mm_struct *mm)
 	a = kmemdup(oldmm->context.atrans, sizeof(*a), GFP_KERNEL);
 	if (!a) {
 		atrans_alloc_end(prev);
+		mmap_write_unlock(oldmm);
 		return -ENOMEM;
 	}
 	/*
@@ -2317,6 +2363,7 @@ int rp2350_atrans_dup(struct mm_struct *oldmm, struct mm_struct *mm)
 	 */
 	a->swap = NULL;
 	a->keep = NULL;			/* (its swap slots are the parent's) */
+	a->text_out = false;
 	a->zkey = 0;
 	if (a->text)
 		text_hold(a->text);		/* shared, not copied */
@@ -2336,6 +2383,7 @@ int rp2350_atrans_dup(struct mm_struct *oldmm, struct mm_struct *mm)
 		kva = block_alloc(size = used);
 	if (!kva) {
 		atrans_alloc_end(prev);
+		mmap_write_unlock(oldmm);
 		pr_info_ratelimited("rp2350-atrans: %s[%d] fork: no %lu KiB block\n",
 				    current->comm, task_pid_nr(current), size >> 10);
 		return -ENOMEM;
@@ -2344,7 +2392,10 @@ int rp2350_atrans_dup(struct mm_struct *oldmm, struct mm_struct *mm)
 	c0 = cycles();
 	n = copy_used(oldmm, kva, current_pt_regs()->ARM_sp);
 	atrans_alloc_end(prev);
+	mmap_write_unlock(oldmm);
 	set_block(mm, kva, size);
+	if (atrans_pool_has(kva))
+		atrans_pool_own(kva, mm, NULL);
 	c = cycles() - c0;
 	st.forks++;
 	st.fork_bytes += n;
@@ -2481,8 +2532,13 @@ int rp2350_atrans_show_maps(struct seq_file *m, struct mm_struct *mm)
 		seq_printf(m, "%08lx-%08lx ---p 00000000 00:00 0", ATRANS_TEXT + a->text->size,
 			   ATRANS_TEND);
 		seq_pad(m, ' ');
-		seq_printf(m, "[text %#lx, %lu KiB, %d users]\n", a->text->kva - CONFIG_DRAM_BASE,
-			   a->text->size >> 10, a->text->users);
+		if (a->text->kva)
+			seq_printf(m, "[text %#lx, %lu KiB, %d users]\n",
+				   a->text->kva - CONFIG_DRAM_BASE,
+				   a->text->size >> 10, a->text->users);
+		else
+			seq_printf(m, "[text evicted, %lu KiB, %d users]\n",
+				   a->text->size >> 10, a->text->users);
 		if (a->text->hot_end) {
 			/* the SRAM text (from the file, like the text window),
 			 * then the rest of its region, as for the text window */
@@ -2736,6 +2792,8 @@ static int load_atrans_binary(struct linux_binprm *bprm)
 	if (!kva)
 		goto out;
 	set_block(bprm->mm, kva, size);
+	if (atrans_pool_has(kva))
+		atrans_pool_own(kva, bprm->mm, NULL);
 
 	ret = begin_new_exec(bprm);		/* switches to bprm->mm: window = block */
 	if (ret)
