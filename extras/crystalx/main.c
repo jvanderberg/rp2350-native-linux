@@ -53,8 +53,6 @@ static void reap_children(void)
     int i, j;
 
     while ((pid = waitpid(-1, NULL, WNOHANG)) > 0) {
-        http_reap_idle();
-
         for (i = 0; i < MAX_WS; i++) {
             struct ws_session *s = g_ws[i];
             if (!s)
@@ -213,6 +211,8 @@ int main(int argc, char **argv)
         tags[nfds].kind = FD_LISTEN;
         nfds++;
 
+        http_reap_idle();
+
         for (i = 0; i < MAX_HTTP; i++) {
             if (g_http[i].state == HTTP_FREE)
                 continue;
@@ -223,8 +223,6 @@ int main(int argc, char **argv)
             tags[nfds].a = i;
             nfds++;
         }
-
-        http_reap_idle();
 
         for (i = 0; i < MAX_WS; i++) {
             struct ws_session *s = g_ws[i];
@@ -360,9 +358,10 @@ int main(int argc, char **argv)
                     }
                 }
                 /* (poll's POLLIN is off above WS_HIGH_WATER, but other
-                 * reads in the same pass can have passed it) */
-                if ((rev & (POLLHUP | POLLERR)) ||
-                    ((rev & POLLIN) && buf_avail(&s->out) < WS_HIGH_WATER)) {
+                 * reads in the same pass can have passed it; gate POLLHUP
+                 * reads too so s->out stays within WS_OUT_KEEP) */
+                if ((rev & (POLLIN | POLLHUP | POLLERR)) &&
+                    buf_avail(&s->out) < WS_HIGH_WATER) {
                     uint8_t tmp[IO_CHUNK];
                     ssize_t r = read(t->ptm_fd, tmp, sizeof tmp);
                     if (r > 0) {
@@ -370,6 +369,8 @@ int main(int argc, char **argv)
                     } else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
                         term_close_slot(s, t, 1);
                     }
+                } else if (rev & POLLERR) {
+                    term_close_slot(s, t, 1);
                 }
                 break;
             }
@@ -399,8 +400,8 @@ int main(int argc, char **argv)
                         break;
                     }
                 }
-                if ((rev & (POLLHUP | POLLERR)) ||
-                    ((rev & POLLIN) && buf_avail(&s->out) < WS_HIGH_WATER)) {
+                if ((rev & (POLLIN | POLLHUP | POLLERR)) &&
+                    buf_avail(&s->out) < WS_HIGH_WATER) {
                     uint8_t tmp[IO_CHUNK];
                     ssize_t r = read(x->fd, tmp, sizeof tmp);
                     if (r > 0) {
@@ -408,6 +409,8 @@ int main(int argc, char **argv)
                     } else if (r == 0 || (errno != EAGAIN && errno != EWOULDBLOCK && errno != EINTR)) {
                         x11_close_slot(s, x, 1);
                     }
+                } else if (rev & POLLERR) {
+                    x11_close_slot(s, x, 1);
                 }
                 break;
             }

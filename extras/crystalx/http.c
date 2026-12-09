@@ -198,11 +198,77 @@ static void upgrade_to_ws(struct http_conn *h, const char *ws_key, size_t hdr_en
         ws_parse_frames(s);
 }
 
+/*
+ * RFC 9110 §13.1.2 If-None-Match weak comparison across all If-None-Match
+ * header lines in req[0..hdr_end]: matches "*" or any comma-separated quoted
+ * entity-tag (stripping optional "W/" prefix) equal to opaque_tag.
+ */
+static int if_none_match_matches(const char *req, size_t hdr_end, const char *opaque_tag)
+{
+    const char *p = req;
+    const char *end = req + hdr_end;
+    size_t tag_len = strlen(opaque_tag);
+
+    while (p < end && *p != '\n')
+        p++;
+    if (p < end)
+        p++;
+
+    while (p < end) {
+        const char *line_end = p;
+        while (line_end < end && *line_end != '\r' && *line_end != '\n')
+            line_end++;
+        if (line_end == p)
+            break;
+        if ((size_t)(line_end - p) > 14 &&
+            strncasecmp(p, "If-None-Match:", 14) == 0) {
+            const char *v = p + 14;
+            while (v < line_end) {
+                const char *tok_start, *tok_end;
+                while (v < line_end && (*v == ' ' || *v == '\t' || *v == ','))
+                    v++;
+                if (v >= line_end)
+                    break;
+                if (*v == '*') {
+                    const char *after = v + 1;
+                    while (after < line_end && (*after == ' ' || *after == '\t'))
+                        after++;
+                    if (after == line_end || *after == ',')
+                        return 1;
+                }
+                if (v + 2 <= line_end && v[0] == 'W' && v[1] == '/')
+                    v += 2;
+                if (v < line_end && *v == '"') {
+                    tok_start = v;
+                    v++;
+                    while (v < line_end && *v != '"')
+                        v++;
+                    if (v < line_end && *v == '"') {
+                        v++;
+                        tok_end = v;
+                        if ((size_t)(tok_end - tok_start) == tag_len &&
+                            memcmp(tok_start, opaque_tag, tag_len) == 0)
+                            return 1;
+                    }
+                } else {
+                    while (v < line_end && *v != ',')
+                        v++;
+                }
+            }
+        }
+        p = line_end;
+        if (p < end && *p == '\r') p++;
+        if (p < end && *p == '\n') p++;
+    }
+    return 0;
+}
+
 static void http_serve_asset(struct http_conn *h, size_t hdr_end, int is_head,
                              const char *filename, const char *ctype,
-                             int gzipped, const char *new_sid)
+                             int gzipped, int vary_ae, const char *new_sid)
 {
-    char full[768], cookie_hdr[128], etag[64], inm[128];
+    char full[768], cookie_hdr[128], opaque_tag[64], etag[72];
+    const char *vary_hdr = vary_ae ? "Vary: Accept-Encoding\r\n" : "";
     struct stat st;
     int fd, n;
 
@@ -219,8 +285,10 @@ static void http_serve_asset(struct http_conn *h, size_t hdr_end, int is_head,
     }
     fcntl(fd, F_SETFD, FD_CLOEXEC);
 
-    snprintf(etag, sizeof etag, "W/\"%llx-%llx\"",
-             (unsigned long long)st.st_size, (unsigned long long)st.st_mtime);
+    snprintf(opaque_tag, sizeof opaque_tag, "\"%llx-%llx%s\"",
+             (unsigned long long)st.st_size, (unsigned long long)st.st_mtime,
+             gzipped ? "-gz" : "");
+    snprintf(etag, sizeof etag, "W/%s", opaque_tag);
 
     cookie_hdr[0] = '\0';
     if (new_sid && new_sid[0]) {
@@ -228,17 +296,17 @@ static void http_serve_asset(struct http_conn *h, size_t hdr_end, int is_head,
                  "Set-Cookie: crystalx_sid=%s; Path=/; HttpOnly; SameSite=Strict\r\n",
                  new_sid);
     }
-    if (http_find_header(h->rbuf, hdr_end, "If-None-Match", inm, sizeof inm) &&
-        strstr(inm, etag) != NULL) {
+    if (if_none_match_matches(h->rbuf, hdr_end, opaque_tag)) {
         close(fd);
         n = snprintf((char *)h->wbuf, sizeof h->wbuf,
                      "HTTP/1.1 304 Not Modified\r\n"
                      "ETag: %s\r\n"
                      "%s"
+                     "%s"
                      "Cache-Control: no-cache\r\n"
                      "Connection: close\r\n"
                      "\r\n",
-                     etag, cookie_hdr);
+                     etag, vary_hdr, cookie_hdr);
         h->wlen = n > 0 ? (size_t)n : 0;
         h->woff = 0;
         h->file_fd = -1;
@@ -250,6 +318,7 @@ static void http_serve_asset(struct http_conn *h, size_t hdr_end, int is_head,
                  "Content-Type: %s\r\n"
                  "%s"
                  "%s"
+                 "%s"
                  "ETag: %s\r\n"
                  "Content-Length: %llu\r\n"
                  "Cache-Control: no-cache\r\n"
@@ -258,6 +327,7 @@ static void http_serve_asset(struct http_conn *h, size_t hdr_end, int is_head,
                  ctype,
                  cookie_hdr,
                  gzipped ? "Content-Encoding: gzip\r\n" : "",
+                 vary_hdr,
                  etag,
                  (unsigned long long)st.st_size);
     h->wlen = n > 0 ? (size_t)n : 0;
@@ -318,11 +388,11 @@ static void http_process_request(struct http_conn *h, size_t hdr_end)
     }
 
     if (strcmp(target, "/") == 0 || strcmp(target, "/index.html") == 0) {
-        http_serve_asset(h, hdr_end, is_head, "index.html", "text/html; charset=utf-8", 0, new_sid);
+        http_serve_asset(h, hdr_end, is_head, "index.html", "text/html; charset=utf-8", 0, 0, new_sid);
         return;
     }
     if (strcmp(target, "/app.js") == 0) {
-        http_serve_asset(h, hdr_end, is_head, "app.js", "text/javascript; charset=utf-8", 0, new_sid);
+        http_serve_asset(h, hdr_end, is_head, "app.js", "text/javascript; charset=utf-8", 0, 0, new_sid);
         return;
     }
     if (strcmp(target, "/crystalx.wasm") == 0) {
@@ -330,14 +400,14 @@ static void http_process_request(struct http_conn *h, size_t hdr_end)
         snprintf(gz_path, sizeof gz_path, "%s/crystalx.wasm.gz", g_asset_dir);
         if (http_find_header(h->rbuf, hdr_end, "Accept-Encoding", ae, sizeof ae) &&
             ci_contains(ae, "gzip") && file_exists(gz_path)) {
-            http_serve_asset(h, hdr_end, is_head, "crystalx.wasm.gz", "application/wasm", 1, new_sid);
+            http_serve_asset(h, hdr_end, is_head, "crystalx.wasm.gz", "application/wasm", 1, 1, new_sid);
             return;
         }
-        http_serve_asset(h, hdr_end, is_head, "crystalx.wasm", "application/wasm", 0, new_sid);
+        http_serve_asset(h, hdr_end, is_head, "crystalx.wasm", "application/wasm", 0, 1, new_sid);
         return;
     }
     if (strcmp(target, "/crystalx.wasm.gz") == 0) {
-        http_serve_asset(h, hdr_end, is_head, "crystalx.wasm.gz", "application/wasm", 1, new_sid);
+        http_serve_asset(h, hdr_end, is_head, "crystalx.wasm.gz", "application/wasm", 1, 0, new_sid);
         return;
     }
 
