@@ -58,7 +58,7 @@ writes it: Linux's flash routine refuses that sector.
 | Display | off, or an HDMI mode ([HDMI display and USB keyboards](display.md)) |
 | HDMI pins | the + pins of the CK, D0, D1 and D2 pairs in GP12–19 (the DVI Sock's by default; `14 12 16 18` for Adafruit's 22-pin HSTX FPC and its DVI adapter) |
 | I2S audio | off (the default), or `LRC BCLK DIN` for a 3-pin I2S DAC/amplifier such as a MAX98357A: any three distinct pins within one 32-GPIO PIO window (GP0–31 or GP16–47); Enter types the three pins (empty turns it off). Reserved and named (`I2S_LRC`, `I2S_BCLK`, `I2S_DIN`) for Linux and passed in `/chosen/rp2350,i2s-pins` |
-| USB port (Linux) | the console, or a host for keyboards (only with the display on) |
+| USB port (Linux) | the console (always composite console + USB Ethernet; USB Ethernet backs `eth0` when Wi-Fi is off or unconfigured), or keyboards (only with the display on) |
 | Setup countdown | 0–60 s, 10 by default |
 
 Setup's **Home (/home)** line isn't part of the config. It shows what the
@@ -294,14 +294,26 @@ with no console. A change that makes rustc inline more into
 `STUB_CARGO_FLAGS=--no-default-features ./load.sh` builds the stub with all
 of core 1's code in flash.
 
-### Console
+### Console and USB Ethernet
 
-The console is a USB CDC-ACM port (`/dev/cu.usbmodemnative1` on a Mac), and
-the kernel's tty, console and earlycon over the SRAM rings
-(`rp2350-ringcon.c`, `ttyRC0`). Opening the port at 1200 baud and then
-closing it reboots the board into BOOTSEL; `load.sh` uses this. When the
-USB port takes keyboards there is no console there under Linux (the HDMI
-display is the console): `reboot bootsel` or `reboot config` brings it back.
+The USB port in console mode enumerates as a composite CDC-ACM serial port
+(`/dev/cu.usbmodemnative1` on a Mac) plus a CDC-ECM Ethernet adapter
+(`boot/src/usb_ecm.rs`). The serial port backs the kernel's tty, console and
+earlycon over the SRAM rings (`rp2350-ringcon.c`, `ttyRC0`); opening it at
+1200 baud and then closing it reboots the board into BOOTSEL (`load.sh` uses
+this).
+
+When Wi-Fi is turned off in setup (or no Wi-Fi network is configured), core 1
+keeps the radio powered off and bridges Ethernet frames directly between the
+USB CDC-ECM bulk endpoints and `rp2350-net.c` (`eth0`) using per-chip MACs
+derived from RP2350 OTP `CHIPID`. If no DHCP server answers on USB Ethernet,
+`udhcpc` assigns an `arping`-probed RFC 3927 `169.254.x.y/16` link-local
+address so `ssh root@rp2350.local` works over USB without host configuration.
+When Wi-Fi is enabled with a configured network, USB Ethernet reports link
+disconnected so the host leaves the USB interface inactive and Wi-Fi backs
+`eth0`. When the USB port takes keyboards there is no USB console or USB
+Ethernet under Linux (the HDMI display is the console): `reboot bootsel` or
+`reboot config` brings setup back.
 
 ### Wi-Fi
 

@@ -247,11 +247,13 @@ S
 chmod 755 "$T/sbin/overlay-init"
 
 # ---- network ------------------------------------------------------------------------
-# eth0 is the Wi-Fi radio on core 1 (it joins the network in the board
-# config itself, and joins again when the link stays down). DHCP
-# starts in the background at once, so boot doesn't wait for a lease.
-# Without an MMU, udhcpc -b (which daemonizes by re-executing itself) dies:
-# it runs with -f, put in the background by the shell instead.
+# eth0 is backed by core 1 (Wi-Fi when enabled, or composite USB CDC-ECM
+# Ethernet in console mode when Wi-Fi is off/unconfigured). DHCP starts in the
+# background at once so boot doesn't wait for a lease; if no DHCP server
+# answers on a live link (e.g. direct USB Ethernet without Internet Sharing),
+# 50-linklocal assigns an RFC 3927 169.254.x.y/16 address while udhcpc keeps
+# retrying in the background. Without an MMU, udhcpc -b (which daemonizes by
+# re-executing itself) dies: it runs with -f, backgrounded by the shell.
 cat > "$T/etc/network/interfaces" <<'N'
 auto lo
 iface lo inet loopback
@@ -259,9 +261,42 @@ iface lo inet loopback
 auto eth0
 iface eth0 inet manual
   up ip link set eth0 up
-  up udhcpc -f -R -i eth0 -p /var/run/udhcpc.eth0.pid </dev/null >/dev/null 2>&1 &
+  up udhcpc -f -R -t 3 -T 2 -A 15 -i eth0 -p /var/run/udhcpc.eth0.pid </dev/null >/dev/null 2>&1 &
   down kill $(cat /var/run/udhcpc.eth0.pid) 2>/dev/null; ip link set eth0 down
 N
+mkdir -p "$T/usr/share/udhcpc/default.script.d"
+cat > "$T/usr/share/udhcpc/default.script.d/50-linklocal" <<'S'
+#!/bin/sh
+# RFC 3927 IPv4 link-local fallback (169.254.1.0 - 169.254.254.255) when DHCP
+# gets no reply on USB CDC-ECM Ethernet (plugged directly into a host without
+# Internet Sharing / DHCP). Restricted to USB transport so slow Wi-Fi DHCP
+# never assigns a link-local address. udhcpc keeps retrying in the background
+# and replaces this address if a DHCP lease later arrives.
+[ "$1" = "leasefail" ] || exit 0
+[ -n "${interface:-}" ] || exit 0
+[ "$(cat "/sys/class/net/$interface/transport" 2>/dev/null)" = "usb" ] || exit 0
+[ "$(cat "/sys/class/net/$interface/carrier" 2>/dev/null)" = "1" ] || exit 0
+ip -4 addr show dev "$interface" 2>/dev/null | grep -q "inet " && exit 0
+mac=$(cat "/sys/class/net/$interface/address" 2>/dev/null)
+h1=${mac%:*}; h1=${h1##*:}
+h2=${mac##*:}
+case "$h1" in [0-9a-fA-F][0-9a-fA-F]) ;; *) h1=50 ;; esac
+case "$h2" in [0-9a-fA-F][0-9a-fA-F]) ;; *) h2=02 ;; esac
+a=$(( $(printf '%d' "0x$h1") % 254 + 1 ))
+b=$(( $(printf '%d' "0x$h2") % 254 + 1 ))
+i=0
+while [ "$i" -lt 8 ]; do
+  ip="169.254.$a.$b"
+  if ! command -v arping >/dev/null 2>&1 || arping -D -q -c 2 -w 2 -I "$interface" "$ip"; then
+    /sbin/ifconfig "$interface" "$ip" netmask 255.255.0.0 broadcast 169.254.255.255 up
+    exit 0
+  fi
+  a=$(( (a + 37) % 254 + 1 ))
+  b=$(( (b + 73) % 254 + 1 ))
+  i=$((i + 1))
+done
+S
+chmod 755 "$T/usr/share/udhcpc/default.script.d/50-linklocal"
 # When the link comes back after a loss (core 1 rejoined), ask udhcpc to
 # renew at once: the lease may have changed, or the network may be another.
 # watchd (S42watchd) runs "S41linkwatch event CARRIER" when it changes.

@@ -53,7 +53,7 @@ through a powered hub (or an OTG adapter that injects power).
 |---|---|
 | Display | off, or one of the modes below |
 | HDMI pins | the + pins of CK, D0, D1 and D2, e.g. `14 12 18 16` (the DVI Sock's) |
-| USB port (Linux) | the console, or keyboards (only with the display on) |
+| USB port (Linux) | the console (composite console + USB Ethernet when Wi-Fi is off/unconfigured), or keyboards (only with the display on) |
 
 The pixel clock comes from the system clock through the HSTX's divider,
 so a mode needs a CPU speed that is a whole multiple of it. All the modes

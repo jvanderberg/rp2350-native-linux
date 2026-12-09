@@ -14,6 +14,7 @@ use usb_device::prelude::*;
 use usbd_serial::SerialPort;
 
 use crate::io::{rd, wr};
+use crate::usb_ecm::UsbEcm;
 
 pub const RING: usize = 0x2008_0000;
 pub const MAGIC: usize = RING;
@@ -124,34 +125,55 @@ fn ring_putc(b: u8) {
 
 pub struct Console {
     serial: SerialPort<'static, hal::usb::UsbBus>,
+    ecm: UsbEcm<'static, hal::usb::UsbBus>,
     usb: UsbDevice<'static, hal::usb::UsbBus>,
     progress: u32,
 }
 
 impl Console {
+    #[inline(never)]
     #[unsafe(link_section = ".text.cold.boot")]
-    pub fn new(usb_bus: &'static UsbBusAllocator<hal::usb::UsbBus>) -> Self {
+    pub fn new(usb_bus: &'static UsbBusAllocator<hal::usb::UsbBus>, ecm_enabled: bool) -> Self {
         let serial = SerialPort::new(usb_bus);
-        let usb = UsbDeviceBuilder::new(usb_bus, UsbVidPid(0x2e8a, 0x000a))
+        let ecm = UsbEcm::new(usb_bus, ecm_enabled);
+        let usb = UsbDeviceBuilder::new(usb_bus, UsbVidPid(0x2e8a, 0x000b))
             .strings(&[StringDescriptors::default()
                 .manufacturer("rp2350-linux")
-                .product("native Linux console")
+                .product("native Linux console + Ethernet")
                 .serial_number("native")])
             .unwrap()
-            .device_class(usbd_serial::USB_CLASS_CDC)
+            .max_packet_size_0(64)
+            .unwrap()
+            .composite_with_iads()
             .build();
         Console {
             serial,
+            ecm,
             usb,
             progress: rd(TIMERAWL),
         }
     }
 
-    /// One pass: USB, input into the in ring, the out ring to the host.
+    pub fn dev_mac(&self) -> [u8; 6] {
+        self.ecm.dev_mac()
+    }
+
+    pub fn rx_backpressured(&self) -> bool {
+        self.ecm.rx_backpressured()
+    }
+
+    /// One pass on core 0 (countdown / setup): console only; any incoming ECM
+    /// frames are drained without touching `io::RX`/`io::TX`.
     pub fn poll(&mut self) {
+        self.poll_with_net(false);
+    }
+
+    /// One pass on core 1: USB device poll, console rings, and (when
+    /// `net_active`) CDC-ECM Ethernet bridging over `io::RX`/`io::TX`.
+    pub fn poll_with_net(&mut self, net_active: bool) {
         let now = rd(TIMERAWL);
-        let serial = &mut self.serial;
-        self.usb.poll(&mut [serial]);
+        crate::usb_ecm::poll_usb(&mut self.usb, &mut self.serial, &mut self.ecm);
+        self.ecm.poll_io(net_active, self.usb.state());
         // input: only while there is room for a whole packet
         let in_tail = rd(IN_TAIL);
         if IN_SIZE.saturating_sub(in_tail.wrapping_sub(rd(IN_HEAD))) >= 64 {

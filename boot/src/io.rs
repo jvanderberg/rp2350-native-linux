@@ -36,7 +36,11 @@ pub const IO_VERSION: u32 = 1;
 
 // network control
 pub const NET: usize = IO + 0x40;
-pub const NET_RADIO: usize = NET; // 0 starting, 1 up, 2 absent
+pub const NET_RADIO: usize = NET; // 0 starting, 1 Wi-Fi up, 2 absent, 3 USB Ethernet
+pub const RADIO_STARTING: u32 = 0;
+pub const RADIO_UP: u32 = 1;
+pub const RADIO_ABSENT: u32 = 2;
+pub const RADIO_USB: u32 = 3;
 pub const NET_LINK: usize = NET + 0x04;
 pub const NET_MAC_LO: usize = NET + 0x08;
 pub const NET_MAC_HI: usize = NET + 0x0c;
@@ -322,6 +326,57 @@ impl Ring {
         let r = take(unsafe { core::slice::from_raw_parts((slot + 4) as *const u8, n) });
         fence(Ordering::SeqCst);
         wr(self.head, h.wrapping_add(1));
+        fence(Ordering::SeqCst);
         Some(r)
+    }
+    /// Producer: copy `data` into the free tail slot at byte offset `off`,
+    /// returning the slot's `tail` index. Call `commit_tail` once complete.
+    pub fn write_tail(&self, off: usize, data: &[u8]) -> Option<u32> {
+        let end = off.checked_add(data.len())?;
+        if !self.has_room() || end > NET_FRAME_MAX {
+            return None;
+        }
+        fence(Ordering::Acquire);
+        let t = rd(self.tail);
+        let slot = self.base + (t % NET_SLOTS) as usize * NET_SLOT;
+        // SAFETY: free ring slot; consumer does not read until `tail` advances.
+        let buf = unsafe { core::slice::from_raw_parts_mut((slot + 4) as *mut u8, NET_FRAME_MAX) };
+        buf[off..end].copy_from_slice(data);
+        Some(t)
+    }
+    /// Producer: publish `len` bytes previously written into `write_tail`.
+    pub fn commit_tail(&self, t: u32, len: usize) {
+        let slot = self.base + (t % NET_SLOTS) as usize * NET_SLOT;
+        wr(slot, len.min(NET_FRAME_MAX) as u32);
+        fence(Ordering::SeqCst);
+        wr(self.tail, t.wrapping_add(1));
+    }
+    /// Consumer: inspect the oldest published frame and copy up to `dst.len()`
+    /// bytes starting at byte offset `off`. Returns `(frame_len, copied, head)`
+    /// without keeping a shared-SRAM reference alive across `release_head`.
+    pub fn read_head_chunk(&self, off: usize, dst: &mut [u8]) -> Option<(usize, usize, u32)> {
+        let h = rd(self.head);
+        if rd(self.tail) == h {
+            return None;
+        }
+        fence(Ordering::SeqCst);
+        let slot = self.base + (h % NET_SLOTS) as usize * NET_SLOT;
+        let len = (rd(slot) as usize).min(NET_FRAME_MAX);
+        let copied = if off < len {
+            let n = (len - off).min(dst.len());
+            // SAFETY: published ring slot; producer does not overwrite until `head` advances.
+            let src = unsafe { core::slice::from_raw_parts((slot + 4 + off) as *const u8, n) };
+            dst[..n].copy_from_slice(src);
+            n
+        } else {
+            0
+        };
+        Some((len, copied, h))
+    }
+    /// Consumer: release the head slot read via `read_head_chunk`.
+    pub fn release_head(&self, h: u32) {
+        fence(Ordering::SeqCst);
+        wr(self.head, h.wrapping_add(1));
+        fence(Ordering::SeqCst);
     }
 }

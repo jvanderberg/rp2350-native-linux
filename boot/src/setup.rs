@@ -87,6 +87,7 @@ enum Row {
     Sd,
     SdClock,
     Wifi(usize),
+    WifiEnable,
     Ssid,
     Pass,
     RootPw,
@@ -108,7 +109,7 @@ enum Row {
     RebootSetup,
 }
 
-const ROWS: [Row; 31] = [
+const ROWS: [Row; 32] = [
     Row::Board,
     Row::Name,
     Row::Cpu,
@@ -121,6 +122,7 @@ const ROWS: [Row; 31] = [
     Row::Wifi(1),
     Row::Wifi(2),
     Row::Wifi(3),
+    Row::WifiEnable,
     Row::Ssid,
     Row::Pass,
     Row::RootPw,
@@ -425,9 +427,10 @@ fn value(st: &State, row: Row, l: &mut Line) {
                 "none: root logs in without one"
             });
         }
+        Row::WifiEnable => wifi_enable_text(l, c, c.wifi_off),
         Row::Ssid => {
             if c.ssid_len == 0 {
-                let _ = write!(l, "(none: no Wi-Fi)");
+                let _ = write!(l, "(none: USB Ethernet in console mode)");
             } else {
                 let _ = l.write_str(core::str::from_utf8(c.ssid()).unwrap_or("?"));
             }
@@ -542,10 +545,22 @@ fn sd_clock_name(v: i8) -> &'static str {
     SD_CLOCK_NAMES[(v - SD_SAFE) as usize]
 }
 
+fn wifi_enable_text(l: &mut Line, c: &Config, off: u8) {
+    let console = c.usb == USB_CONSOLE;
+    let _ = l.write_str(match (off != 0, c.ssid_len == 0, console) {
+        (true, _, true) => "off (USB Ethernet in console mode)",
+        (true, _, false) => "off (no network in keyboard mode)",
+        (false, true, true) => "on (no network set: USB Ethernet)",
+        (false, true, false) => "on (no network set)",
+        (false, false, true) => "on (USB Ethernet disabled)",
+        (false, false, false) => "on",
+    });
+}
+
 fn usb_text(l: &mut Line, usb: u8) {
     let _ = l.write_str(match usb {
         USB_KEYBOARD => "keyboards under Linux (the console is the display)",
-        _ => "the console",
+        _ => "the console (+ USB Ethernet when Wi-Fi is off)",
     });
 }
 
@@ -557,6 +572,7 @@ fn choices(row: Row) -> usize {
         Row::Cpu => CPU_PRESETS.len(),
         Row::Display => 1 + MODES.len(),
         Row::Usb => 2,
+        Row::WifiEnable => 2,
         Row::Board => boards::BOARDS.len(),
         Row::PsramHigh => 2,
         Row::Qmi => 2,
@@ -611,6 +627,7 @@ fn chosen(c: &Config, row: Row) -> Option<usize> {
         Row::Cpu => board::ORDER.iter().position(|&p| p == c.cpu),
         Row::Display => Some(usize::from(c.display)),
         Row::Usb => Some(usize::from(c.usb)),
+        Row::WifiEnable => Some(usize::from(c.wifi_off)),
         Row::Board => Some(usize::from(c.board)),
         Row::PsramHigh => Some(usize::from(c.psram_high)),
         Row::Qmi => Some(usize::from(c.qmi)),
@@ -633,6 +650,7 @@ fn choose(c: &mut Config, row: Row, i: usize) {
             }
         }
         Row::Usb => c.usb = i as u8,
+        Row::WifiEnable => c.wifi_off = i as u8,
         Row::Board => *c = with_own(Config::for_board(i as u8), c),
         Row::PsramHigh => c.psram_high = i as u8,
         Row::Qmi => c.qmi = i as u8,
@@ -688,6 +706,7 @@ fn choice_text(c: &Config, row: Row, i: usize, l: &mut Line) {
             }
         }
         Row::Usb => usb_text(l, i as u8),
+        Row::WifiEnable => wifi_enable_text(l, c, i as u8),
         Row::Board => {
             let _ = l.write_str(boards::get(i as u8).name);
         }
@@ -720,6 +739,7 @@ fn label(row: Row) -> &'static str {
         Row::Sd => "SD card pins",
         Row::SdClock => "SD card clock",
         Row::Wifi(i) => WIFI_LABELS[i],
+        Row::WifiEnable => "Wi-Fi",
         Row::Ssid => "Wi-Fi network",
         Row::Pass => "Wi-Fi passphrase",
         Row::RootPw => "Root password",
@@ -1875,6 +1895,7 @@ fn with_own(mut c: Config, from: &Config) -> Config {
     c.ssid_len = from.ssid_len;
     c.pass = from.pass;
     c.pass_len = from.pass_len;
+    c.wifi_off = from.wifi_off;
     c
 }
 
@@ -1954,7 +1975,13 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: Option<Config>, why: Why) -> ! {
                         unsafe { core::ptr::write_volatile(&mut e.buf[e.len], 0) };
                     }
                 }
-                Key::Enter => finish_edit(&mut st),
+                Key::Enter => {
+                    finish_edit(&mut st);
+                    if row == Row::Ssid {
+                        draw(hw, &st);
+                        continue;
+                    }
+                }
                 Key::Esc => {
                     // nothing typed for the root password stays behind
                     clear_edit(&mut st.edit);
@@ -2069,7 +2096,7 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: Option<Config>, why: Why) -> ! {
             }
             _ => continue,
         }
-        if row == Row::Display {
+        if matches!(row, Row::Display | Row::Usb) {
             draw(hw, &st);
             continue;
         }

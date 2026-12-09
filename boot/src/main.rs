@@ -49,6 +49,7 @@ mod psram;
 mod sd;
 mod setup;
 mod sound;
+mod usb_ecm;
 mod usb_host;
 mod video;
 mod wifi;
@@ -85,6 +86,7 @@ const CONSOLE_KEEP_MAX_US: u64 = 3_000_000;
 // ---- core 1: the I/O processor ----------------------------------------------------
 
 static mut USB_BUS: MaybeUninit<UsbBusAllocator<hal::usb::UsbBus>> = MaybeUninit::uninit();
+static mut CONSOLE: MaybeUninit<console::Console> = MaybeUninit::uninit();
 /// The config this boot runs with (the Wi-Fi network is borrowed from it).
 static mut CONFIG: config::Config = config::Config::DEFAULT;
 /// 23.5 KiB (6016 words): the radio's driver future lives on it. At most
@@ -94,6 +96,7 @@ static mut CONFIG: config::Config = config::Config::DEFAULT;
 static CORE1_STACK: hal::multicore::Stack<6016> = hal::multicore::Stack::new();
 
 const NVIC_ISER0: usize = 0xe000_e100;
+const NVIC_ICER0: usize = 0xe000_e180;
 const NVIC_ICPR0: usize = 0xe000_e280;
 const NVIC_ISPR0: usize = 0xe000_e200;
 const ICSR_PENDSTSET: u32 = 1 << 26;
@@ -110,14 +113,16 @@ const IRQ_SIO_BELL: u32 = 26;
 /// stack is tight (memory.x), so the radio's driver future is made here,
 /// on core 1's.
 struct Io {
-    con: console::Console,
-    radio: wifi::Radio,
+    con: &'static mut console::Console,
+    radio: Option<wifi::Radio>,
     sd: sd::SdService,
     /// The display runs (`video::start`): core 1 takes its NMI and the
     /// mode changes Linux asks for (`video::poll`).
     display: bool,
     /// The USB port takes keyboards once the boot messages are out.
     keyboard: bool,
+    /// The USB port runs composite CDC-ECM Ethernet (`eth0`) instead of Wi-Fi.
+    usb_net: bool,
     /// The I2S audio synth & mixer on PIO2 + DMA ch 6 (`sound::SoundService`).
     sound: Option<sound::SoundCfg>,
 }
@@ -131,7 +136,10 @@ fn core1_loop(io: Io, sys_hz: u32) -> ! {
     }
     let mut con = Some(io.con);
     // the radio's service (and its driver future) stays in this frame
-    let mut radio = core::pin::pin!(wifi::RadioService::new(io.radio.run(), RADIO_BRING_UP_MS));
+    let mut radio = core::pin::pin!(
+        io.radio
+            .map(|r| wifi::RadioService::new(r.run(), RADIO_BRING_UP_MS))
+    );
     let mut sd = io.sd;
     let sound_buf = sound::DmaBuf::new();
     let mut sound = io
@@ -170,12 +178,14 @@ fn core1_loop(io: Io, sys_hz: u32) -> ! {
         wr(NVIC_ICPR0, !0);
         wr(ICSR, ICSR_PENDSTCLR);
         if let Some(c) = con.as_mut() {
-            c.poll();
+            c.poll_with_net(io.usb_net);
         }
         if let Some(s) = sound.as_mut() {
             s.poll();
         }
-        radio.as_mut().poll();
+        if let Some(r) = radio.as_mut().as_pin_mut() {
+            r.poll();
+        }
         if let Some(s) = sound.as_mut() {
             s.poll();
         }
@@ -187,18 +197,19 @@ fn core1_loop(io: Io, sys_hz: u32) -> ! {
             video::poll();
         }
         if let Some(c) = con.as_mut() {
-            c.poll();
+            c.poll_with_net(io.usb_net);
             let t = io::now_us() - started;
             if io.keyboard
                 && t > CONSOLE_KEEP_US
                 && (console::out_empty() || t > CONSOLE_KEEP_MAX_US)
             {
                 // the console's done: the port is a host from here
-                drop(con.take());
+                let _ = con.take();
                 keyboard_loop(radio.as_mut(), &mut sd, &mut sound);
             }
         }
-        sleep(io.display);
+        let mask_usb = con.as_ref().is_some_and(|c| c.rx_backpressured());
+        sleep(io.display, mask_usb);
     }
 }
 
@@ -206,7 +217,7 @@ fn core1_loop(io: Io, sys_hz: u32) -> ! {
 /// console. In flash (not core1.x's `core1_loop`): the host isn't a hot path.
 #[inline(never)]
 fn keyboard_loop<F: core::future::Future<Output = ()>>(
-    mut radio: core::pin::Pin<&mut wifi::RadioService<F>>,
+    mut radio: core::pin::Pin<&mut Option<wifi::RadioService<F>>>,
     sd: &mut sd::SdService,
     sound: &mut Option<sound::SoundService<'_>>,
 ) -> ! {
@@ -229,7 +240,9 @@ fn keyboard_loop<F: core::future::Future<Output = ()>>(
         if let Some(s) = sound.as_mut() {
             s.poll();
         }
-        radio.as_mut().poll();
+        if let Some(r) = radio.as_mut().as_pin_mut() {
+            r.poll();
+        }
         if let Some(s) = sound.as_mut() {
             s.poll();
         }
@@ -238,25 +251,40 @@ fn keyboard_loop<F: core::future::Future<Output = ()>>(
             s.poll();
         }
         video::poll();
-        sleep(true);
+        sleep(true, false);
     }
 }
 
 /// Core 1 waits for its next wake (USB, the doorbell, the tick), unless core
 /// 0 is waiting for it to park. With the display on, the NMI ends a `wfi`
-/// too, every eight lines: that alone goes back to sleep.
+/// too, every eight lines: that alone goes back to sleep. When `mask_usb` is
+/// true (`io::RX` is transiently full and `read_ep` is left unread for USB
+/// NAK backpressure), disable `IRQ_USBCTRL` across `wfi` so the level-active
+/// USB interrupt does not spin core 1; Linux's `IRQ_SIO_BELL` or the 1 ms
+/// SysTick wakes it instead.
 #[inline(always)]
-fn sleep(display: bool) {
+fn sleep(display: bool, mask_usb: bool) {
+    if mask_usb {
+        wr(NVIC_ICER0, 1 << IRQ_USBCTRL);
+        wr(NVIC_ICPR0, 1 << IRQ_USBCTRL);
+    }
+    let wake_mask = if mask_usb {
+        1 << IRQ_SIO_BELL
+    } else {
+        1 << IRQ_USBCTRL | 1 << IRQ_SIO_BELL
+    };
     loop {
         if io::park_requested() {
-            return;
+            break;
         }
         cortex_m::asm::wfi();
-        let woken = rd(NVIC_ISPR0) & (1 << IRQ_USBCTRL | 1 << IRQ_SIO_BELL) != 0
-            || rd(ICSR) & ICSR_PENDSTSET != 0;
+        let woken = rd(NVIC_ISPR0) & wake_mask != 0 || rd(ICSR) & ICSR_PENDSTSET != 0;
         if !display || woken {
-            return;
+            break;
         }
+    }
+    if mask_usb {
+        wr(NVIC_ISER0, 1 << IRQ_USBCTRL);
     }
 }
 
@@ -472,7 +500,10 @@ fn early() -> Rest {
     // SAFETY: the bus allocator is built once, here, before core 1 runs.
     let usb_bus: &'static UsbBusAllocator<hal::usb::UsbBus> =
         unsafe { (*addr_of_mut!(USB_BUS)).write(UsbBusAllocator::new(usb)) };
-    let mut con = console::Console::new(usb_bus);
+    // SAFETY: `CONSOLE` is written once here before core 1 runs, then handed
+    // exclusively to core 1 via `Io`.
+    let con: &'static mut console::Console =
+        unsafe { (*addr_of_mut!(CONSOLE)).write(console::Console::new(usb_bus, cfg.usb_net())) };
     // the board's power switches (the RedBoard's SD card power) on before
     // setup or the boot looks at what they power
     cfg.board().power_up();
@@ -501,7 +532,7 @@ fn early() -> Rest {
     };
     let saved = loaded.ok();
     let mut hw = setup::Hw {
-        con: &mut con,
+        con: &mut *con,
         resets: &mut pac.RESETS,
         sys_hz,
         peri_hz,
@@ -570,7 +601,7 @@ fn early() -> Rest {
 
 /// What `early` hands the rest of the boot.
 struct Rest {
-    con: console::Console,
+    con: &'static mut console::Console,
     cfg: config::Config,
     ps: board::Psram,
     pio0: hal::pac::PIO0,
@@ -589,7 +620,7 @@ struct Rest {
 #[inline(never)]
 fn boot_linux(r: Rest) -> ! {
     let Rest {
-        mut con,
+        con,
         cfg,
         ps,
         pio0,
@@ -614,16 +645,34 @@ fn boot_linux(r: Rest) -> ! {
     // SAFETY: as above.
     let cfg: &'static config::Config = unsafe { &*addr_of!(CONFIG) };
 
-    // the Wi-Fi radio (PIO0); it comes up on core 1 while Linux boots. Set
-    // up before the SD card, which may be on PIO0 too: this resets PIO0.
+    // Either Wi-Fi (when enabled with a configured SSID) or composite USB
+    // CDC-ECM Ethernet (in console mode when Wi-Fi is off/unconfigured) backs
+    // Linux's `eth0`. PIO0 is reset before `BoardSd::new` in all paths because
+    // the SD card and HDMI text stream also use PIO0.
+    let wifi_active = cfg.wifi_active();
+    let usb_net = cfg.usb_net();
     let creds = wifi::Creds::from_config(cfg);
-    let radio = wifi::driver(
-        pio0,
-        resets,
-        sys_hz,
-        wifi::RadioPins(cfg.wifi, cfg.pio0_base()),
-        creds,
-    );
+    let radio = if wifi_active {
+        Some(wifi::driver(
+            pio0,
+            resets,
+            sys_hz,
+            wifi::RadioPins(cfg.wifi, cfg.pio0_base()),
+            creds,
+        ))
+    } else {
+        use hal::pio::PIOExt;
+        let _ = pio0.split(resets);
+        wr(0x5020_0168, u32::from(cfg.pio0_base()));
+        // Hold CYW43439 powered off so a warm reset doesn't leave the radio on.
+        pins::output(cfg.wifi[0], false);
+        if !usb_net {
+            // Keyboard mode with Wi-Fi off: report radio absent immediately so
+            // Linux's rp2350-net doesn't wait 10 s for a bring-up.
+            wr(io::NET_RADIO, io::RADIO_ABSENT);
+        }
+        None
+    };
 
     // the SD card, looked for now so a card that is in is there when Linux probes
     let sd = sd::SdService::new(
@@ -638,7 +687,7 @@ fn boot_linux(r: Rest) -> ! {
     };
     if sd.present() {
         say_now(
-            &mut con,
+            con,
             format_args!(
                 "nativeboot: SD card ({}): present, {} MHz\n",
                 bus,
@@ -646,20 +695,29 @@ fn boot_linux(r: Rest) -> ! {
             ),
         );
     } else {
-        say_now(
-            &mut con,
-            format_args!("nativeboot: SD card ({}): none\n", bus),
-        );
+        say_now(con, format_args!("nativeboot: SD card ({}): none\n", bus));
     }
 
-    match creds {
-        Some(c) => say(format_args!(
-            "nativeboot: Wi-Fi: joining {:?} in the background\n",
-            c.ssid()
-        )),
-        None => say(format_args!(
-            "nativeboot: Wi-Fi: no network configured (setup)\n"
-        )),
+    if usb_net {
+        let m = con.dev_mac();
+        say(format_args!(
+            "nativeboot: USB Ethernet (CDC-ECM): eth0 ({:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})\n",
+            m[0], m[1], m[2], m[3], m[4], m[5]
+        ));
+    } else if wifi_active {
+        if let Some(c) = creds {
+            say(format_args!(
+                "nativeboot: Wi-Fi: joining {:?} in the background\n",
+                c.ssid()
+            ));
+        }
+    } else {
+        let why = if cfg.wifi_off != 0 {
+            "Wi-Fi disabled"
+        } else {
+            "no Wi-Fi network set"
+        };
+        say(format_args!("nativeboot: network: off ({})\n", why));
     }
 
     // the device tree for Linux, before core 1 runs (the copy is in its RAM)
@@ -712,6 +770,7 @@ fn boot_linux(r: Rest) -> ! {
         sd,
         display,
         keyboard,
+        usb_net,
         sound,
     };
     let mut mc = hal::multicore::Multicore::new(&mut psm, &mut ppb, &mut fifo);
