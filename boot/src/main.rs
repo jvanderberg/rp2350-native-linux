@@ -423,7 +423,7 @@ fn early() -> Rest {
     // the config first: it has the CPU speed; after failed boots, the
     // stock speed, in case the saved one is what fails
     let loaded = config::Config::load();
-    let mut cfg = loaded.unwrap_or_else(|_| config::Config::defaults_from_flash());
+    let cfg = loaded.unwrap_or_else(|_| config::Config::defaults_from_flash());
     let cpu = if failed >= boot::FAILED_BOOTS_MAX {
         0
     } else {
@@ -498,7 +498,7 @@ fn early() -> Rest {
         _ if request == boot::REQ_SETUP => Some(setup::Why::Requested),
         _ => None,
     };
-    let mut saved = loaded.ok();
+    let saved = loaded.ok();
     let mut hw = setup::Hw {
         con: &mut con,
         resets: &mut pac.RESETS,
@@ -507,8 +507,10 @@ fn early() -> Rest {
         cpu,
     };
     let legacy = matches!(loaded, Err(config::Missing::Legacy));
+    // setup never comes back: it ends in a reset (into the saved settings,
+    // with no countdown, or into setup again)
     match why {
-        Some(w) => cfg = setup::run(&mut hw, cfg, &mut saved, w),
+        Some(w) => setup::run(&mut hw, cfg, saved, w),
         None if request != boot::REQ_NO_COUNTDOWN
             && cfg.countdown > 0
             && setup::countdown(hw.con, cfg.countdown) =>
@@ -518,17 +520,14 @@ fn early() -> Rest {
             } else {
                 setup::Why::Key
             };
-            cfg = setup::run(&mut hw, cfg, &mut saved, w);
+            setup::run(&mut hw, cfg, saved, w);
         }
         None => {}
     }
 
-    // the board, its power switches and the flash clock again, in case setup changed them
-    cfg.board().power_up();
-    board::flash_clock(sys_hz, cfg.qmi_max_hz());
     // PSRAM first: its setup puts the QMI in direct mode, when no other core
     // may fetch from flash (core 1 starts below)
-    let ps = loop {
+    let ps = {
         let want = if cfg.psram_cs == config::CS_AUTO {
             None
         } else {
@@ -544,13 +543,13 @@ fn early() -> Rest {
             }
         }
         match board::psram_init(want, &cands[..n], sys_hz, cfg.qmi_max_hz()) {
-            Ok(p) => break p,
+            Ok(p) => p,
             Err(e) => {
                 say_now(
                     hw.con,
                     format_args!("nativeboot: PSRAM init failed: {:?}\n", e),
                 );
-                cfg = setup::run(&mut hw, cfg, &mut saved, setup::Why::NoPsram);
+                setup::run(&mut hw, cfg, saved, setup::Why::NoPsram)
             }
         }
     };

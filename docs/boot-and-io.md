@@ -118,10 +118,14 @@ fell back from an overclock; pins the radio or the PSRAM has are
 refused), test the radio (it powers the chip and reads its bus test word,
 0xFEEDBEAD), test I2S audio (plays a continuous 1000 Hz Philips I2S sine
 wave at 32 kHz on the configured LRC, BCLK and DIN pins until any key is
-pressed), initialize `/home` (above), save and boot, boot the saved settings (dropping what was
-changed on the screen), and restore the defaults (the board's). Saving checks the config first:
+pressed), initialize `/home` (above), save, revert to the saved settings (dropping what was
+changed on the screen), restore the defaults (the board's), reboot, and reboot to setup. Saving checks the config first:
 no pin used twice, the SD pins on one SPI block, a passphrase of 8 to 63
-characters. A new CPU speed takes a reboot, which skips the countdown.
+characters; it stays on the screen and says whether it worked. Setup
+doesn't go on to boot Linux: Reboot resets the whole chip into the saved
+settings (skipping the countdown, at the saved CPU speed), and Reboot to
+setup opens setup again, as `reboot config` does. Both ask for a y first if
+the screen has changes that aren't saved.
 
 ### Boards
 
@@ -183,8 +187,8 @@ stops it if not), and `linux/mach-rp2350/board.c` feeds it once a second
 until `boot_ok`, then stops it. The kernel feeds it for two minutes at
 most, so a boot that hangs or panics, or never gets to `boot_ok`, resets
 the board and counts as a failed boot. At two, setup opens, with the clocks
-at the stock 150 MHz in case the saved speed is what fails; saving (or
-booting the saved settings) goes back to the saved speed.
+at the stock 150 MHz in case the saved speed is what fails; setup's Reboot
+goes back to the saved speed.
 
 **`reboot config`.** `/sbin/reboot` is a script that writes `config` to
 `/proc/rp2350/next_boot` before it runs BusyBox's reboot; the next boot

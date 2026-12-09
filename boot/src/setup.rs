@@ -14,6 +14,11 @@
 //! name, Wi-Fi pins and network, root password, HDMI pins, I2S pins, countdown) or
 //! runs the action, Esc cancels, Ctrl-L draws the screen again.
 //!
+//! Setup doesn't boot Linux itself: Save writes the config and stays,
+//! Revert goes back to what is saved, and Reboot (into the saved settings,
+//! with no countdown) or Reboot to setup reset the whole chip, after a y if
+//! the screen has changes that aren't saved.
+//!
 //! The screen takes the terminal's height (`terminal_lines`, asked when
 //! setup opens, on Ctrl-L and when a terminal connects): one row a line, and
 //! it scrolls only on a terminal too short for them all. A terminal that
@@ -96,12 +101,14 @@ enum Row {
     TestRadio,
     TestI2s,
     InitHome,
-    SaveBoot,
-    BootSaved,
+    Save,
+    Revert,
     Defaults,
+    Reboot,
+    RebootSetup,
 }
 
-const ROWS: [Row; 29] = [
+const ROWS: [Row; 31] = [
     Row::Board,
     Row::Name,
     Row::Cpu,
@@ -128,9 +135,11 @@ const ROWS: [Row; 29] = [
     Row::TestRadio,
     Row::TestI2s,
     Row::InitHome,
-    Row::SaveBoot,
-    Row::BootSaved,
+    Row::Save,
+    Row::Revert,
     Row::Defaults,
+    Row::Reboot,
+    Row::RebootSetup,
 ];
 const WIFI_LABELS: [&str; 4] = ["Wi-Fi WL_ON", "Wi-Fi DIO", "Wi-Fi CS", "Wi-Fi CLK"];
 /// The screen line of the first row shown, under the title; the actions
@@ -725,9 +734,11 @@ fn label(row: Row) -> &'static str {
         Row::TestRadio => "Test the Wi-Fi radio",
         Row::TestI2s => "Test I2S audio (1000 Hz tone)",
         Row::InitHome => "Initialize /home (erases it)",
-        Row::SaveBoot => "Save and boot",
-        Row::BootSaved => "Boot the saved settings",
+        Row::Save => "Save",
+        Row::Revert => "Revert to the saved settings",
         Row::Defaults => "Restore the defaults",
+        Row::Reboot => "Reboot",
+        Row::RebootSetup => "Reboot to setup",
     }
 }
 
@@ -739,9 +750,11 @@ fn is_action(row: Row) -> bool {
             | Row::TestRadio
             | Row::TestI2s
             | Row::InitHome
-            | Row::SaveBoot
-            | Row::BootSaved
+            | Row::Save
+            | Row::Revert
             | Row::Defaults
+            | Row::Reboot
+            | Row::RebootSetup
     )
 }
 
@@ -1415,7 +1428,7 @@ fn i2s_pins_ok(st: &mut State) -> Option<[u8; 3]> {
 }
 
 #[inline(never)]
-fn action(hw: &mut Hw, st: &mut State, row: Row) -> Option<Config> {
+fn action(hw: &mut Hw, st: &mut State, row: Row) {
     match row {
         Row::FindPsram => {
             // the chip select (the one set first, then the free CS1 pins),
@@ -1445,7 +1458,7 @@ fn action(hw: &mut Hw, st: &mut State, row: Row) -> Option<Config> {
                         "No PSRAM answered on GP0, GP8, GP19 or GP47 (pins in use skipped)."
                     ),
                 );
-                return None;
+                return;
             };
             st.cfg.psram_cs = ps.cs;
             let mut shown = u64::MAX;
@@ -1497,7 +1510,7 @@ fn action(hw: &mut Hw, st: &mut State, row: Row) -> Option<Config> {
         }
         Row::TestSd => {
             if !sd_pins_ok(st) {
-                return None;
+                return;
             }
             st.cfg.board().power_up();
             status(st, format_args!("Talking to the SD card..."));
@@ -1511,7 +1524,7 @@ fn action(hw: &mut Hw, st: &mut State, row: Row) -> Option<Config> {
             if n == 0 {
                 sd::BoardSd::release(p);
                 status(st, format_args!("No SD card answered on these pins."));
-                return None;
+                return;
             }
             // decimal GB, as cards are sold
             let gb10 = n * 512 / 100_000_000;
@@ -1567,7 +1580,7 @@ fn action(hw: &mut Hw, st: &mut State, row: Row) -> Option<Config> {
         Row::TestRadio => {
             if let Err(e) = st.cfg.check_pio0() {
                 status(st, format_args!("{}.", e));
-                return None;
+                return;
             }
             status(st, format_args!("Powering the radio up..."));
             draw_status(st);
@@ -1590,7 +1603,9 @@ fn action(hw: &mut Hw, st: &mut State, row: Row) -> Option<Config> {
             }
         }
         Row::TestI2s => {
-            let i2s = i2s_pins_ok(st)?;
+            let Some(i2s) = i2s_pins_ok(st) else {
+                return;
+            };
             st.cfg.board().power_up();
             let [lrc, bclk, din] = i2s;
             status(
@@ -1612,10 +1627,19 @@ fn action(hw: &mut Hw, st: &mut State, row: Row) -> Option<Config> {
             status(st, format_args!("1000 Hz test tone stopped."));
         }
         Row::InitHome => init_home(hw, st),
-        Row::SaveBoot => return save(st),
-        Row::BootSaved => match st.saved {
-            Some(c) => return Some(c),
-            None => status(st, format_args!("Nothing is saved yet: save first.")),
+        Row::Save => save(st),
+        Row::Revert => match st.saved {
+            Some(c) => {
+                st.cfg = c;
+                status(st, format_args!("Back to the saved settings."));
+            }
+            None => {
+                st.cfg = Config::defaults_from_flash();
+                status(
+                    st,
+                    format_args!("Nothing is saved yet: back to the defaults."),
+                );
+            }
         },
         Row::Defaults => {
             st.cfg = with_own(Config::for_board(st.cfg.board), &st.cfg);
@@ -1626,19 +1650,45 @@ fn action(hw: &mut Hw, st: &mut State, row: Row) -> Option<Config> {
                 ),
             );
         }
+        Row::Reboot => reboot(hw, st, boot::REQ_NO_COUNTDOWN),
+        Row::RebootSetup => reboot(hw, st, boot::REQ_SETUP),
         _ => {}
     }
-    None
 }
 
-/// Save and boot: the config checked, written, read back. Its own frame,
-/// not `action`'s: the sector image (1 KiB) would otherwise stay on core
-/// 0's small stack (8 KiB, main.rs) through the tests too.
+/// A whole-chip reset into the saved settings (`REQ_NO_COUNTDOWN`: Linux,
+/// no countdown) or into setup again (`REQ_SETUP`), after a y if what is
+/// on the screen isn't saved.
+fn reboot(hw: &mut Hw, st: &mut State, req: u32) {
+    if Some(st.cfg) != st.saved {
+        status(
+            st,
+            format_args!("The changes aren't saved: y reboots without them, other keys cancel."),
+        );
+        draw_status(st);
+        if !matches!(read_key(hw, st), Key::Char(b'y' | b'Y')) {
+            status(st, format_args!("Not rebooted."));
+            return;
+        }
+    }
+    console::ring_write(b"\x1b[0m\x1b[2J\x1b[H\x1b[?25h");
+    console::ring_print("nativeboot: rebooting\n");
+    flush(hw);
+    wait_us(hw, 100_000);
+    // the boot after counts from the start: this one was setup's
+    boot::set_failed_boots(0);
+    boot::request_next(req);
+    boot::reboot();
+}
+
+/// Save: the config checked, written, read back. Its own frame, not
+/// `action`'s: the sector image (1 KiB) would otherwise stay on core 0's
+/// small stack (8 KiB, main.rs) through the tests too.
 #[inline(never)]
-fn save(st: &mut State) -> Option<Config> {
+fn save(st: &mut State) {
     if let Err(e) = st.cfg.check() {
         status(st, format_args!("Not saved: {}.", e));
-        return None;
+        return;
     }
     let mut img = [0u8; config::LEN];
     st.cfg.encode(&mut img);
@@ -1647,17 +1697,17 @@ fn save(st: &mut State) -> Option<Config> {
             st,
             format_args!("Not saved: the flash write failed ({}).", e),
         );
-        return None;
+        return;
     }
     if Config::load().ok() != Some(st.cfg) {
         status(
             st,
             format_args!("Not saved: the flash reads back differently."),
         );
-        return None;
+        return;
     }
     st.saved = Some(st.cfg);
-    Some(st.cfg)
+    status(st, format_args!("Saved: Reboot to boot with it."));
 }
 
 /// Make /home an empty jffs2, asking first unless it is erased already.
@@ -1714,15 +1764,16 @@ fn with_own(mut c: Config, from: &Config) -> Config {
     c
 }
 
-/// Run the screen until the user boots. Returns the config to boot with if
-/// the clocks already run at its CPU speed; otherwise reboots into it.
+/// Run the screen until the user reboots (`reboot`): into the saved
+/// settings, or into setup again. Setup never goes on to boot Linux
+/// itself, so the boot always starts from a reset, at the saved CPU speed.
 #[inline(never)]
-pub fn run(hw: &mut Hw, cfg: Config, saved: &mut Option<Config>, why: Why) -> Config {
+pub fn run(hw: &mut Hw, cfg: Config, saved: Option<Config>, why: Why) -> ! {
     // someone is here: the boots before are forgiven, this one counts
     boot::set_failed_boots(1);
     let mut st = State {
         cfg,
-        saved: *saved,
+        saved,
         sel: 0,
         top: 0,
         lines: DEFAULT_LINES,
@@ -1738,7 +1789,7 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: &mut Option<Config>, why: Why) -> Co
     match why {
         Why::Empty => status(
             &mut st,
-            format_args!("No board config yet: check each line, then Save and boot."),
+            format_args!("No board config yet: check each line, Save, then Reboot."),
         ),
         Why::Legacy => status(
             &mut st,
@@ -1765,7 +1816,7 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: &mut Option<Config>, why: Why) -> Co
                 n
             ),
         ),
-        Why::Requested => status(&mut st, format_args!("Opened by 'reboot config'.")),
+        Why::Requested => status(&mut st, format_args!("Opened by a reboot to setup.")),
         Why::Key => {}
         Why::NoPsram => status(
             &mut st,
@@ -1773,7 +1824,7 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: &mut Option<Config>, why: Why) -> Co
         ),
     }
     redraw(hw, &mut st);
-    let chosen = loop {
+    loop {
         let k = read_key(hw, &mut st);
         let row = ROWS[st.sel];
         if let Some(e) = st.edit.as_mut() {
@@ -1871,9 +1922,7 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: &mut Option<Config>, why: Why) -> Co
                 continue;
             }
             Key::Enter if is_action(row) => {
-                if let Some(c) = action(hw, &mut st, row) {
-                    break c;
-                }
+                action(hw, &mut st, row);
                 draw(hw, &st);
                 continue;
             }
@@ -1912,16 +1961,5 @@ pub fn run(hw: &mut Hw, cfg: Config, saved: &mut Option<Config>, why: Why) -> Co
         draw_row(&st, before);
         draw_row(&st, st.sel);
         draw_status(&st);
-    };
-    *saved = st.saved;
-    console::ring_write(b"\x1b[0m\x1b[2J\x1b[H\x1b[?25h");
-    flush(hw);
-    console::ring_drain_input();
-    if chosen.cpu != hw.cpu {
-        console::ring_print("nativeboot: rebooting at the new CPU speed\n");
-        wait_us(hw, 100_000);
-        boot::request_next(boot::REQ_NO_COUNTDOWN);
-        boot::reboot();
     }
-    chosen
 }
