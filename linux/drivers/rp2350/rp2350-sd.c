@@ -120,7 +120,7 @@ static void rpsd_start(struct rpsd *s, struct request *rq)
 	writel(upper_32_bits(blk_rq_pos(rq)), s->io + RPIO_BLK_SECTOR_HI);
 	s->cur = rq;
 	s->req++;
-	wmb();
+	rpio_wmb();
 	writel(s->req, s->io + RPIO_BLK_REQ);
 	rpio_ring_core1(RPIO_BELL1_BLK);
 }
@@ -224,7 +224,7 @@ static void rpsd_put(u32 a, const void __iomem *slot)
 	for (u32 o = 0; o < RPIO_BLK_RD_SLOT_LEN; o += RPSD_XIP_LINE)
 		writeb_relaxed(0, (void __iomem *)(RPSD_XIP_MAINT + (a - RPSD_XIP_BASE) + o +
 						   RPSD_XIP_INVAL_ADDR));
-	mb();
+	rpio_mb();
 	memcpy_fromio((void *)(a + RPSD_XIP_NOCACHE), slot, RPIO_BLK_RD_SLOT_LEN);
 	dsb(sy);
 }
@@ -236,7 +236,7 @@ static void rpsd_copy(struct rpsd *s)
 	u32 filled = readl(s->io + RPIO_BLK_RD_FILLED);
 
 	while (filled != s->copied) {
-		rmb();
+		rpio_rmb();
 		for (; s->copied != filled; s->copied++) {
 			u32 k = s->copied % RPIO_BLK_RD_SLOTS;
 			u32 a = readl(s->io + RPIO_BLK_RD_DEST + 4 * k);
@@ -254,7 +254,7 @@ static void rpsd_copy(struct rpsd *s)
 				rpsd_put(a, slot);
 			}
 		}
-		mb();
+		rpio_mb();
 		writel(s->copied, s->io + RPIO_BLK_RD_COPIED);
 		filled = readl(s->io + RPIO_BLK_RD_FILLED);
 	}
@@ -272,7 +272,7 @@ static irqreturn_t rpsd_irq(int irq, void *data)
 	spin_lock(&s->lock);
 	rpsd_copy(s);
 	if (s->cur && readl(s->io + RPIO_BLK_DONE) == s->req) {
-		rmb();
+		rpio_rmb();
 		rpsd_copy(s);	/* core 1 hands the last blocks over before DONE */
 		rq = s->cur;
 		s->cur = NULL;

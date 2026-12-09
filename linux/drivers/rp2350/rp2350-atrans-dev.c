@@ -40,6 +40,7 @@
 #define M33_MPU_MAIR0	((void __iomem *)0xe000edc0)
 #define RBAR_XN		BIT(0)
 #define RBAR_AP_RW_ANY	(1 << 1)
+#define RBAR_AP_RO_ANY	(3 << 1)
 #define RLAR_EN		BIT(0)
 #define RLAR_ATTR(n)	((n) << 1)
 #define ATTR_NORMAL	0		/* MAIR0 attr 0 (rp2350-atrans.c): Normal WT */
@@ -82,7 +83,7 @@ void rp2350_atrans_dev_mpu(struct mm_struct *mm)
 		u32 rbar = 0, rlar = 0;
 
 		if (d && d->file) {
-			rbar = d->start | RBAR_AP_RW_ANY | RBAR_XN;
+			rbar = d->start | (d->writable ? RBAR_AP_RW_ANY : RBAR_AP_RO_ANY) | RBAR_XN;
 			rlar = ((d->end - 1) & ~0x1fUL) | RLAR_EN |
 			       RLAR_ATTR(d->start >= 0x40000000 ? ATTR_DEVICE : ATTR_NORMAL);
 		}
@@ -166,6 +167,10 @@ unsigned long rp2350_atrans_dev_mmap(struct file *file, unsigned long len, unsig
 			continue;
 		}
 		if (d->start == addr && d->end == end) {
+			if ((prot & PROT_WRITE) && !d->writable) {
+				d->writable = true;
+				reload(mm);
+			}
 			d->users++;		/* the same range again */
 			return addr;
 		}
@@ -177,6 +182,7 @@ unsigned long rp2350_atrans_dev_mmap(struct file *file, unsigned long len, unsig
 	free->start = addr;
 	free->end = end;
 	free->users = 1;
+	free->writable = !!(prot & PROT_WRITE);
 	free->file = get_file(file);
 	reload(mm);
 	return addr;
@@ -194,7 +200,7 @@ bool rp2350_atrans_dev_munmap(struct mm_struct *mm, unsigned long start, size_t 
 	for (i = 0; i < ATRANS_NDEV; i++) {
 		struct rp2350_atrans_dev *d = &a->dev[i];
 
-		if (!d->file || start != d->start)
+		if (!d->file || start != d->start || PAGE_ALIGN(len) != d->end - d->start)
 			continue;
 		if (--d->users)
 			return true;

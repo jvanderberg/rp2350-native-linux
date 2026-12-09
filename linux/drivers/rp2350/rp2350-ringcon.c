@@ -60,11 +60,13 @@ static unsigned int rcon_put(void __iomem *b, const u8 *s, unsigned int n)
 	u32 tail = readl_relaxed(b + R_OUT_TAIL);
 	unsigned int room = size - (tail - head), i;
 
+	dmb(sy);
 	if (n > room)
 		n = room;
 	for (i = 0; i < n; i++)
 		writeb_relaxed(s[i], b + R_OUT_BUF + ((tail + i) & (size - 1)));
-	writel(tail + n, b + R_OUT_TAIL);	/* writel orders the bytes first */
+	dsb(sy);
+	writel(tail + n, b + R_OUT_TAIL);	/* order bytes before tail */
 	return n;
 }
 
@@ -126,6 +128,7 @@ static void rcon_poll(struct timer_list *t)
 	u32 tail = readl(b + R_IN_TAIL);
 	bool got = false;
 
+	dmb(sy);
 	while (head != tail) {
 		u8 c = readb_relaxed(b + R_IN_BUF + (head & (rcon.in_size - 1)));
 
@@ -135,6 +138,7 @@ static void rcon_poll(struct timer_list *t)
 		got = true;
 	}
 	if (got) {
+		dsb(sy);
 		writel(head, b + R_IN_HEAD);
 		tty_flip_buffer_push(&rcon.port);
 	}
@@ -223,8 +227,12 @@ static int rcon_probe(struct platform_device *pdev)
 	}
 	rcon.driver = drv;
 	dev = tty_port_register_device(&rcon.port, drv, 0, &pdev->dev);
-	if (IS_ERR(dev))
+	if (IS_ERR(dev)) {
+		rcon.driver = NULL;
+		tty_unregister_driver(drv);
+		tty_driver_kref_put(drv);
 		return PTR_ERR(dev);
+	}
 
 	timer_setup(&rcon.poll, rcon_poll, 0);
 	mod_timer(&rcon.poll, jiffies + 1);

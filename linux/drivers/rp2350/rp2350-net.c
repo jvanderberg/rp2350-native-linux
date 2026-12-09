@@ -75,13 +75,13 @@ static int rpnet_poll(struct napi_struct *napi, int budget)
 
 		if (head == readl(p->io + RPIO_NET_RX_TAIL))
 			break;
-		rmb();
+		rpio_rmb();
 		slot = p->io + RPIO_NET_RX_RING + (head % RPIO_NET_SLOTS) * RPIO_NET_SLOT;
 		len = min_t(u32, readl(slot), RPIO_NET_FRAME_MAX);
 		skb = napi_alloc_skb(napi, len);
 		if (skb)
 			memcpy_fromio(skb_put(skb, len), slot + 4, len);
-		mb();
+		rpio_mb();
 		writel(head + 1, p->io + RPIO_NET_RX_HEAD);
 		done++;
 		if (!skb) {
@@ -132,6 +132,9 @@ static netdev_tx_t rpnet_xmit(struct sk_buff *skb, struct net_device *dev)
 	if (!rpnet_tx_room(p)) {
 		netif_stop_queue(dev);
 		writel(1, p->io + RPIO_NET_TX_WAKE);
+		rpio_mb();
+		if (rpnet_tx_room(p))
+			netif_wake_queue(dev);
 		return NETDEV_TX_BUSY;
 	}
 	slot = p->io + RPIO_NET_TX_RING + (tail % RPIO_NET_SLOTS) * RPIO_NET_SLOT;
@@ -154,7 +157,7 @@ static netdev_tx_t rpnet_xmit(struct sk_buff *skb, struct net_device *dev)
 			csum_fold(csum_partial(frame + start, skb->len - start, 0)) ?: CSUM_MANGLED_0;
 	}
 	writel(skb->len, slot);
-	wmb();
+	rpio_wmb();
 	writel(tail + 1, p->io + RPIO_NET_TX_TAIL);
 	rpio_ring_core1(RPIO_BELL1_NET);
 	dev->stats.tx_packets++;
@@ -163,7 +166,7 @@ static netdev_tx_t rpnet_xmit(struct sk_buff *skb, struct net_device *dev)
 	if (!rpnet_tx_room(p)) {
 		netif_stop_queue(dev);
 		writel(1, p->io + RPIO_NET_TX_WAKE);
-		mb();
+		rpio_mb();
 		/* core 1 may have taken frames before it saw the flag */
 		if (rpnet_tx_room(p))
 			netif_wake_queue(dev);

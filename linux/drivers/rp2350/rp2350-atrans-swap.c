@@ -944,7 +944,7 @@ bool rp2350_atrans_swap_zmove(struct mm_struct *mm, unsigned long src, unsigned 
 	if (s && s->state == SW_SWAPPED && s->zkva == src && s->zsize == size) {
 		sw_flush();		/* lines under src's kernel address */
 		memmove(notrans(dst), notrans(src), size);
-		mb();
+		dsb(sy);
 		s->zkva = dst;
 		zs.moves++;
 		ok = true;
@@ -1885,10 +1885,23 @@ static int swap_in(struct mm_struct *mm)
 	if (!s || s->state != SW_SWAPPED)
 		return 0;
 	/* its text first, if it was evicted (it is then kept: the process
-	 * counts as in from here, even if its data has to wait) */
-	err = rp2350_atrans_text_in(mm);
-	if (err)
-		return err;
+	 * counts as in from here, even if its data has to wait). Release
+	 * swap_lock around text_load() so lock order stays strictly
+	 * load_mutex -> swap_lock (text_load's block_alloc may reclaim). */
+	if (rp2350_atrans_text_needs_in(mm)) {
+		bool held = swap_owner == current;
+
+		if (held)
+			swap_put(true);
+		err = rp2350_atrans_text_in(mm);
+		if (held)
+			swap_get();
+		if (err)
+			return err;
+		s = a->swap;
+		if (!s || s->state != SW_SWAPPED)
+			return 0;
+	}
 	/* what it uses plus slack, as a fork child gets: a block grown
 	 * for a peak long past comes back at the size it needs now */
 	size = swap_in_size(s);
@@ -1949,6 +1962,8 @@ static int swap_in(struct mm_struct *mm)
 	else
 		s->state = SW_LOAD;
 	spin_unlock_irqrestore(&swap_spin, flags);
+	if (atrans_pool_has(kva))
+		atrans_pool_own(kva, mm, NULL);
 	recent[recent_i].mm = mm;
 	recent[recent_i].t = jiffies;
 	recent_i = (recent_i + 1) % ARRAY_SIZE(recent);
@@ -2498,9 +2513,13 @@ static int swap_start(const char *name)
 		}
 		pages = bdev_nr_bytes(file_bdev(sw.bdev_file)) >> PAGE_SHIFT;
 	} else if (S_ISREG(inode->i_mode) && inode->i_sb->s_bdev) {
-		err = -ETXTBSY;
-		if (IS_SWAPFILE(inode))
-			goto fail;
+		if (IS_SWAPFILE(inode)) {
+			/* Do not call swap_stop(), which would clear S_SWAPFILE
+			 * on an inode we did not mark. */
+			fput(sw.file);
+			sw.file = NULL;
+			return -ETXTBSY;
+		}
 		pages = i_size_read(inode) >> PAGE_SHIFT;
 	} else {
 		err = -EINVAL;

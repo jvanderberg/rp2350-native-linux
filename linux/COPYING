@@ -5,12 +5,8 @@ under the GNU General Public License version 2 only (GPL-2.0-only), the
 text of which is below, and not under the MIT license that covers the rest
 of this repository.
 
-The uapi header that user space includes (drivers/rp2350/rp2350-pio.h) is
-GPL-2.0-only WITH Linux-syscall-note: programs that use the driver through
-it are not derived works of the kernel. Each file's SPDX-License-Identifier
-line says which applies.
-
-Linux-syscall-note:
+The uapi headers that user space includes (`drivers/rp2350/rp2350-pio.h` and
+`drivers/rp2350/rp2350-sound.h`) are GPL-2.0-only WITH Linux-syscall-note:
 programs that use the drivers through them are not derived works of the
 kernel. Each file's SPDX-License-Identifier line says which applies.
 

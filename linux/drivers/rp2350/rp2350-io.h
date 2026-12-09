@@ -22,6 +22,17 @@
 #define RP2350_IO_H
 
 #include <linux/io.h>
+#include <asm/barrier.h>
+
+/*
+ * Hardware memory barriers for Core 0 <-> Core 1 shared SRAM/PSRAM and XIP/DMA
+ * ordering. On UP ARMv7-M/v8-M (!CONFIG_SMP), mb()/wmb()/rmb() compile to
+ * compiler barriers only, which do not order Normal write-buffered SRAM against
+ * SIO doorbells or QMI/DMA registers.
+ */
+#define rpio_mb()	dsb(sy)
+#define rpio_wmb()	dsb(sy)
+#define rpio_rmb()	dmb(sy)
 
 #define RPIO_MAGIC		0x4f495052	/* "RPIO" */
 #define RPIO_SIZE		0x4000
@@ -182,7 +193,7 @@
 /* ring core 1's doorbells */
 static inline void rpio_ring_core1(u32 bits)
 {
-	wmb();
+	rpio_wmb();
 	writel(bits, RP2350_SIO_DOORBELL_OUT_SET);
 }
 
