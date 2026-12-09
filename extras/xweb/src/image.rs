@@ -378,13 +378,16 @@ fn png(data: &[u8], want: Option<(i32, i32)>, lim: &Limits, bg: [u8; 3]) -> Resu
             _ => [p[0], p[1], p[2], p[3]],
         }
     };
-    let mut s = Scaler::new(sw, sh, tw as usize, th as usize, bg, lim.pal);
     if interlaced {
         // the passes cover the picture out of order: decode it whole
         let need = r.output_buffer_size().ok_or("PNG too large")?;
-        if need + out_bytes > lim.budget {
+        let total = need
+            .checked_add(out_bytes)
+            .ok_or_else(|| too_big(usize::MAX, lim))?;
+        if total > lim.budget {
             return Err(too_big(need, lim));
         }
+        let mut s = Scaler::new(sw, sh, tw as usize, th as usize, bg, lim.pal);
         let mut buf = vec![0u8; need];
         let info = r.next_frame(&mut buf).map_err(|e| format!("PNG: {e}"))?;
         let ls = info.line_size;
@@ -406,6 +409,7 @@ fn png(data: &[u8], want: Option<(i32, i32)>, lim: &Limits, bg: [u8; 3]) -> Resu
         if total > lim.budget {
             return Err(too_big(row_need, lim));
         }
+        let mut s = Scaler::new(sw, sh, tw as usize, th as usize, bg, lim.pal);
         let mut out = out_buf(tw, th, lim)?;
         let mut y = 0;
         while let Some(row) = r.next_row().map_err(|e| format!("PNG: {e}"))? {

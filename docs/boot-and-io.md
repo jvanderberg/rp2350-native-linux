@@ -206,7 +206,7 @@ and those of the Linux peripherals that stay on; and `status = "disabled"`
 on i2c0, i2c1, spi0 or the ADC when core 1 has one of their pins, or SPI0
 for the SD card. On an RP2350A, GP30–47 are reserved and the ADC is off.
 The boot banner lists what was turned off. With the HDMI display on, it
-also turns on the display (and keyboard) nodes, takes the display's 64 KiB
+also turns on the display (and keyboard) nodes, takes the display's 172 KiB
 from `sram-text`, and adds `tty0` to the kernel's consoles
 ([display.md](display.md#what-linux-sees)).
 

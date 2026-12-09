@@ -48,7 +48,10 @@ python3 -c 'n=60; print("fn main() { let x = " + "(" * n + "1" + ")" * n + "; }"
 python3 -c 'n=30; print("fn main() " + "{ " * n + "1" + " }" * n)' > "$K/deep_blocks.rs"
 python3 -c 'n=300; print("fn main() { let x = " + "(" * n + "1" + ")" * n + "; }")' > "$K/too_deep.rs"
 (cd "$R" && TINYRUST_LINK_OBJ="$K/link.o" cargo test -q --lib codegen::tests::object_matches_gas_and_reads_back >/dev/null)
-cp "$REPO/spikes/rsc-backend/c_helper.c" "$K/"
+cat > "$K/c_helper.c" <<'EOF'
+int rs_add(int a, int b);
+int c_helper(int x) { return rs_add(x * 7, 0); }
+EOF
 # tinyrust's hand-built IR programs, lowered to objects (with their
 # .stdout, .status and .loc), to link with the board's cc: the M33 faults on
 # things qemu-arm's CPU allows (unaligned ldrd/ldm, for one)

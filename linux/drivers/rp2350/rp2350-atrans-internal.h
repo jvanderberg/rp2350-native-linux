@@ -126,7 +126,6 @@ struct rp2350_atrans_dev {
 	unsigned long start, end;	/* the device's addresses */
 	struct file *file;		/* held; NULL: free slot */
 	int users;			/* mmaps of this range */
-	bool writable;			/* mapped with PROT_WRITE */
 };
 
 /* per-process state beyond mm->context.atrans_kva/atrans_size */

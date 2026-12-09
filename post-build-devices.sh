@@ -183,16 +183,16 @@ fi
 h=
 [ -e /proc/rp2350/root_hash ] && read -r h < /proc/rp2350/root_hash
 if [ -n "$h" ]; then
-  # Rewrite root's shadow hash without sed replacement metacharacter expansion.
+  # Rewrite root's shadow hash without sed replacement metacharacter expansion,
+  # keeping PID 1 on FDPIC $bb and without mutating IFS.
   {
-    IFS=
-    while read -r line; do
+    while IFS= read -r line || [ -n "$line" ]; do
       case "$line" in
         root:*) printf 'root:%s:%s\n' "$h" "${line#root:*:}" ;;
         *) printf '%s\n' "$line" ;;
       esac
     done < etc/shadow
-  } > etc/shadow.new && chmod 600 etc/shadow.new && mv etc/shadow.new etc/shadow
+  } > etc/shadow.new && $bb chmod 600 etc/shadow.new && $bb mv etc/shadow.new etc/shadow || $bb rm -f etc/shadow.new
 fi
 # /home: jffs2 on the flash region at 0x10100000 (the MTD device "home",
 # rp2350-flash.c), kept across reboots; /root lives in it as /home/root.

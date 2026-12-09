@@ -575,9 +575,10 @@ impl BoardSd {
             || rd(dma_ch(TX_CH, CH_CTRL_TRIG)) & DMA_BUSY != 0
         {
             if io::now_us() - t0 > BLOCK_TIMEOUT_US {
-                // RP2350-E5: disable before aborting
-                wr(dma_ch(TX_CH, CH_AL1_CTRL), 0);
-                wr(dma_ch(RX_CH, CH_AL1_CTRL), 0);
+                // RP2350-E5: disable before aborting, keeping CHAIN_TO = self so
+                // an in-flight beat cannot chain to DMA ch 0 (display CH_CTRL).
+                wr(dma_ch(TX_CH, CH_AL1_CTRL), (TX_CH as u32) << 13);
+                wr(dma_ch(RX_CH, CH_AL1_CTRL), (RX_CH as u32) << 13);
                 wr(DMA_CHAN_ABORT, 1 << TX_CH | 1 << RX_CH);
                 while rd(DMA_CHAN_ABORT) & (1 << TX_CH | 1 << RX_CH) != 0 {}
                 core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
@@ -894,7 +895,6 @@ pub struct SdService {
 }
 
 /// `DBG_SD_LAST_ERR`: the kind, and the byte some kinds carry, << 8.
-#[unsafe(link_section = ".text.sd_cold.err")]
 fn err_code(e: Option<SdError>) -> u32 {
     match e {
         None => 0,
@@ -918,7 +918,7 @@ impl SdService {
         card.start();
         let mut s = SdService {
             card,
-            ram_end: RAM_START.saturating_add(ram_size),
+            ram_end: RAM_START.saturating_add(ram_size).min(RAM_MAX_END),
             media_gen: 0,
             bad_requests: 0,
         };
@@ -926,6 +926,7 @@ impl SdService {
         s
     }
 
+    #[inline(never)]
     #[unsafe(link_section = ".text.sd_cold.publish")]
     fn publish(&mut self) {
         let n = self.card.sectors();
@@ -994,7 +995,7 @@ impl SdService {
         let op = rd(BLK_OP);
         let nseg = rd(BLK_NSEG) as usize;
         let sector = u64::from(rd(BLK_SECTOR_LO)) | u64::from(rd(BLK_SECTOR_HI)) << 32;
-        if nseg == 0 || nseg > BLK_MAX_SEGS {
+        if (op != 1 && op != 2) || nseg == 0 || nseg > BLK_MAX_SEGS {
             self.bad_requests += 1;
             return false;
         }

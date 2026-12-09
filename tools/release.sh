@@ -85,13 +85,13 @@ cat >> "$R/NOTICE.txt" <<EOF
 2. Open-Source Components (GPL-2.0 / GPL-3.0 / LGPL-2.1 / MIT / BSD):
    The UF2 image contains compiled binaries including Linux 6.12 (GPL-2.0-only),
    BusyBox (GPL-2.0), uClibc-ng (LGPL-2.1), musl (MIT), TinyCC (LGPL-2.1-or-later),
-   Dropbear (MIT), htop (GPL-2.0), nano (GPL-3.0), bc (GPL-3.0), lrzsz (GPL-2.0),
+   Dropbear (MIT), htop (GPL-2.0), nano (GPL-3.0), bc (GPL-2.0+/LGPL-2.1+), lrzsz (GPL-2.0),
    libgpiod (LGPL-2.1), and i2c-tools (GPL-2.0). Complete corresponding source
    build definitions, pinned upstream revisions, and patches are provided in
    the repository at tag/commit $V.
 
 3. Extras bundle (rp2350-extras-$V.zip):
-   Includes sources and license texts for GPL/LGPL extras (Wolf4SDL, doomgeneric,
+   Includes sources and license texts for extras (Wolf4SDL, doomgeneric,
    Vim, zip/unzip), tinyrust, xweb, and MMBasic Anywhere.
 EOF
 if command -v sha256sum >/dev/null; then sum="sha256sum"; else sum="shasum -a 256"; fi

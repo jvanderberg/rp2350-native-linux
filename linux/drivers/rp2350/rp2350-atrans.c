@@ -419,9 +419,11 @@ bool rp2350_atrans_access_ok(unsigned long addr, unsigned long size)
 	/* the shared text and SRAM text, for reading: the write paths (put_user,
 	 * copy_to_user, clear_user, futex ops) refuse them, patched in
 	 * asm/uaccess.h and asm/futex.h (rp2350_atrans_ro). Only accept the text
-	 * window while its backing block is resident. */
+	 * window while both the process (ATRANS7 mapped) and its text block are
+	 * resident. */
 	win = mm_tsize(mm);
-	if (win && mm->context.atrans->text && READ_ONCE(mm->context.atrans->text->kva) &&
+	if (mm->context.atrans_kva && win && mm->context.atrans->text &&
+	    READ_ONCE(mm->context.atrans->text->kva) &&
 	    addr >= ATRANS_TEXT && size <= win && addr - ATRANS_TEXT <= win - size)
 		return true;
 	win = mm_hsize(mm);
@@ -498,8 +500,8 @@ unsigned long rp2350_atrans_str_max(unsigned long addr)
 		atrans_self_in(mm, ATRANS_SWIN_UACCESS);
 	tsize = mm_tsize(mm);
 	hsize = mm_hsize(mm);
-	if (tsize && mm && mm->context.atrans && mm->context.atrans->text &&
-	    READ_ONCE(mm->context.atrans->text->kva) &&
+	if (tsize && mm && mm->context.atrans_kva && mm->context.atrans &&
+	    mm->context.atrans->text && READ_ONCE(mm->context.atrans->text->kva) &&
 	    addr >= ATRANS_TEXT && addr < ATRANS_TEXT + tsize)
 		return ATRANS_TEXT + tsize;
 	if (hsize && addr >= RP2350_SRAM_UTEXT && addr < RP2350_SRAM_UTEXT + hsize)
@@ -1334,7 +1336,7 @@ in_place:
 			bool reload = loaded != okva;
 
 			xip_flush_all();
-			*clean = ATRANS_WINDOW;
+			*clean = reload ? ATRANS_WINDOW + ATRANS_TPSIZE : ATRANS_WINDOW;
 			atrans_map(okva, size);
 			set_block(mm, okva, size);
 			if (reload)
@@ -1898,10 +1900,12 @@ int rp2350_atrans_text_in(struct mm_struct *mm)
 
 	if (!t)
 		return 0;
-	if (a->text_out) {
+	if (READ_ONCE(a->text_out)) {
 		mutex_lock(&text_lock);
-		a->text_out = false;
-		t->out--;
+		if (a->text_out) {
+			a->text_out = false;
+			t->out--;
+		}
 		mutex_unlock(&text_lock);
 	}
 	return READ_ONCE(t->kva) ? 0 : text_load(t);

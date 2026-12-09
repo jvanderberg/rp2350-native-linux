@@ -427,6 +427,8 @@ static int bases_for(const pio_sm_config *c)
             continue;
         lo = pins[i];
         hi = lo + (counts[i] > 1 ? counts[i] - 1 : 0);
+        if (hi >= 48)
+            return 0;
         if (hi >= 32)
             ok &= ~1;
         if (lo < 16)

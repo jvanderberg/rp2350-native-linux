@@ -901,10 +901,18 @@ class DMA:
         nbytes = (1 << ring) if ring else count * size
         off = self._buffer(nbytes)
         view = uctypes.bytearray_at(self._b.dma[0] + off, nbytes)
-        if not from_sm:
+        dst_nbytes = 0
+        if from_sm:
+            if isinstance(buf, bytes):
+                raise TypeError("DMA write target must be writable (not bytes)")
+            mv = memoryview(buf)
+            if len(mv):
+                mv[0] = mv[0]
+            dst_nbytes = len(buf) if isinstance(buf, bytearray) else len(bytes(buf))
+        else:
             data = bytes(buf)[:nbytes]
             view[: len(data)] = data
-        return sm, buf, from_sm, size, off, ring, view
+        return sm, buf, from_sm, size, off, ring, view, dst_nbytes
 
     def _count(self):
         # TRANS_COUNT's MODE, as on the chip: 0xF in the top four bits is
@@ -923,7 +931,7 @@ class DMA:
                 self._done()
             return bool(busy)
         if value:
-            sm, buf, from_sm, size, off, ring, view = self._setup()
+            sm, buf, from_sm, size, off, ring, view, dst_nbytes = self._setup()
             count, endless = self._count()
             d = struct.pack(
                 _DMA_FMT,
@@ -939,7 +947,7 @@ class DMA:
             d = bytearray(d)
             fcntl.ioctl(self._b.fd, _IOC_DMA_START, d)
             self.channel = struct.unpack_from("<I", d, 0)[0]
-            self._pending = (buf, from_sm, view)
+            self._pending = (buf, from_sm, view, dst_nbytes)
         elif self.channel is not None:
             self._stop()
 
@@ -954,13 +962,11 @@ class DMA:
     def _done(self):
         p = getattr(self, "_pending", None)
         if p:
-            buf, from_sm, view = p
-            if from_sm:
-                if isinstance(buf, bytes):
-                    raise TypeError("DMA write target must be writable (not bytes)")
-                n = min(len(memoryview(buf)), len(view))
-                uctypes.bytearray_at(uctypes.addressof(buf), n)[:] = view[:n]
             self._pending = None
+            buf, from_sm, view, dst_nbytes = p
+            if from_sm:
+                n = min(dst_nbytes, len(view))
+                uctypes.bytearray_at(uctypes.addressof(buf), n)[:] = view[:n]
 
     def wait(self, timeout_ms=0):
         """Until the transfer is done (the rp2 port has no such call)."""
@@ -971,7 +977,7 @@ class DMA:
     def _stop(self):
         d = bytearray(struct.pack(_DMA_FMT, self.channel, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0))
         fcntl.ioctl(self._b.fd, _IOC_DMA_STOP, d)
-        self._pending = None
+        self._done()
         self.channel = None
 
     def irq(self, handler=None, hard=False):

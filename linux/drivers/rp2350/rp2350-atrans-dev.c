@@ -40,7 +40,6 @@
 #define M33_MPU_MAIR0	((void __iomem *)0xe000edc0)
 #define RBAR_XN		BIT(0)
 #define RBAR_AP_RW_ANY	(1 << 1)
-#define RBAR_AP_RO_ANY	(3 << 1)
 #define RLAR_EN		BIT(0)
 #define RLAR_ATTR(n)	((n) << 1)
 #define ATTR_NORMAL	0		/* MAIR0 attr 0 (rp2350-atrans.c): Normal WT */
@@ -83,7 +82,7 @@ void rp2350_atrans_dev_mpu(struct mm_struct *mm)
 		u32 rbar = 0, rlar = 0;
 
 		if (d && d->file) {
-			rbar = d->start | (d->writable ? RBAR_AP_RW_ANY : RBAR_AP_RO_ANY) | RBAR_XN;
+			rbar = d->start | RBAR_AP_RW_ANY | RBAR_XN;
 			rlar = ((d->end - 1) & ~0x1fUL) | RLAR_EN |
 			       RLAR_ATTR(d->start >= 0x40000000 ? ATTR_DEVICE : ATTR_NORMAL);
 		}
@@ -142,8 +141,11 @@ unsigned long rp2350_atrans_dev_mmap(struct file *file, unsigned long len, unsig
 		return -EINVAL;
 	if (prot & PROT_EXEC)
 		return -EPERM;
-	if (((prot & PROT_READ) && !(file->f_mode & FMODE_READ)) ||
-	    ((prot & PROT_WRITE) && !(file->f_mode & FMODE_WRITE)))
+	/* ARMv8-M PMSAv8 has no Priv-RW / Unpriv-RO MPU encoding (AP=0b11
+	 * makes the region RO for the kernel too, faulting kernel MMIO writes),
+	 * so direct device mappings are always RW and require PROT_WRITE. */
+	if (!(prot & PROT_WRITE) || !(file->f_mode & FMODE_WRITE) ||
+	    ((prot & PROT_READ) && !(file->f_mode & FMODE_READ)))
 		return -EACCES;
 	if (!len)
 		return -EINVAL;
@@ -167,10 +169,6 @@ unsigned long rp2350_atrans_dev_mmap(struct file *file, unsigned long len, unsig
 			continue;
 		}
 		if (d->start == addr && d->end == end) {
-			if ((prot & PROT_WRITE) && !d->writable) {
-				d->writable = true;
-				reload(mm);
-			}
 			d->users++;		/* the same range again */
 			return addr;
 		}
@@ -182,7 +180,6 @@ unsigned long rp2350_atrans_dev_mmap(struct file *file, unsigned long len, unsig
 	free->start = addr;
 	free->end = end;
 	free->users = 1;
-	free->writable = !!(prot & PROT_WRITE);
 	free->file = get_file(file);
 	reload(mm);
 	return addr;

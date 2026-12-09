@@ -94,22 +94,31 @@ grep -q ' /mnt/sd ' /proc/mounts || exit 0
 [ -e $f.off ] && exit 0
 lockdir=/run/atrans-swapon.lockdir
 if ! mkdir "$lockdir" 2>/dev/null; then
-  if [ -f "$lock" ] && kill -0 "$(cat "$lock" 2>/dev/null)" 2>/dev/null; then
+  i=0
+  while [ ! -s "$lockdir/pid" ] && [ "$i" -lt 10 ]; do
+    sleep 1
+    i=$((i + 1))
+  done
+  pid=$(cat "$lockdir/pid" 2>/dev/null)
+  if [ -n "$pid" ] && kill -0 "$pid" 2>/dev/null; then
     exit 0
   fi
   rm -rf "$lockdir"
   mkdir "$lockdir" 2>/dev/null || exit 0
 fi
+echo $$ > "$lockdir/pid"
 room=$(df -k /mnt/sd | awk 'NR == 2 { print $4 }')
 if [ "${room:-0}" -lt $((80 * 1024)) ]; then
-  rmdir "$lockdir" 2>/dev/null
+  rm -rf "$lockdir"
   exit 0
 fi
 (
   trap 'rm -rf "$lock" "$lockdir"' EXIT
   "$0" --make
 ) < /dev/null > /dev/null 2>&1 &
-echo $! > "$lock"
+wpid=$!
+echo "$wpid" > "$lockdir/pid.tmp" && mv "$lockdir/pid.tmp" "$lockdir/pid"
+echo "$wpid" > "$lock"
 echo "atrans-swapon: making $f (64 MiB) in the background"
 exit 0
 SWAPON

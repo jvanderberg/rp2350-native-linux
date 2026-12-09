@@ -1898,6 +1898,8 @@ static int swap_in(struct mm_struct *mm)
 			swap_get();
 		if (err)
 			return err;
+		if (!sw.bdev)
+			return -ENODEV;
 		s = a->swap;
 		if (!s || s->state != SW_SWAPPED)
 			return 0;
@@ -2734,13 +2736,13 @@ static ssize_t swap_write(struct file *f, const char __user *ubuf, size_t len, l
 	}
 	took = swap_get();
 	if (!strncmp(s, "out ", 4)) {
-		err = swap_on() && !draining ? swap_out_pid(s + 4) : -EINVAL;
+		err = swap_on() && !READ_ONCE(draining) ? swap_out_pid(s + 4) : -EINVAL;
 	} else if (!strcmp(s, "off") || !strcmp(s, "off force")) {
-		err = sw.bdev ? swap_off(s[3] == ' ') : 0;
+		err = READ_ONCE(draining) ? -EBUSY : (sw.bdev ? swap_off(s[3] == ' ') : 0);
 	} else if (s[0] == '/') {
-		err = sw.bdev ? -EBUSY : swap_start(s);
+		err = (READ_ONCE(draining) || sw.bdev) ? -EBUSY : swap_start(s);
 	} else if (!strncmp(s, "mkswap /", 8)) {
-		err = swap_mkswap(s + 7);
+		err = READ_ONCE(draining) ? -EBUSY : swap_mkswap(s + 7);
 	} else {
 		err = -EINVAL;
 	}

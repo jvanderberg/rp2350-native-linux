@@ -1242,29 +1242,36 @@ static long glass_present(struct rp_glass_present __user *up, bool chase)
 		return -EBUSY;
 	if (chase && !(glass_rd(RP_GLASS_FEATURES_OFF) & RP_GLASS_FEATURE_COPY))
 		return -EOPNOTSUPP;
-	/* the stream reaches only the kernel's RAM (see above): a block in
-	 * the high pool is moved there first, once (it stays unless it is
-	 * swapped out or outgrows its room) */
-	if (mm->context.atrans_kva && !block_direct(mm->context.atrans_kva))
-		atrans_pool_lower(mm);
-	if (mutex_lock_interruptible(&present_lock))
-		return -EINTR;
-	if (mmap_read_lock_killable(mm)) {
-		mutex_unlock(&present_lock);
-		return -EINTR;
-	}
-	/* swapped out while it waited for the locks: back in (swap-out
-	 * can't take it again while the mmap lock is held) */
-	rp2350_atrans_swap_self(ATRANS_SWIN_LOCKED);
-	/* if swap-in placed the block into the high pool, lower it once */
-	if (mm->context.atrans_kva && !block_direct(mm->context.atrans_kva)) {
-		mmap_read_unlock(mm);
-		atrans_pool_lower(mm);
-		if (mmap_read_lock_killable(mm)) {
-			mutex_unlock(&present_lock);
-			return -EINTR;
+	/* Keep swap-in and pool lowering outside present_lock so we never invert
+	 * present_lock against JFFS2/flash locks (rp2350_glass_copies_hold takes
+	 * present_lock under rpfl_lock / JFFS2 semaphores). */
+	{
+		int tries;
+
+		for (tries = 0; tries < 2; tries++) {
+			if (!mm->context.atrans_kva)
+				rp2350_atrans_swap_self(ATRANS_SWIN_UACCESS);
+			if (mm->context.atrans_kva && !block_direct(mm->context.atrans_kva))
+				atrans_pool_lower(mm);
+			if (mutex_lock_interruptible(&present_lock))
+				return -EINTR;
+			if (glass_rd(RP_GLASS_OWNER_OFF) != RP_GLASS_OWNER_FB) {
+				mutex_unlock(&present_lock);
+				return -EBUSY;
+			}
+			if (mmap_read_lock_killable(mm)) {
+				mutex_unlock(&present_lock);
+				return -EINTR;
+			}
+			if (mm->context.atrans_kva && block_direct(mm->context.atrans_kva))
+				break;
+			if (tries == 0) {
+				mmap_read_unlock(mm);
+				mutex_unlock(&present_lock);
+				continue;
+			}
+			break;
 		}
-		rp2350_atrans_swap_self(ATRANS_SWIN_LOCKED);
 	}
 	kva = mm->context.atrans_kva;
 	size = mm->context.atrans_size;
@@ -1331,6 +1338,7 @@ static long glass_present(struct rp_glass_present __user *up, bool chase)
 		t1 = ktime_get();
 		if (vblank) {
 			/* XIP_STREAM_CTR written by vbl_tick, or core 1 (chase) */
+			vbl.t_start = t1;
 			rc = glass_present_vbl(p.off, p.len, stride, t0, chase);
 			t1 = vbl.t_start;
 		} else if (chase) {
@@ -1347,8 +1355,9 @@ static long glass_present(struct rp_glass_present __user *up, bool chase)
 				if (chase)
 					chase_drop();
 				writel(0, XIP_STREAM_CTR);
-				/* RP2350-E5: disabled before the abort */
-				writel(0, GLASS_DMA + GLASS_DMA_CTRL);
+				/* RP2350-E5: disabled before the abort, preserving
+				 * CHAIN_TO = self so no beat chains to ch 0 */
+				writel(GLASS_DMA_CH << 13, GLASS_DMA + GLASS_DMA_CTRL);
 				writel(BIT(GLASS_DMA_CH), GLASS_DMA_ABORT);
 				while (readl(GLASS_DMA_ABORT) & BIT(GLASS_DMA_CH))
 					cpu_relax();

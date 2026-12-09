@@ -358,7 +358,7 @@ static int rpsd_probe(struct platform_device *pdev)
 	/* read blocks through the slots from now on */
 	s->copied = readl(s->io + RPIO_BLK_RD_FILLED);
 	writel(s->copied, s->io + RPIO_BLK_RD_COPIED);
-	wmb();
+	rpio_wmb();
 	writel(1, s->io + RPIO_BLK_RD_ON);
 	platform_set_drvdata(pdev, s);
 
