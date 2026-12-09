@@ -51,6 +51,17 @@ pub const DEV_MAC: [u8; 6] = [0x02, 0x52, 0x50, 0x23, 0x50, 0x02];
 
 const RADIO_UP: u32 = 1;
 
+/// Poll the composite USB device (`serial` + `ecm`) out-of-line in flash so
+/// `UsbDevice::poll` is not inlined into `console::Console` (`.core1_text`).
+#[inline(never)]
+pub fn poll_usb<B: UsbBus>(
+    usb: &mut usb_device::device::UsbDevice<'_, B>,
+    serial: &mut usbd_serial::SerialPort<'_, B>,
+    ecm: &mut UsbEcm<'_, B>,
+) {
+    usb.poll(&mut [serial, ecm]);
+}
+
 pub struct UsbEcm<'a, B: UsbBus> {
     comm_if: InterfaceNumber,
     data_if: InterfaceNumber,
@@ -58,6 +69,9 @@ pub struct UsbEcm<'a, B: UsbBus> {
     comm_ep: EndpointIn<'a, B>,
     read_ep: EndpointOut<'a, B>,
     write_ep: EndpointIn<'a, B>,
+    /// Whether USB Ethernet is enabled for this boot (false when Wi-Fi owns
+    /// `eth0`, in which case we report link disconnected and discard frames).
+    enabled: bool,
     /// Data interface alternate setting: 0 = idle/down, 1 = active/up.
     alt_setting: u8,
     /// Pending link notifications on `comm_ep`: 0 = conn, 1 = speed, 2 = done.
@@ -79,7 +93,7 @@ pub struct UsbEcm<'a, B: UsbBus> {
 
 impl<'a, B: UsbBus> UsbEcm<'a, B> {
     #[unsafe(link_section = ".text.cold.boot")]
-    pub fn new(alloc: &'a UsbBusAllocator<B>) -> Self {
+    pub fn new(alloc: &'a UsbBusAllocator<B>, enabled: bool) -> Self {
         UsbEcm {
             comm_if: alloc.interface(),
             data_if: alloc.interface(),
@@ -87,6 +101,7 @@ impl<'a, B: UsbBus> UsbEcm<'a, B> {
             comm_ep: alloc.interrupt(16, 16),
             read_ep: alloc.bulk(BULK_MPS as u16),
             write_ep: alloc.bulk(BULK_MPS as u16),
+            enabled,
             alt_setting: 0,
             notif_step: 2,
             rx_len: 0,
@@ -111,12 +126,13 @@ impl<'a, B: UsbBus> UsbEcm<'a, B> {
         }
         let comm = u8::from(self.comm_if);
         if self.notif_step == 0 {
-            let msg = [0xa1, NOTIF_NETWORK_CONNECTION, 1, 0, comm, 0, 0, 0];
+            let conn = u8::from(self.enabled);
+            let msg = [0xa1, NOTIF_NETWORK_CONNECTION, conn, 0, comm, 0, 0, 0];
             if self.comm_ep.write(&msg).is_ok() {
-                self.notif_step = 1;
+                self.notif_step = if self.enabled { 1 } else { 2 };
             }
         }
-        if self.notif_step == 1 {
+        if self.enabled && self.notif_step == 1 {
             let spd = LINK_SPEED_BPS.to_le_bytes();
             let msg = [
                 0xa1,
@@ -143,11 +159,12 @@ impl<'a, B: UsbBus> UsbEcm<'a, B> {
     }
 
     /// Service CDC-ECM traffic. When `net_active` is false (core 0 setup /
-    /// countdown before Linux runs), any incoming packets are drained and
+    /// countdown, or Wi-Fi owns `eth0`), any incoming packets are drained and
     /// discarded without touching `io::RX`/`io::TX`.
+    #[inline(never)]
     pub fn poll_io(&mut self, net_active: bool) {
         self.send_notifications();
-        if !net_active {
+        if !net_active || !self.enabled {
             let mut trash = [0u8; BULK_MPS];
             while self.read_ep.read(&mut trash).is_ok() {}
             return;

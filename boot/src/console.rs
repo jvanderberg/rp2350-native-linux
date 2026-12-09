@@ -125,7 +125,7 @@ fn ring_putc(b: u8) {
 
 pub struct Console {
     serial: SerialPort<'static, hal::usb::UsbBus>,
-    ecm: Option<UsbEcm<'static, hal::usb::UsbBus>>,
+    ecm: UsbEcm<'static, hal::usb::UsbBus>,
     usb: UsbDevice<'static, hal::usb::UsbBus>,
     progress: u32,
 }
@@ -133,29 +133,19 @@ pub struct Console {
 impl Console {
     #[inline(never)]
     #[unsafe(link_section = ".text.cold.boot")]
-    pub fn new(usb_bus: &'static UsbBusAllocator<hal::usb::UsbBus>, with_ecm: bool) -> Self {
+    pub fn new(usb_bus: &'static UsbBusAllocator<hal::usb::UsbBus>, ecm_enabled: bool) -> Self {
         let serial = SerialPort::new(usb_bus);
-        let ecm = with_ecm.then(|| UsbEcm::new(usb_bus));
-        let (pid, product) = if with_ecm {
-            (0x000b, "native Linux console + Ethernet")
-        } else {
-            (0x000a, "native Linux console")
-        };
-        let builder = UsbDeviceBuilder::new(usb_bus, UsbVidPid(0x2e8a, pid))
+        let ecm = UsbEcm::new(usb_bus, ecm_enabled);
+        let usb = UsbDeviceBuilder::new(usb_bus, UsbVidPid(0x2e8a, 0x000b))
             .strings(&[StringDescriptors::default()
                 .manufacturer("rp2350-linux")
-                .product(product)
+                .product("native Linux console + Ethernet")
                 .serial_number("native")])
-            .unwrap();
-        let usb = if with_ecm {
-            builder
-                .max_packet_size_0(64)
-                .unwrap()
-                .composite_with_iads()
-                .build()
-        } else {
-            builder.device_class(usbd_serial::USB_CLASS_CDC).build()
-        };
+            .unwrap()
+            .max_packet_size_0(64)
+            .unwrap()
+            .composite_with_iads()
+            .build();
         Console {
             serial,
             ecm,
@@ -174,16 +164,8 @@ impl Console {
     /// `net_active`) CDC-ECM Ethernet bridging over `io::RX`/`io::TX`.
     pub fn poll_with_net(&mut self, net_active: bool) {
         let now = rd(TIMERAWL);
-        let serial = &mut self.serial;
-        match self.ecm.as_mut() {
-            Some(ecm) => {
-                self.usb.poll(&mut [serial, ecm]);
-                ecm.poll_io(net_active);
-            }
-            None => {
-                self.usb.poll(&mut [serial]);
-            }
-        }
+        crate::usb_ecm::poll_usb(&mut self.usb, &mut self.serial, &mut self.ecm);
+        self.ecm.poll_io(net_active);
         // input: only while there is room for a whole packet
         let in_tail = rd(IN_TAIL);
         if IN_SIZE.saturating_sub(in_tail.wrapping_sub(rd(IN_HEAD))) >= 64 {

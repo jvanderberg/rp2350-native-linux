@@ -58,7 +58,7 @@ writes it: Linux's flash routine refuses that sector.
 | Display | off, or an HDMI mode ([HDMI display and USB keyboards](display.md)) |
 | HDMI pins | the + pins of the CK, D0, D1 and D2 pairs in GP12–19 (the DVI Sock's by default; `14 12 16 18` for Adafruit's 22-pin HSTX FPC and its DVI adapter) |
 | I2S audio | off (the default), or `LRC BCLK DIN` for a 3-pin I2S DAC/amplifier such as a MAX98357A: any three distinct pins within one 32-GPIO PIO window (GP0–31 or GP16–47); Enter types the three pins (empty turns it off). Reserved and named (`I2S_LRC`, `I2S_BCLK`, `I2S_DIN`) for Linux and passed in `/chosen/rp2350,i2s-pins` |
-| USB port (Linux) | the console, keyboards (only with the display on), or the console + USB Ethernet (`eth0`, CDC-ECM composite) |
+| USB port (Linux) | the console (always composite console + USB Ethernet; USB Ethernet backs `eth0` when Wi-Fi is off or unconfigured), or keyboards (only with the display on) |
 | Setup countdown | 0–60 s, 10 by default |
 
 Setup's **Home (/home)** line isn't part of the config. It shows what the

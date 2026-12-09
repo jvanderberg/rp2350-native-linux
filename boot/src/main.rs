@@ -89,11 +89,11 @@ static mut USB_BUS: MaybeUninit<UsbBusAllocator<hal::usb::UsbBus>> = MaybeUninit
 static mut CONSOLE: MaybeUninit<console::Console> = MaybeUninit::uninit();
 /// The config this boot runs with (the Wi-Fi network is borrowed from it).
 static mut CONFIG: config::Config = config::Config::DEFAULT;
-/// 22.5 KiB (5760 words): the radio's driver future lives on it. At most
+/// 23.5 KiB (6016 words): the radio's driver future lives on it. At most
 /// 13.5 KiB was used after a boot with Wi-Fi up (read over SWD, 2026-11-30:
 /// the stack starts zeroed); 512 bytes went to the display's pointer and
 /// flips in core 1's handler (SRAM is tight: memory.x).
-static CORE1_STACK: hal::multicore::Stack<5760> = hal::multicore::Stack::new();
+static CORE1_STACK: hal::multicore::Stack<6016> = hal::multicore::Stack::new();
 
 const NVIC_ISER0: usize = 0xe000_e100;
 const NVIC_ICPR0: usize = 0xe000_e280;
@@ -485,12 +485,8 @@ fn early() -> Rest {
         unsafe { (*addr_of_mut!(USB_BUS)).write(UsbBusAllocator::new(usb)) };
     // SAFETY: `CONSOLE` is written once here before core 1 runs, then handed
     // exclusively to core 1 via `Io`.
-    let con: &'static mut console::Console = unsafe {
-        (*addr_of_mut!(CONSOLE)).write(console::Console::new(
-            usb_bus,
-            cfg.usb == config::USB_CONSOLE_NET,
-        ))
-    };
+    let con: &'static mut console::Console =
+        unsafe { (*addr_of_mut!(CONSOLE)).write(console::Console::new(usb_bus, cfg.usb_net())) };
     // the board's power switches (the RedBoard's SD card power) on before
     // setup or the boot looks at what they power
     cfg.board().power_up();
@@ -632,17 +628,14 @@ fn boot_linux(r: Rest) -> ! {
     // SAFETY: as above.
     let cfg: &'static config::Config = unsafe { &*addr_of!(CONFIG) };
 
-    // Either composite USB CDC-ECM Ethernet (`USB_CONSOLE_NET`) or the Wi-Fi
-    // radio (PIO0) backs Linux's `eth0`. PIO0 is reset before `BoardSd::new`
-    // in both paths because the SD card and HDMI text stream also use PIO0.
-    let usb_net = cfg.usb == config::USB_CONSOLE_NET;
+    // Either Wi-Fi (when enabled with a configured SSID) or composite USB
+    // CDC-ECM Ethernet (in console mode when Wi-Fi is off/unconfigured) backs
+    // Linux's `eth0`. PIO0 is reset before `BoardSd::new` in all paths because
+    // the SD card and HDMI text stream also use PIO0.
+    let wifi_active = cfg.wifi_active();
+    let usb_net = cfg.usb_net();
     let creds = wifi::Creds::from_config(cfg);
-    let radio = if usb_net {
-        use hal::pio::PIOExt;
-        let _ = pio0.split(resets);
-        wr(0x5020_0168, u32::from(cfg.pio0_base()));
-        None
-    } else {
+    let radio = if wifi_active {
         Some(wifi::driver(
             pio0,
             resets,
@@ -650,6 +643,16 @@ fn boot_linux(r: Rest) -> ! {
             wifi::RadioPins(cfg.wifi, cfg.pio0_base()),
             creds,
         ))
+    } else {
+        use hal::pio::PIOExt;
+        let _ = pio0.split(resets);
+        wr(0x5020_0168, u32::from(cfg.pio0_base()));
+        if !usb_net {
+            // Keyboard mode with Wi-Fi off: report radio absent immediately so
+            // Linux's rp2350-net doesn't wait 10 s for a bring-up.
+            wr(io::NET_RADIO, 2);
+        }
+        None
     };
 
     // the SD card, looked for now so a card that is in is there when Linux probes
@@ -682,16 +685,15 @@ fn boot_linux(r: Rest) -> ! {
             "nativeboot: USB Ethernet (CDC-ECM): eth0 ({:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x})\n",
             m[0], m[1], m[2], m[3], m[4], m[5]
         ));
-    } else {
-        match creds {
-            Some(c) => say(format_args!(
+    } else if wifi_active {
+        if let Some(c) = creds {
+            say(format_args!(
                 "nativeboot: Wi-Fi: joining {:?} in the background\n",
                 c.ssid()
-            )),
-            None => say(format_args!(
-                "nativeboot: Wi-Fi: no network configured (setup)\n"
-            )),
+            ));
         }
+    } else {
+        say(format_args!("nativeboot: network: off (Wi-Fi disabled)\n"));
     }
 
     // the device tree for Linux, before core 1 runs (the copy is in its RAM)

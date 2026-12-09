@@ -56,7 +56,6 @@ pub const COUNTDOWN_MAX: u8 = 60;
 /// countdown and setup) always has the console there.
 pub const USB_CONSOLE: u8 = 0;
 pub const USB_KEYBOARD: u8 = 1;
-pub const USB_CONSOLE_NET: u8 = 2;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub struct Config {
@@ -75,8 +74,11 @@ pub struct Config {
     pub pass_len: u8,
     /// 0: no display; else the mode, `glass::mode::MODES` index + 1.
     pub display: u8,
-    /// `USB_CONSOLE`, `USB_KEYBOARD`, or `USB_CONSOLE_NET`.
+    /// `USB_CONSOLE` or `USB_KEYBOARD`.
     pub usb: u8,
+    /// 0: Wi-Fi enabled when an SSID is configured; 1: Wi-Fi disabled (USB
+    /// Ethernet backs `eth0` in console mode while keeping SSID/pass saved).
+    pub wifi_off: u8,
     /// The + pins of the HDMI CK, D0, D1 and D2 pairs; all 0: the DVI Sock's.
     pub hdmi: [u8; 4],
     /// `PSRAM_HIGH_*`: what PSRAM past the kernel's 8 MiB is for.
@@ -189,6 +191,7 @@ impl Config {
         pass_len: 0,
         display: 0,
         usb: USB_CONSOLE,
+        wifi_off: 0,
         hdmi: [0; 4],
         psram_high: PSRAM_HIGH_OFF,
         qmi: QMI_FULL,
@@ -289,6 +292,15 @@ impl Config {
     pub fn pass(&self) -> &[u8] {
         &self.pass[..usize::from(self.pass_len).min(64)]
     }
+    /// Whether the Wi-Fi radio should join its configured network.
+    pub fn wifi_active(&self) -> bool {
+        self.wifi_off == 0 && self.ssid_len > 0
+    }
+    /// Whether composite USB CDC-ECM Ethernet backs Linux's `eth0`: active in
+    /// console mode whenever Wi-Fi is off or unconfigured.
+    pub fn usb_net(&self) -> bool {
+        self.usb == USB_CONSOLE && !self.wifi_active()
+    }
 
     /// The config in flash, or why there is none.
     pub fn load() -> Result<Config, Missing> {
@@ -321,6 +333,7 @@ impl Config {
             pass_len: b(25),
             display: b(124),
             usb: b(125),
+            wifi_off: b(126),
             hdmi: [b(128), b(129), b(130), b(131)],
             psram_high: b(132),
             qmi: b(133),
@@ -391,6 +404,7 @@ impl Config {
         out[60..124].copy_from_slice(&self.pass);
         out[124] = self.display;
         out[125] = self.usb;
+        out[126] = self.wifi_off;
         out[128..132].copy_from_slice(&self.hdmi);
         out[132] = self.psram_high;
         out[133] = self.qmi;
@@ -455,12 +469,15 @@ impl Config {
             glass::hstx::check_pins(self.hdmi)?;
         }
         match self.usb {
-            USB_CONSOLE | USB_CONSOLE_NET => {}
+            USB_CONSOLE => {}
             USB_KEYBOARD if self.display == 0 => {
                 return Err("a USB keyboard needs the HDMI display (it is the console then)");
             }
             USB_KEYBOARD => {}
             _ => return Err("unknown USB port setting"),
+        }
+        if self.wifi_off > 1 {
+            return Err("unknown Wi-Fi on/off setting");
         }
         if self.psram_high > PSRAM_HIGH_POOL {
             return Err("unknown setting for PSRAM past 8 MiB");
