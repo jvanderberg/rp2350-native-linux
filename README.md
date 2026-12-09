@@ -85,8 +85,8 @@ controller (or, for SD pins off the SPI order, a PIO0 state machine). The remain
    at reboot. If the line doesn't say `jffs2`, choose **Initialize /home**.
    It erases the 1 MiB `/home` region and asks for `y` first if the region
    holds anything.
-5. Choose **Save and boot**, then log in on the console as `root` with
-   that password, or with none if you didn't set one.
+5. Choose **Save**, then **Reboot**, and log in on the console as `root`
+   with that password, or with none if you didn't set one.
 
 For firmware updates, repeat step 1. The UF2 preserves both the home
 partition and the saved board settings. To revisit setup, run

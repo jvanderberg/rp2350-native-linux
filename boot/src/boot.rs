@@ -8,8 +8,8 @@
 //!   Two in a row that didn't get there open setup instead of a third, at
 //!   the stock CPU speed.
 //! - SCRATCH1, a request for the next boot: `REQ_SETUP` (Linux's `reboot
-//!   config`, /proc/rp2350/next_boot) opens setup; `REQ_NO_COUNTDOWN`
-//!   (setup, after saving) skips the countdown once; `REQ_BOOTSEL` (`reboot
+//!   config`, /proc/rp2350/next_boot, or setup's Reboot to setup) opens
+//!   setup; `REQ_NO_COUNTDOWN` (setup's Reboot) skips the countdown once; `REQ_BOOTSEL` (`reboot
 //!   bootsel`) goes to the bootrom's USB BOOTSEL mode (`bootsel_if_requested`).
 //!
 //! linux/mach-rp2350/board.c has the same values.

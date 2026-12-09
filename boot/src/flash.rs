@@ -165,6 +165,8 @@ const DMA_CH_WRITE_ADDR: u32 = 0x04;
 const DMA_CH_CTRL_TRIG: u32 = 0x0c;
 const DMA_BUSY: u32 = 1 << 26;
 const DMA_EN: u32 = 1;
+const RESETS_RESET_DONE: u32 = 0x4002_0008;
+const RESET_DMA: u32 = 1 << 2;
 /// Flash and PSRAM, every alias: 0x10000000-0x1fffffff.
 #[inline(always)]
 const fn in_xip(a: u32) -> bool {
@@ -179,10 +181,17 @@ const fn in_xip(a: u32) -> bool {
 /// a caller that left one running gets -EBUSY instead. Linux stops its
 /// own first: the PIO DMA (rp2350-pio.c), the display's copies
 /// (rp2350-glass.c).
+///
+/// A DMA still in reset (setup, before core 1 and Linux) runs nothing, and
+/// isn't read: a read of a block in reset never completes, and would hang
+/// core 0 here (setup's save did, until the watchdog reset the board).
 #[inline(always)]
 fn xip_in_use() -> bool {
     if rd(XIP_STREAM_CTR) != 0 {
         return true;
+    }
+    if rd(RESETS_RESET_DONE) & RESET_DMA == 0 {
+        return false;
     }
     let mut ch = 0;
     while ch < DMA_CHANNELS {
