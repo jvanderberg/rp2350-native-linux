@@ -495,6 +495,7 @@ impl App {
             truncate: true,
             accept: ACCEPT_HTML,
             referer: None,
+            save: None,
         };
         match self.net.start(req) {
             Ok(f) => {
@@ -740,6 +741,7 @@ impl App {
                     truncate: true,
                     accept: ACCEPT_HTML,
                     referer: None,
+                    save: None,
                 };
                 match self.net.start(req) {
                     Ok(f) => {
@@ -893,6 +895,7 @@ impl App {
                 truncate: false,
                 accept: ACCEPT_IMG,
                 referer,
+                save: None,
             };
             match self.net.start(req) {
                 Ok(f) => {
@@ -2834,6 +2837,65 @@ macro_rules! out {
     }};
 }
 
+/// -get: save what `addr` gives (following redirects) in the file at
+/// `path`, written as it arrives, so it may be bigger than memory. 0, or
+/// 1 having said why (and removed the file).
+pub fn download(o: &Opts, addr: &str, path: &str) -> i32 {
+    let Some(mut u) = Url::parse(addr) else {
+        eprintln!("xweb: bad URL {addr}");
+        return 2;
+    };
+    let mut net = Net::new(&o.user_agent);
+    let fail = |e: String| {
+        eprintln!("xweb: {e}");
+        let _ = std::fs::remove_file(path);
+        1
+    };
+    for _ in 0..10 {
+        let file = match std::fs::File::create(path) {
+            Ok(f) => f,
+            Err(e) => return fail(format!("{path}: {e}")),
+        };
+        let mut f = match net.start(Request {
+            url: u.clone(),
+            post: None,
+            max_bytes: 64 * 1024, // what isn't the file: a redirect's page
+            truncate: true,
+            accept: "*/*",
+            referer: None,
+            save: Some(file),
+        }) {
+            Ok(f) => f,
+            Err(e) => return fail(format!("{u}: {e}")),
+        };
+        let r = loop {
+            match net.step(&mut f) {
+                Poll::Done(r) => break r,
+                Poll::Failed(e) => return fail(format!("{u}: {e}")),
+                Poll::Pending => {
+                    if let Some(fd) = f.fd() {
+                        x11::poll_fds(&[fd], if f.wants_write() { 5 } else { 250 });
+                    }
+                }
+            }
+        };
+        if matches!(r.status, 301 | 302 | 303 | 307 | 308) {
+            match r.header("location").and_then(|l| r.url.join(l)) {
+                Some(to) => {
+                    u = to;
+                    continue;
+                }
+                None => return fail(format!("{u}: a redirect to nowhere")),
+            }
+        }
+        if !(200..300).contains(&r.status) {
+            return fail(format!("{u}: HTTP {}", r.status));
+        }
+        return 0;
+    }
+    fail(format!("{u}: too many redirects"))
+}
+
 pub fn dump(o: &Opts, addr: &str, images: bool) -> i32 {
     let Some(mut u) = url::from_address_bar(addr) else {
         eprintln!("xweb: bad address {addr}");
@@ -3015,6 +3077,7 @@ fn fetch_blocking(
         truncate,
         accept,
         referer: None,
+        save: None,
     })?;
     loop {
         match net.step(&mut f) {

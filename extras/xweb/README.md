@@ -101,6 +101,7 @@ POST, with in-memory cookies, so logins work until the browser exits.
 | `-imgall` | default | load every image of a page |
 | `-ua STRING` | `xweb/0.1 (X11; RP2350 Linux; Mobile)` | the User-Agent |
 | `-dump URL` | | print the page as text, with its memory use, and exit (no X needed) |
+| `-get URL FILE` | | save what URL gives in FILE, written as it arrives so it can be bigger than memory, following redirects, and exit (no X needed). The board's busybox `wget` has no HTTPS: the extras' `fetch-shareware.sh` scripts download with this |
 | `-dumpimages URL` | | the same, and load and measure every image |
 
 On a palette screen (the board's HDMI display, where the X server and xweb

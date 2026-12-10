@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# extras-gcc.sh ZIP [TINYRUST_TAR [RUST_OBJ [XWEB_BIN]]]: in the build container
+# extras-gcc.sh ZIP [TINYRUST_TAR [RUST_OBJ [XWEB_BIN [UNARC_BIN]]]]: in the build container
 # (tools/release.sh), after build-all.sh: build the extras/ programs with
 # ATRANS gcc and bundle their sources, data files and binaries.
 # TINYRUST_TAR, tinyrust's board tree (tinyrust-board/pack-board.sh), goes in
@@ -8,7 +8,8 @@
 # compiler. RUST_OBJ: a directory of PORT.o, extras/rust/PORT compiled by the
 # host tinyrust (-c), each linked here into extras/rust/PORT/PORT with that
 # tree's std and runtime, as the board's tinyrust links them with its cc.
-# XWEB_BIN: unstripped extras/xweb board binary, checked and stripped here.
+# XWEB_BIN, UNARC_BIN: unstripped extras/xweb and extras/unarc board
+# binaries, checked and stripped here.
 # Needs the ATRANS toolchain (atrans/run-build.sh), for ws2812 the pins
 # build's pioasm and ATRANS libpio (pins/run-build.sh), and for MMBasic the
 # mmbasic-anywhere submodule.
@@ -19,6 +20,7 @@ ZIP=$1
 TINYRUST_TAR=${2:-}
 RUST_OBJ=${3:-}
 XWEB_BIN=${4:-}
+UNARC_BIN=${5:-}
 BR=/work/atrans-br
 A=$BR/host/bin
 PIO=/out/pins-root/usr/lib/atrans
@@ -29,7 +31,7 @@ W=/work/extras-gcc
 rm -rf $W
 mkdir -p $W/tmp
 # the games' data (fetch-shareware.sh) isn't ours to ship
-tar -C /native --exclude=extras/xweb/target --exclude=extras/xweb/shots \
+tar -C /native --exclude=extras/xweb/target --exclude=extras/xweb/shots --exclude=extras/unarc/target \
 	--exclude=extras/wolf3d/data --exclude=extras/doom/data -cf - extras |
 	tar -C $W -xf -
 chmod -R u+w $W/extras
@@ -91,6 +93,10 @@ fi
 if [ -n "$XWEB_BIN" ]; then
 	[ -f "$XWEB_BIN" ] || { echo "extras-gcc: no xweb binary at $XWEB_BIN" >&2; exit 1; }
 	install -m 755 "$XWEB_BIN" xweb/xweb
+fi
+if [ -n "$UNARC_BIN" ]; then
+	[ -f "$UNARC_BIN" ] || { echo "extras-gcc: no unarc binary at $UNARC_BIN" >&2; exit 1; }
+	install -m 755 "$UNARC_BIN" unarc/unarc
 fi
 
 # the binaries: every ELF file in the tree (tinyrust's too)

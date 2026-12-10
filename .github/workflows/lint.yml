@@ -44,7 +44,7 @@ jobs:
       - name: cargo fmt --check
         run: |
           set -e
-          for d in boot claude-remote tools/pintester xserver extras/xweb; do
+          for d in boot claude-remote tools/pintester xserver extras/xweb extras/unarc; do
             echo "::group::$d"
             (cd "$d" && cargo fmt --all --check)
             echo "::endgroup::"
@@ -127,6 +127,20 @@ jobs:
             os: macos-15
             dir: extras/xweb
             run: cargo clippy --locked --all-targets -- -D warnings
+          # extras/unarc: the same ATRANS board build, and the host's
+          - name: unarc (board)
+            os: ubuntu-24.04
+            dir: extras/unarc
+            components: rust-src
+            run: >-
+              RUSTC_BOOTSTRAP=1 cargo clippy --locked --release
+              -Z build-std=std,panic_abort -Z json-target-spec
+              --target ../../atrans/thumbv7em-atrans-linux-musleabi.json
+              --all-targets -- -D warnings
+          - name: unarc (linux)
+            os: ubuntu-24.04
+            dir: extras/unarc
+            run: cargo clippy --locked --all-targets -- -D warnings
     defaults:
       run:
         working-directory: ${{ matrix.dir }}
@@ -167,6 +181,7 @@ jobs:
             boot
             xserver
             extras/xweb
+            extras/unarc
           key: host-tests
 
       - name: boot host crates
@@ -179,6 +194,10 @@ jobs:
 
       - name: xweb host tests
         working-directory: extras/xweb
+        run: cargo test --locked
+
+      - name: unarc host tests
+        working-directory: extras/unarc
         run: cargo test --locked
 
       - name: libpio ASan+UBSan tests

@@ -32,6 +32,7 @@ those programs build with the cross tcc.
 | [`ws2812/`](ws2812/) | WS2812 LEDs driven by PIO | `./build.sh`, see below |
 | [`mmbasic/`](mmbasic/README.md) | MMBasic, the PicoMite's BASIC, with graphics in an X11 window, and sample programs | Prebuilt in the release bundle: `./mmbasic` |
 | `zip/` | Create, list, test and extract ZIP archives | Prebuilt in the release bundle |
+| [`unarc/`](unarc/README.md) | Extract ZIP, ARJ and LHA archives, also behind a DOS self-extractor, as old game downloads come (Rust, cross-built on the host) | Prebuilt in the release bundle: `./unarc -l FILE` |
 | [`lib/`](lib/) | Code the others share (below) | |
 
 In the examples, lines starting with `#` are in the board's shell, and
@@ -120,6 +121,7 @@ enlarges, and `x11.h` sends its text, curves and cursors to suit.
 | File | What it is | Used by |
 |---|---|---|
 | `ansi.h` | Raw keys, the alternate screen and a frame buffer for ANSI terminals | games, maze, pulse |
+| `fetch.sh` | Downloading and unpacking for the `fetch-shareware.sh` scripts, on the board (`xweb -get`, `unarc`) or a computer | doom, wolf3d |
 | `x11.h` | A small X11 client that speaks the protocol over a socket, with no Xlib: shapes, images (also a byte a pixel through a palette), canvases and core fonts, and through RENDER TrueType text, smooth shapes, translucency and cursors; the clipboard; LZ4-compressed requests to crystalX | the X11 programs |
 | `lz4.c`, `lz4.h` | LZ4 1.10.0 by Yann Collet (BSD 2-clause, see their headers), for `x11.h`'s `X11_LZ4` | doom |
 | `vt/` | The terminal emulator: `vt.c`, scrollback (`sb.c`, `lz.c`), `vtutil.c`, and `vtpane.h`, a terminal in part of an X11 window | tm, xterm, xmc |
