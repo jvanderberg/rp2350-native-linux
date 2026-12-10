@@ -261,7 +261,7 @@ iface lo inet loopback
 auto eth0
 iface eth0 inet manual
   up ip link set eth0 up
-  up udhcpc -f -R -t 3 -T 2 -A 15 -i eth0 -p /var/run/udhcpc.eth0.pid </dev/null >/dev/null 2>&1 &
+  up udhcpc -f -R -t 3 -T 2 -A 15 -O ntpsrv -i eth0 -p /var/run/udhcpc.eth0.pid </dev/null >/dev/null 2>&1 &
   down kill $(cat /var/run/udhcpc.eth0.pid) 2>/dev/null; ip link set eth0 down
 N
 mkdir -p "$T/usr/share/udhcpc/default.script.d"
@@ -297,6 +297,20 @@ while [ "$i" -lt 8 ]; do
 done
 S
 chmod 755 "$T/usr/share/udhcpc/default.script.d/50-linklocal"
+# The lease's NTP servers (DHCP option 42, often the router) go to ntpsync
+# (S43ntpsync), which is told to set the clock now: at boot, and again each
+# time the lease is renewed, which includes the link coming back.
+cat > "$T/usr/share/udhcpc/default.script.d/60-ntp" <<'S'
+#!/bin/sh
+case "$1" in
+bound|renew)
+  echo "${ntpsrv:-}" > /var/run/ntp.servers
+  kill -HUP "$(cat /var/run/ntpsync.pid 2>/dev/null)" 2>/dev/null
+  ;;
+esac
+exit 0
+S
+chmod 755 "$T/usr/share/udhcpc/default.script.d/60-ntp"
 # When the link comes back after a loss (core 1 rejoined), ask udhcpc to
 # renew at once: the lease may have changed, or the network may be another.
 # watchd (S42watchd) runs "S41linkwatch event CARRIER" when it changes.
@@ -330,6 +344,29 @@ stop)
 esac
 S
 chmod 755 "$T/etc/init.d/S42watchd"
+# The clock (tests/ntpsync.c): the board has no battery-backed clock and
+# starts in 1970. ntpsync sets it from the lease's NTP servers, else
+# pool.ntp.org, as soon as one answers, then every hour, and when 60-ntp
+# says a lease came in.
+cat > "$T/etc/init.d/S43ntpsync" <<'S'
+#!/bin/sh
+PID=/var/run/ntpsync.pid
+case "$1" in
+start)
+  [ -x /usr/sbin/ntpsync ] || exit 0
+  ntpsync </dev/null >/dev/null 2>&1 &
+  echo $! > $PID
+  ;;
+stop)
+  [ -f $PID ] && kill "$(cat $PID)" 2>/dev/null
+  rm -f $PID
+  ;;
+restart)
+  "$0" stop; "$0" start
+  ;;
+esac
+S
+chmod 755 "$T/etc/init.d/S43ntpsync"
 # mDNS (tests/mdnsd.c): the board answers as HOSTNAME.local (rp2350.local)
 # and its ssh and telnet show up in service browsers. It follows eth0's
 # address and link itself, announcing again when either changes.
@@ -460,7 +497,7 @@ chmod 755 "$T/etc/init.d/S02memlimits"
 cat > "$T/etc/init.d/S99oomadj" <<'S'
 #!/bin/sh
 [ "$1" = start ] || exit 0
-for d in watchd syslogd klogd udhcpc mdnsd; do
+for d in watchd syslogd klogd udhcpc mdnsd ntpsync; do
   for p in $(pidof $d); do echo -1000 > /proc/$p/oom_score_adj; done
 done
 for d in dropbear crystalx-web telnetd crond inetd vt-watch getty; do

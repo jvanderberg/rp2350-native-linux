@@ -27,6 +27,9 @@ cc -Wl,--defsym=__atrans_stack=0x4000 -o "$OUT/usr/sbin/watchd" /native/tests/wa
 cc -Wl,--defsym=__atrans_stack=0x4000 -o "$OUT/usr/sbin/mdnsd" /native/tests/mdnsd.c
 cc -Wl,--defsym=__atrans_stack=0x4000 -o "$OUT/usr/sbin/glass-login" /native/atrans/glass-login.c
 cc -Wl,--defsym=__atrans_stack=0x4000 -o "$OUT/usr/sbin/vt-watch" /native/atrans/vt-watch.c
+# ntpsync: 32 KiB, as musl's getaddrinfo keeps about 10 KiB of DNS buffers on
+# the stack (name_from_dns)
+cc -Wl,--defsym=__atrans_stack=0x8000 -o "$OUT/usr/sbin/ntpsync" /native/tests/ntpsync.c
 
 # glassterm (extras/glassterm): the HDMI console's terminal, 256 colours;
 # 32 KiB of stack (it runs all the time: the default 128 KiB is most of it)

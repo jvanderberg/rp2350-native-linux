@@ -151,6 +151,9 @@ rm -f "$1/etc/init.d/S01sramtext"
 "$CC" -Os -Wl,-z,stack-size=8192 -o "$1/usr/sbin/watchd" /native/tests/watchd.c
 # mdnsd: answers as HOSTNAME.local and advertises ssh and telnet (S45mdnsd)
 "$CC" -Os -Wl,-z,stack-size=8192 -o "$1/usr/sbin/mdnsd" /native/tests/mdnsd.c
+# ntpsync: sets the clock from NTP at boot and every hour (S43ntpsync);
+# 16 KiB stack for the resolver
+"$CC" -Os -Wl,-z,stack-size=16384 -o "$1/usr/sbin/ntpsync" /native/tests/ntpsync.c
 # no FDPIC busybox-extra (target/ is kept between builds): busybox-atrans
 # has its applets
 rm -f "$1/bin/busybox-extra"
