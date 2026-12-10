@@ -12,15 +12,20 @@ unpack with on the board, where there is no 7-Zip.
 # ./unarc WOLF3D1.BIN                    extract everything here
 ```
 
-- It finds the archive in the file: a ZIP by the central directory at
-  its end (with every offset corrected for what is in front), else the
-  first ARJ main header or LHA header whose checksum is right.
+- It finds the archive in the file: the first ARJ main header or LHA
+  header whose checksum is right and that its decoder reads, or a ZIP
+  by the central directory at its end (with every offset corrected for
+  what is in front), whichever starts first. So an ARJ or LHA archive
+  whose last file is a stored ZIP is still that ARJ or LHA archive.
 - NAMEs pick entries, ignoring case: a whole path (`dir/file`) or a file
   name alone. Without NAMEs everything is extracted; a NAME not found is
   an error.
 - Files are overwritten. Names that would leave the directory (`..`, a
   root) are refused; DOS `\` separators and drive letters are taken off.
 - Every file's CRC is checked (CRC-32 for ZIP and ARJ, CRC-16 for LHA).
+  A file is written under a temporary name and renamed into place only
+  when it checks out, so a bad one never replaces a good one.
+  Encrypted files are refused.
 
 | Format | Methods |
 |---|---|

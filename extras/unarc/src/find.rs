@@ -4,6 +4,9 @@
 use std::fs::File;
 use std::io::{self, Read, Seek, SeekFrom};
 
+use delharc::LhaHeader;
+use unarj_rs::arj_archive::ArjArchieve;
+
 /// A ZIP's central directory: where it is (as the archive says), its
 /// size and entries, and the bytes in front of the archive (a DOS
 /// self-extractor's), which every offset in it is off by.
@@ -32,13 +35,16 @@ pub fn le32(b: &[u8], at: usize) -> u64 {
     u64::from(u32::from_le_bytes([b[at], b[at + 1], b[at + 2], b[at + 3]]))
 }
 
-/// The archive in `f`: a ZIP if its end has a central directory, else
-/// the first ARJ or LHA header that checks out.
+/// The archive in `f`: the first ARJ or LHA header that checks out, or
+/// a ZIP if its end has a central directory, whichever starts first. (A
+/// ZIP stored last in an ARJ or LHA archive leaves its central directory
+/// at the end of the file; the ARJ or LHA header comes before it.)
 pub fn find(f: &mut File) -> io::Result<Option<Kind>> {
-    if let Some(z) = find_zip(f)? {
-        return Ok(Some(Kind::Zip(z)));
+    let zip = find_zip(f)?;
+    if let Some(k) = scan(f, zip.map(|z| z.prefix))? {
+        return Ok(Some(k));
     }
-    scan(f)
+    Ok(zip.map(Kind::Zip))
 }
 
 /// A ZIP's end of central directory record, in the last 64 KiB and 22
@@ -86,9 +92,10 @@ fn find_zip(f: &mut File) -> io::Result<Option<Zip>> {
     }))
 }
 
-/// The first ARJ main header or LHA header in `f`, with its checksum
-/// right: a signature alone turns up by chance in a DOS program.
-fn scan(f: &mut File) -> io::Result<Option<Kind>> {
+/// The first ARJ main header or LHA header in `f` (before `end`, if
+/// given) with its checksum right and that its decoder reads: a
+/// signature alone turns up by chance in a DOS program.
+fn scan(f: &mut File, end: Option<u64>) -> io::Result<Option<Kind>> {
     const BLOCK: usize = 64 * 1024;
     const OVERLAP: usize = 8;
     let mut buf = vec![0u8; BLOCK + OVERLAP];
@@ -108,6 +115,9 @@ fn scan(f: &mut File) -> io::Result<Option<Kind>> {
         };
         for i in 0..last {
             let at = base + i as u64;
+            if end.is_some_and(|e| at >= e) {
+                return Ok(None);
+            }
             let b = &buf[..have];
             if b[i] == 0x60 && b.get(i + 1) == Some(&0xea) && arj_header(f, at)? {
                 return Ok(Some(Kind::Arj(at)));
@@ -135,7 +145,8 @@ fn read_at(f: &mut File, at: u64, n: usize) -> io::Result<Vec<u8>> {
 }
 
 /// An ARJ main header at `at`: 60 EA, its size (up to 2600), the header,
-/// its CRC-32; and the file type of a main header (2).
+/// its CRC-32; the file type of a main header (2); and unarj-rs reads it
+/// and the first file's header.
 fn arj_header(f: &mut File, at: u64) -> io::Result<bool> {
     let b = read_at(f, at, 4 + 2600 + 4)?;
     if b.len() < 4 {
@@ -146,11 +157,16 @@ fn arj_header(f: &mut File, at: u64) -> io::Result<bool> {
         return Ok(false);
     }
     let h = &b[4..4 + size];
-    Ok(h[6] == 2 && u64::from(crc32fast::hash(h)) == le32(&b, 4 + size))
+    if h[6] != 2 || u64::from(crc32fast::hash(h)) != le32(&b, 4 + size) {
+        return Ok(false);
+    }
+    let opens = ArjArchieve::new(At::new(&mut *f, at)?).and_then(|mut a| a.get_next_entry());
+    Ok(opens.is_ok())
 }
 
-/// An LHA header at `at`, by its method ("-lh5-" and the like) and,
-/// for levels 0 and 1, its checksum.
+/// An LHA header at `at`, by its method ("-lh5-" and the like), for
+/// levels 0 and 1 its checksum, and delharc reading it (which checks a
+/// level 2 header's CRC-16).
 fn lha_header(f: &mut File, at: u64) -> io::Result<bool> {
     let b = read_at(f, at, 2 + 255)?;
     if b.len() < 24 {
@@ -164,18 +180,21 @@ fn lha_header(f: &mut File, at: u64) -> io::Result<bool> {
     if !known {
         return Ok(false);
     }
-    match b[20] {
+    let plausible = match b[20] {
         0 | 1 => {
             let size = b[0] as usize;
-            if size < 22 || b.len() < 2 + size {
-                return Ok(false);
-            }
-            let sum = b[2..2 + size].iter().fold(0u8, |s, &x| s.wrapping_add(x));
-            Ok(sum == b[1])
+            size >= 22
+                && b.len() >= 2 + size
+                && b[2..2 + size].iter().fold(0u8, |s, &x| s.wrapping_add(x)) == b[1]
         }
-        2 => Ok(le16(&b, 0) >= 26), // its CRC is in an extended header: delharc checks it
-        _ => Ok(false),
+        2 => le16(&b, 0) >= 26,
+        _ => false,
+    };
+    if !plausible {
+        return Ok(false);
     }
+    let mut r = io::BufReader::new(At::new(&mut *f, at)?);
+    Ok(matches!(LhaHeader::read(&mut r), Ok(Some(_))))
 }
 
 /// A reader of the file from `base` on, as if the archive started it.

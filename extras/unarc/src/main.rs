@@ -5,11 +5,12 @@
 //!
 //!     unarc [-l] [-d DIR] ARCHIVE [NAME...]
 //!
-//! It finds the archive in the file itself: a ZIP by its central
-//! directory at the end, else the first ARJ or LHA header whose checksum
-//! is right. NAMEs pick entries, ignoring case: a whole path, or the file
-//! name alone; without NAMEs everything is extracted. Files are
-//! overwritten. Every file's CRC is checked.
+//! It finds the archive in the file itself: the first ARJ or LHA header
+//! whose checksum is right and that its decoder reads, or a ZIP by its
+//! central directory at the end, whichever starts first. NAMEs pick
+//! entries, ignoring case: a whole path, or the file name alone; without
+//! NAMEs everything is extracted. Files are overwritten, but only by
+//! files whose CRC is right.
 
 mod arj;
 mod find;
@@ -74,11 +75,18 @@ impl Job {
         Ok(path)
     }
 
-    /// A directory entry, made.
+    /// A directory entry, made; an error for a name that would leave the
+    /// directory, as for a file.
     pub fn directory(&self, name: &str) -> io::Result<()> {
+        let nothing = |p: &str| p.is_empty() || p == "." || (p.len() == 2 && p.ends_with(':'));
         match safe_path(name) {
             Some(rel) => fs::create_dir_all(self.dir.join(rel)),
-            None => Ok(()), // "/" or "." alone: nothing to make
+            // "/", "." or "C:\" alone: nothing to make
+            None if name.split(['/', '\\']).all(nothing) => Ok(()),
+            None => Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsafe name {name:?}"),
+            )),
         }
     }
 
@@ -113,11 +121,29 @@ fn safe_path(name: &str) -> Option<PathBuf> {
 }
 
 /// Write all of `r` to a new file at `path`; its size.
-pub fn write_file(path: &Path, r: &mut impl io::Read) -> io::Result<u64> {
-    let mut f = io::BufWriter::new(File::create(path)?);
-    let n = io::copy(r, &mut f)?;
-    f.flush()?;
-    Ok(n)
+/// Write the file at `path` through `write`, which checks what it wrote
+/// (its CRC): first under a temporary name beside it, renamed to `path`
+/// if `write` succeeds and removed if not, so a bad file never takes the
+/// place of a good one.
+pub fn save(
+    path: &Path,
+    write: impl FnOnce(&mut io::BufWriter<File>) -> io::Result<u64>,
+) -> io::Result<u64> {
+    let mut tmp = path.as_os_str().to_owned();
+    tmp.push(".unarc-part");
+    let tmp = PathBuf::from(tmp);
+    let r = File::create(&tmp).and_then(|f| {
+        let mut w = io::BufWriter::new(f);
+        let n = write(&mut w)?;
+        w.flush()?;
+        drop(w);
+        fs::rename(&tmp, path)?;
+        Ok(n)
+    });
+    if r.is_err() {
+        let _ = fs::remove_file(&tmp);
+    }
+    r
 }
 
 fn run(args: &[String]) -> Result<(), String> {
@@ -214,6 +240,33 @@ mod tests {
         assert_eq!(safe_path("../x"), None);
         assert_eq!(safe_path("a/../../x"), None);
         assert_eq!(safe_path("/"), None);
+    }
+
+    #[test]
+    fn directories_stay_inside() {
+        let dir = std::env::temp_dir().join(format!("unarc-test-{}", std::process::id()));
+        let job = Job {
+            list: false,
+            dir: dir.clone(),
+            names: Vec::new(),
+            count: 0,
+            bytes: 0,
+        };
+        assert!(job.directory("/").is_ok());
+        assert!(job.directory("./").is_ok());
+        assert!(job.directory("C:\\").is_ok());
+        assert!(job.directory("../../etc/").is_err());
+        assert!(job.directory("A/B/").is_ok());
+        assert!(dir.join("A/B").is_dir());
+        // a failed write leaves the file that was there
+        let f = dir.join("A/F");
+        fs::write(&f, b"good").unwrap();
+        assert!(save(&f, |_| Err(io::Error::other("CRC wrong"))).is_err());
+        assert_eq!(fs::read(&f).unwrap(), b"good");
+        assert!(!dir.join("A/F.unarc-part").exists());
+        assert_eq!(save(&f, |w| w.write_all(b"new").map(|()| 3)).unwrap(), 3);
+        assert_eq!(fs::read(&f).unwrap(), b"new");
+        fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

@@ -2838,8 +2838,8 @@ macro_rules! out {
 }
 
 /// -get: save what `addr` gives (following redirects) in the file at
-/// `path`, written as it arrives, so it may be bigger than memory. 0, or
-/// 1 having said why (and removed the file).
+/// `path`, written as it arrives, so it may be bigger than memory. 0; 1
+/// having said why (and removed the file); 2 for a bad URL.
 pub fn download(o: &Opts, addr: &str, path: &str) -> i32 {
     let Some(mut u) = Url::parse(addr) else {
         eprintln!("xweb: bad URL {addr}");
@@ -2890,6 +2890,11 @@ pub fn download(o: &Opts, addr: &str, path: &str) -> i32 {
         }
         if !(200..300).contains(&r.status) {
             return fail(format!("{u}: HTTP {}", r.status));
+        }
+        // truncate lets a redirect's or an error's page be cut short;
+        // the file must be whole
+        if r.truncated {
+            return fail(format!("{u}: the connection was cut"));
         }
         return 0;
     }

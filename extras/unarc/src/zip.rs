@@ -9,7 +9,7 @@ use miniz_oxide::inflate::stream::{inflate, InflateState};
 use miniz_oxide::{DataFormat, MZError, MZFlush, MZStatus};
 
 use crate::find::{le16, le32, Zip};
-use crate::Job;
+use crate::{save, Job};
 
 /// An entry, from the central directory.
 struct Entry {
@@ -95,16 +95,18 @@ pub fn extract(mut f: File, z: Zip, job: &mut Job) -> io::Result<()> {
         }
         let path = job.place(&e.name)?;
         let mut data = BufReader::new((&mut f).take(e.csize));
-        let mut out = Checked::new(io::BufWriter::new(File::create(&path)?));
-        if e.method == 0 {
-            io::copy(&mut data, &mut out)?;
-        } else {
-            inflate_to(&mut data, &mut out)?;
-        }
-        out.inner.flush()?;
-        if out.len != e.size || out.crc.clone().finalize() != e.crc {
-            return Err(bad(&format!("{}: CRC or size wrong", e.name)));
-        }
+        save(&path, |w| {
+            let mut out = Checked::new(w);
+            if e.method == 0 {
+                io::copy(&mut data, &mut out)?;
+            } else {
+                inflate_to(&mut data, &mut out)?;
+            }
+            if out.len != e.size || out.crc.clone().finalize() != e.crc {
+                return Err(bad(&format!("{}: CRC or size wrong", e.name)));
+            }
+            Ok(out.len)
+        })?;
         job.extracted(&path, e.size);
     }
     Ok(())

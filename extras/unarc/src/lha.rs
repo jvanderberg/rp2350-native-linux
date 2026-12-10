@@ -8,7 +8,7 @@ use std::io;
 use delharc::LhaDecodeReader;
 
 use crate::find::At;
-use crate::{write_file, Job};
+use crate::{save, Job};
 
 pub fn extract(f: File, at: u64, job: &mut Job) -> io::Result<()> {
     let mut lha = LhaDecodeReader::new(io::BufReader::new(At::new(f, at)?))?;
@@ -29,9 +29,12 @@ pub fn extract(f: File, at: u64, job: &mut Job) -> io::Result<()> {
                 ));
             } else {
                 let path = job.place(&name)?;
-                let n = write_file(&path, &mut lha)?;
-                lha.crc_check().map_err(|e| {
-                    io::Error::new(io::ErrorKind::InvalidData, format!("{name}: {e}"))
+                let n = save(&path, |w| {
+                    let n = io::copy(&mut lha, w)?;
+                    lha.crc_check().map_err(|e| {
+                        io::Error::new(io::ErrorKind::InvalidData, format!("{name}: {e}"))
+                    })?;
+                    Ok(n)
                 })?;
                 job.extracted(&path, n);
             }
