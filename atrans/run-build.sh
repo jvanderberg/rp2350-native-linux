@@ -37,6 +37,7 @@ host_rust() {
     --target-dir ../out/atrans-cargo)
   # the board's X server (xserver/, Rust with std), installed by build-extras.sh
   ../xserver/build.sh board
+  ../extras/config/build.sh board
   # the browser crystalX WASM client (crystalx/ submodule), installed by install-root.sh
   [ -f ../crystalx/wasm/Cargo.toml ] || {
     echo "atrans/run-build: no crystalx submodule; run: git submodule update --init crystalx" >&2

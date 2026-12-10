@@ -31,7 +31,8 @@ W=/work/extras-gcc
 rm -rf $W
 mkdir -p $W/tmp
 # the games' data (fetch-shareware.sh) isn't ours to ship
-tar -C /native --exclude=extras/xweb/target --exclude=extras/xweb/shots --exclude=extras/unarc/target \
+tar -C /native --exclude=extras/xweb/target --exclude=extras/xweb/shots \
+	--exclude=extras/unarc/target --exclude=extras/config/target \
 	--exclude=extras/wolf3d/data --exclude=extras/doom/data \
 	--exclude='extras/doom/*.wad' --exclude=extras/doom/README.TXT \
 	--exclude='extras/wolf3d/*.wl1' --exclude=extras/wolf3d/READ1ST.TXT -cf - extras |

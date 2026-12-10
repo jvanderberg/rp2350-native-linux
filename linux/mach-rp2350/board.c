@@ -6,6 +6,7 @@
 #include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/printk.h>
 #include <linux/proc_fs.h>
@@ -18,7 +19,9 @@
 #include <asm/mach/arch.h>
 #include <asm/v7m.h>
 
+#define RP_PSM_FRCE_OFF		((void __iomem *)0x40018004)
 #define RP_PSM_WDSEL		((void __iomem *)0x40018008)
+#define PSM_PROC1		BIT(24)
 #define RP_WATCHDOG_CTRL	((void __iomem *)0x400d8000)
 #define RP_WATCHDOG_LOAD	((void __iomem *)0x400d8004)
 #define WATCHDOG_ENABLE		BIT(30)
@@ -33,12 +36,51 @@
 #define BOOTS_MAGIC		0xb0070000
 #define REQ_SETUP		0x53455455
 #define REQ_BOOTSEL		0x4c455342	/* the bootrom's USB BOOTSEL mode */
+#define REQ_APPLY_CONFIG	0x43464721	/* commit staged SRAM config to flash */
+#define REQ_APPLY_SETUP		0x43464753	/* commit staged config, then open setup */
+/* Live board config sector (uncached XIP read) and reboot-time SRAM handoff slot
+ * (inside IO NET_TX_RING, written only at restart right before watchdog reset) */
+#define RP_CONFIG_FLASH_NC	((const void __iomem *)0x143ff000)
+#define RP_STAGED_CONFIG_SRAM	((void __iomem *)0x2006a000)
+#define RP_CONFIG_LEN		1024
+#define RP_CONFIG_MAGIC		0x46435052U	/* "RPCF" LE */
+#define RP_CONFIG_VERSION	1U
 /* every PSM domain but the ring and crystal oscillators (bits 2, 3) */
 #define WDSEL_ALL_BUT_OSC	(GENMASK(24, 0) & ~(BIT(2) | BIT(3)))
 #define WATCHDOG_TRIGGER	BIT(31)
 /* the console ring (rp2350-ringcon.c): core 1 consumes at out_head */
 #define RP_RCON_OUT_HEAD	((void __iomem *)0x20080010)
 #define RP_RCON_OUT_TAIL	((void __iomem *)0x20080014)
+
+static u8 staged_cfg[RP_CONFIG_LEN];
+static bool staged_cfg_valid;
+static DEFINE_MUTEX(staged_cfg_lock);
+
+static u32 rp2350_crc32_ieee(const u8 *buf, size_t len)
+{
+	u32 crc = ~0U;
+	size_t i;
+	int b;
+
+	for (i = 0; i < len; i++) {
+		crc ^= buf[i];
+		for (b = 0; b < 8; b++)
+			crc = (crc & 1) ? ((crc >> 1) ^ 0xedb88320U) : (crc >> 1);
+	}
+	return ~crc;
+}
+
+static bool rp2350_config_header_ok(const u8 *buf)
+{
+	u32 magic = (u32)buf[0] | ((u32)buf[1] << 8) | ((u32)buf[2] << 16) | ((u32)buf[3] << 24);
+	u16 ver = (u16)buf[4] | ((u16)buf[5] << 8);
+	u16 len = (u16)buf[6] | ((u16)buf[7] << 8);
+	u32 crc = (u32)buf[8] | ((u32)buf[9] << 8) | ((u32)buf[10] << 16) | ((u32)buf[11] << 24);
+
+	if (magic != RP_CONFIG_MAGIC || ver != RP_CONFIG_VERSION || len != RP_CONFIG_LEN)
+		return false;
+	return rp2350_crc32_ieee(buf + 12, RP_CONFIG_LEN - 12) == crc;
+}
 
 /*
  * Restart: a whole-chip reset through the watchdog, as the Pico SDK's
@@ -50,19 +92,42 @@
 static void rp2350_restart(enum reboot_mode mode, const char *cmd)
 {
 	int ms;
-
-	/* reboot(2) with RESTART2 "config": the boot stub's setup screen next;
-	 * "bootsel": the bootrom's USB BOOTSEL mode (picotool, mass storage) */
-	if (cmd && !strcmp(cmd, "config"))
-		writel(REQ_SETUP, RP_POWMAN_SCRATCH1);
-	else if (cmd && !strcmp(cmd, "bootsel"))
-		writel(REQ_BOOTSEL, RP_POWMAN_SCRATCH1);
+	u32 scratch = readl(RP_POWMAN_SCRATCH1);
+	bool cmd_bootsel = cmd && !strcmp(cmd, "bootsel");
+	bool cmd_setup = cmd && !strcmp(cmd, "config");
+	bool want_bootsel = cmd_bootsel || (!cmd_setup && scratch == REQ_BOOTSEL);
+	bool want_setup = cmd_setup || (!cmd_bootsel && scratch == REQ_SETUP);
 
 	/* the reset stops core 1 too: let it send the console's last lines
 	 * ("reboot: Restarting system") first, for up to 100 ms (it may have
 	 * no USB host to send them to) */
 	for (ms = 0; ms < 100 && readl(RP_RCON_OUT_HEAD) != readl(RP_RCON_OUT_TAIL); ms++)
 		mdelay(1);
+
+	/* reboot(2) with RESTART2 "config": the boot stub's setup screen next;
+	 * "bootsel": the bootrom's USB BOOTSEL mode (picotool, mass storage);
+	 * staged config: halt core 1 first so it cannot read NET_TX_RING while
+	 * we write the validated 1024-byte RPCF image to SRAM for the stub. */
+	if (want_bootsel) {
+		writel(REQ_BOOTSEL, RP_POWMAN_SCRATCH1);
+	} else if (READ_ONCE(staged_cfg_valid)) {
+		size_t i;
+
+		writel(readl(RP_PSM_FRCE_OFF) | PSM_PROC1, RP_PSM_FRCE_OFF);
+		dsb(sy);
+		for (i = 0; i < RP_CONFIG_LEN; i += 4) {
+			u32 w = (u32)staged_cfg[i] |
+				((u32)staged_cfg[i + 1] << 8) |
+				((u32)staged_cfg[i + 2] << 16) |
+				((u32)staged_cfg[i + 3] << 24);
+			writel(w, RP_STAGED_CONFIG_SRAM + i);
+		}
+		dsb(sy);
+		writel(want_setup ? REQ_APPLY_SETUP : REQ_APPLY_CONFIG, RP_POWMAN_SCRATCH1);
+	} else if (want_setup) {
+		writel(REQ_SETUP, RP_POWMAN_SCRATCH1);
+	}
+
 	writel(WDSEL_ALL_BUT_OSC, RP_PSM_WDSEL);
 	writel(WATCHDOG_TRIGGER, RP_WATCHDOG_CTRL);
 	for (;;)
@@ -198,9 +263,117 @@ static int root_hash_show(struct seq_file *m, void *v)
 	return 0;
 }
 
+/*
+ * /proc/rp2350/config (root-only, 0600):
+ * - read: returns the staged 1024-byte RPCF image if one is pending for the
+ *   next reboot, else reads the live board config sector directly from
+ *   uncached XIP flash (0x143ff000).
+ * - write: validates a 1024-byte RPCF image (magic, version, length, IEEE
+ *   CRC-32) and stages it in kernel RAM for rp2350_restart() to hand off to
+ *   the boot stub across reset. Writing 0 bytes clears a staged config.
+ */
+static ssize_t config_proc_read(struct file *f, char __user *buf, size_t n, loff_t *pos)
+{
+	u8 *tmp;
+	size_t i, avail, take;
+
+	if (*pos < 0 || *pos >= RP_CONFIG_LEN || n == 0)
+		return 0;
+	avail = RP_CONFIG_LEN - (size_t)*pos;
+	take = min(n, avail);
+	tmp = kmalloc(RP_CONFIG_LEN, GFP_KERNEL);
+	if (!tmp)
+		return -ENOMEM;
+
+	mutex_lock(&staged_cfg_lock);
+	if (READ_ONCE(staged_cfg_valid)) {
+		memcpy(tmp, staged_cfg, RP_CONFIG_LEN);
+	} else {
+		for (i = 0; i < RP_CONFIG_LEN; i += 4) {
+			u32 w = readl(RP_CONFIG_FLASH_NC + i);
+			tmp[i] = w & 0xff;
+			tmp[i + 1] = (w >> 8) & 0xff;
+			tmp[i + 2] = (w >> 16) & 0xff;
+			tmp[i + 3] = (w >> 24) & 0xff;
+		}
+	}
+	mutex_unlock(&staged_cfg_lock);
+
+	if (copy_to_user(buf, tmp + (size_t)*pos, take)) {
+		kfree_sensitive(tmp);
+		return -EFAULT;
+	}
+	kfree_sensitive(tmp);
+	*pos += take;
+	return take;
+}
+
+static ssize_t config_proc_write(struct file *f, const char __user *buf, size_t n, loff_t *pos)
+{
+	u8 *tmp;
+
+	if (*pos != 0)
+		return -EINVAL;
+	if (n == 0) {
+		mutex_lock(&staged_cfg_lock);
+		WRITE_ONCE(staged_cfg_valid, false);
+		smp_wmb();
+		memzero_explicit(staged_cfg, sizeof(staged_cfg));
+		mutex_unlock(&staged_cfg_lock);
+		return 0;
+	}
+	if (n <= 6) {
+		char k[8];
+
+		if (copy_from_user(k, buf, n))
+			return -EFAULT;
+		k[n] = 0;
+		strim(k);
+		if (!strcmp(k, "clear")) {
+			mutex_lock(&staged_cfg_lock);
+			WRITE_ONCE(staged_cfg_valid, false);
+			smp_wmb();
+			memzero_explicit(staged_cfg, sizeof(staged_cfg));
+			mutex_unlock(&staged_cfg_lock);
+			return n;
+		}
+		return -EINVAL;
+	}
+	if (n != RP_CONFIG_LEN)
+		return -EINVAL;
+	tmp = kmalloc(RP_CONFIG_LEN, GFP_KERNEL);
+	if (!tmp)
+		return -ENOMEM;
+	if (copy_from_user(tmp, buf, RP_CONFIG_LEN)) {
+		kfree_sensitive(tmp);
+		return -EFAULT;
+	}
+	if (!rp2350_config_header_ok(tmp)) {
+		kfree_sensitive(tmp);
+		return -EINVAL;
+	}
+
+	mutex_lock(&staged_cfg_lock);
+	WRITE_ONCE(staged_cfg_valid, false);
+	smp_wmb();
+	memcpy(staged_cfg, tmp, RP_CONFIG_LEN);
+	smp_wmb();
+	WRITE_ONCE(staged_cfg_valid, true);
+	mutex_unlock(&staged_cfg_lock);
+	kfree_sensitive(tmp);
+	*pos = RP_CONFIG_LEN;
+	return RP_CONFIG_LEN;
+}
+
+static const struct proc_ops config_proc_ops = {
+	.proc_read = config_proc_read,
+	.proc_write = config_proc_write,
+	.proc_lseek = default_llseek,
+};
+
 static int __init rp2350_boot_init(void)
 {
-	struct proc_dir_entry *d;
+	struct proc_dir_entry *d, *cfg_pde;
 
 	if (readl(RP_WATCHDOG_CTRL) & WATCHDOG_ENABLE) {
 		boot_wd_on = true;
@@ -213,6 +386,9 @@ static int __init rp2350_boot_init(void)
 		return -ENOMEM;
 	proc_create("boot_ok", 0600, d, &boot_ok_ops);
 	proc_create("next_boot", 0600, d, &next_boot_ops);
+	cfg_pde = proc_create("config", 0600, d, &config_proc_ops);
+	if (cfg_pde)
+		proc_set_size(cfg_pde, RP_CONFIG_LEN);
 	if (root_hash)
 		proc_create_single("root_hash", 0400, d, root_hash_show);
 	return 0;
