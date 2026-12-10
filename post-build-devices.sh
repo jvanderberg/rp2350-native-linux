@@ -354,8 +354,9 @@ PID=/var/run/ntpsync.pid
 case "$1" in
 start)
   [ -x /usr/sbin/ntpsync ] || exit 0
-  ntpsync </dev/null >/dev/null 2>&1 &
-  echo $! > $PID
+  # ntpsync writes $PID itself, once a SIGHUP from 60-ntp can't kill it
+  rm -f $PID
+  ntpsync -p $PID </dev/null >/dev/null 2>&1 &
   ;;
 stop)
   [ -f $PID ] && kill "$(cat $PID)" 2>/dev/null

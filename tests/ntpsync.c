@@ -2,7 +2,7 @@
 /*
  * ntpsync: keep the clock set from NTP servers (an SNTP client, RFC 4330).
  *
- *   ntpsync [-q] [-v] [-i SECONDS] [-f FILE] [SERVER]...
+ *   ntpsync [-q] [-v] [-i SECONDS] [-f FILE] [-p PIDFILE] [SERVER]...
  *
  * Sets the clock from the first SERVER that answers, at once and then every
  * SECONDS (3600 by default), and again on SIGHUP. Servers named in FILE
@@ -12,10 +12,13 @@
  * (no network yet, or one without the Internet) it asks again after 15 s,
  * doubling up to SECONDS. -q sets the clock once and exits: 0 when it was
  * set, 1 when no server answered. -v reports each exchange on stderr.
+ * -p writes the pid to PIDFILE once SIGHUP is handled, so that whoever
+ * reads it there can't kill it with a SIGHUP that comes too early.
  *
  * An offset under 0.5 s is slewed out (adjtime), so that time never runs
  * backwards; a bigger one (the first sync after boot, from 1970) steps the
- * clock and is logged to the kernel log (dmesg; there is no syslogd). The board has no battery-backed clock,
+ * clock and is logged to the kernel log (dmesg; there is no syslogd), at
+ * debug level so that it stays off the console. The board has no battery-backed clock,
  * so until the first sync after a boot the time is wrong.
  *
  * Busybox's ntpd would do the same as a resident busybox process (its
@@ -50,7 +53,7 @@
 static volatile sig_atomic_t hup;
 static int verbose;
 
-/* a line in the kernel log, and on stderr with -v */
+/* a line in the kernel log, and on stderr with -v (without the <N> level) */
 static void logmsg(const char *fmt, ...)
 {
 	char line[160];
@@ -70,7 +73,7 @@ static void logmsg(const char *fmt, ...)
 		close(fd);
 	}
 	if (verbose)
-		fputs(line, stderr);
+		fputs(line[0] == '<' ? line + 3 : line, stderr);
 }
 
 static void on_hup(int sig)
@@ -184,11 +187,11 @@ static int set_clock(int64_t off, const char *server)
 		ts.tv_sec = (time_t)(t / 1000000);
 		ts.tv_nsec = (long)(t % 1000000) * 1000;
 		if (clock_settime(CLOCK_REALTIME, &ts) < 0) {
-			logmsg("ntpsync: can't set the clock: %s\n", strerror(errno));
+			logmsg("<3>ntpsync: can't set the clock: %s\n", strerror(errno));
 			return -1;
 		}
 	}
-	logmsg("ntpsync: clock stepped by %s%lld.%06lld s from %s\n", off < 0 ? "-" : "+",
+	logmsg("<7>ntpsync: clock stepped by %s%lld.%06lld s from %s\n", off < 0 ? "-" : "+",
 	       (long long)((off < 0 ? -off : off) / 1000000),
 	       (long long)((off < 0 ? -off : off) % 1000000), server);
 	return 0;
@@ -255,24 +258,25 @@ static int sync_once(const char *file, char **fixed, int nfixed)
 int main(int argc, char **argv)
 {
 	static char *dflt[] = { "pool.ntp.org" };
-	const char *file = "/var/run/ntp.servers";
+	const char *file = "/var/run/ntp.servers", *pidfile = NULL;
 	struct sigaction sa;
 	sigset_t hupset, waitmask;
 	int interval = 3600, once = 0, wait, c;
 	char **fixed;
 	int nfixed;
 
-	while ((c = getopt(argc, argv, "qvi:f:")) != -1) {
+	while ((c = getopt(argc, argv, "qvi:f:p:")) != -1) {
 		switch (c) {
 		case 'q': once = 1; break;
 		case 'v': verbose = 1; break;
 		case 'i': interval = atoi(optarg); break;
 		case 'f': file = optarg; break;
+		case 'p': pidfile = optarg; break;
 		default: interval = 0; break;
 		}
 	}
 	if (interval < RETRY_FIRST) {
-		fprintf(stderr, "usage: ntpsync [-q] [-v] [-i SECONDS] [-f FILE] [SERVER]...\n");
+		fprintf(stderr, "usage: ntpsync [-q] [-v] [-i SECONDS] [-f FILE] [-p PIDFILE] [SERVER]...\n");
 		return 2;
 	}
 	fixed = optind < argc ? argv + optind : dflt;
@@ -289,6 +293,14 @@ int main(int argc, char **argv)
 	sigaddset(&hupset, SIGHUP);
 	sigprocmask(SIG_BLOCK, &hupset, &waitmask);
 	sigdelset(&waitmask, SIGHUP);
+	if (pidfile) {
+		FILE *f = fopen(pidfile, "w");
+
+		if (f) {
+			fprintf(f, "%d\n", (int)getpid());
+			fclose(f);
+		}
+	}
 	wait = RETRY_FIRST;
 	for (;;) {
 		struct timespec ts = { 0, 0 };
