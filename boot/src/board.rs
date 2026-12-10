@@ -100,6 +100,7 @@ pub const CPU_PRESETS: [CpuPreset; 6] = [
 /// `CPU_PRESETS` indices, slowest first.
 pub const ORDER: [u8; 6] = [0, 1, 2, 3, 5, 4];
 /// Presets tested on the board (the rest are offered for the display's modes).
+#[allow(dead_code)]
 pub const TESTED: usize = 5;
 const _: () = {
     let mut i = 0;

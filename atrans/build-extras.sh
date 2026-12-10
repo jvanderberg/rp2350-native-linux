@@ -52,6 +52,15 @@ else
   exit 1
 fi
 
+# config (extras/config/): paged config utility sharing boot/setup-ui with nativeboot
+CFG=/native/extras/config/target/thumbv7em-atrans-linux-musleabi/release/config
+if [ -f "$CFG" ]; then
+  install -m 755 "$CFG" "$OUT/usr/bin/config"
+else
+  echo "build-extras: no $CFG (extras/config/build.sh board)" >&2
+  exit 1
+fi
+
 # ATRANS tests (tests/README in this directory)
 for t in "$T"/*.c; do
   n=$(basename "$t" .c)

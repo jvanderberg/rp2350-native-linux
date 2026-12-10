@@ -134,6 +134,7 @@ pub const SD_NORMAL: i8 = 0;
 pub const SD_FAST: i8 = 1;
 pub const SD_SUPER: i8 = 2;
 /// Their names, slowest first (`SD_SAFE` + the index).
+#[allow(dead_code)]
 pub const SD_CLOCK_NAMES: [&str; 5] = ["Safe", "Slow", "Normal", "Fast", "Super"];
 
 /// PSRAM past the kernel's 8 MiB (a 16 MiB chip): unused, or the ATRANS
@@ -141,6 +142,7 @@ pub const SD_CLOCK_NAMES: [&str; 5] = ["Safe", "Slow", "Normal", "Fast", "Super"
 pub const PSRAM_HIGH_OFF: u8 = 0;
 pub const PSRAM_HIGH_POOL: u8 = 1;
 
+#[allow(dead_code)]
 pub const SD_MISO: usize = 0;
 pub const WL_DIO: usize = 1;
 pub const WL_CLK: usize = 3;
@@ -217,6 +219,7 @@ impl Config {
     }
 
     /// Board `b`'s defaults: its pins, stock clocks, no display, no network.
+    #[allow(dead_code)]
     pub fn for_board(b: u8) -> Config {
         let d = boards::get(b);
         Config {
@@ -387,6 +390,7 @@ impl Config {
 
     /// The first `LEN` bytes of the sector for this config (the rest stays
     /// erased).
+    #[allow(dead_code)]
     pub fn encode(&self, out: &mut [u8; LEN]) {
         out.fill(0);
         out[0..4].copy_from_slice(&MAGIC.to_le_bytes());

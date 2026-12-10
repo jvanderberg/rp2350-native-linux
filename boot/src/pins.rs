@@ -196,6 +196,7 @@ pub fn spi_role(pin: u8) -> SpiRole {
 }
 
 /// The next pin the chip has, wrapping.
+#[allow(dead_code)]
 pub fn next_pin(from: u8, dir: i8) -> u8 {
     (from as i16 + dir as i16).rem_euclid(count() as i16) as u8
 }

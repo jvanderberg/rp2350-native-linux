@@ -44,7 +44,7 @@ jobs:
       - name: cargo fmt --check
         run: |
           set -e
-          for d in boot claude-remote tools/pintester xserver extras/xweb extras/unarc; do
+          for d in boot claude-remote tools/pintester xserver extras/xweb extras/unarc extras/config; do
             echo "::group::$d"
             (cd "$d" && cargo fmt --all --check)
             echo "::endgroup::"
@@ -69,7 +69,7 @@ jobs:
             run: |
               cargo clippy --locked --workspace -- -D warnings
               cargo clippy --locked --workspace --no-default-features -- -D warnings
-              cargo clippy --locked -p sdcard -p glass -p usbhost -p rootpw -p synth --all-targets --target "$HOST" -- -D warnings
+              cargo clippy --locked -p sdcard -p glass -p usbhost -p rootpw -p synth -p setup-ui --all-targets --target "$HOST" -- -D warnings
           # thumbv7m-none-eabi (.cargo/config.toml)
           - name: claude-remote
             os: ubuntu-24.04
@@ -141,6 +141,24 @@ jobs:
             os: ubuntu-24.04
             dir: extras/unarc
             run: cargo clippy --locked --all-targets -- -D warnings
+          # extras/config: same ATRANS board build plus host builds
+          - name: config (board)
+            os: ubuntu-24.04
+            dir: extras/config
+            components: rust-src
+            run: >-
+              RUSTC_BOOTSTRAP=1 cargo clippy --locked --release
+              -Z build-std=std,panic_abort -Z json-target-spec
+              --target ../../atrans/thumbv7em-atrans-linux-musleabi.json
+              --all-targets -- -D warnings
+          - name: config (linux)
+            os: ubuntu-24.04
+            dir: extras/config
+            run: cargo clippy --locked --all-targets -- -D warnings
+          - name: config (macos)
+            os: macos-15
+            dir: extras/config
+            run: cargo clippy --locked --all-targets -- -D warnings
     defaults:
       run:
         working-directory: ${{ matrix.dir }}
@@ -186,7 +204,7 @@ jobs:
 
       - name: boot host crates
         working-directory: boot
-        run: cargo test --locked -p sdcard -p glass -p usbhost -p rootpw -p synth --target "$HOST"
+        run: cargo test --locked -p sdcard -p glass -p usbhost -p rootpw -p synth -p setup-ui --target "$HOST"
 
       - name: xserver host tests
         working-directory: xserver

@@ -32,6 +32,13 @@ const BOOTS_MASK: u32 = 0xffff_0000;
 pub const REQ_SETUP: u32 = 0x5345_5455; // "UTES"
 pub const REQ_NO_COUNTDOWN: u32 = 0x534b_4950; // "PIKS"
 pub const REQ_BOOTSEL: u32 = 0x4c45_5342; // "BSEL"
+/// Linux staged a validated 1024-byte RPCF config at `STAGED_CONFIG_ADDR`:
+/// core 0 commits it to flash at stock clocks before core 1 starts, then reboots.
+pub const REQ_APPLY_CONFIG: u32 = 0x4346_4721; // "!GFC"
+/// Same as `REQ_APPLY_CONFIG`, then opens pre-boot BIOS setup after reboot.
+pub const REQ_APPLY_SETUP: u32 = 0x4346_4753; // "SGFC"
+/// SRAM handoff slot (IO + 0x2000, read before `io::init()` zeroes IO).
+pub const STAGED_CONFIG_ADDR: usize = 0x2006_a000;
 /// Failed boots in a row after which setup opens.
 pub const FAILED_BOOTS_MAX: u32 = 2;
 
@@ -76,6 +83,11 @@ pub fn bootsel_if_requested() {
         wr(POWMAN_SCRATCH1, 0);
         crate::board::reboot_to_bootsel();
     }
+}
+
+/// Read the pending next-boot request without clearing it.
+pub fn peek_request() -> u32 {
+    rd(POWMAN_SCRATCH1)
 }
 
 /// The request for this boot, taken (cleared) as it is read.

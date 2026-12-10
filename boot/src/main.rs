@@ -449,11 +449,17 @@ fn early() -> Rest {
     let failed = boot::failed_boots();
     boot::set_failed_boots(failed + 1);
     boot::watchdog_arm();
+    // Check whether Linux staged a validated RPCF config in SRAM across reset
+    // (before io::init() zeroes the 16 KiB IO area). Run at safe stock 150 MHz
+    // while committing the flash sector, then reboot cleanly into the new config.
+    let pending_req = boot::peek_request();
+    let applying_staged =
+        pending_req == boot::REQ_APPLY_CONFIG || pending_req == boot::REQ_APPLY_SETUP;
     // the config first: it has the CPU speed; after failed boots, the
     // stock speed, in case the saved one is what fails
     let loaded = config::Config::load();
     let cfg = loaded.unwrap_or_else(|_| config::Config::defaults_from_flash());
-    let cpu = if failed >= boot::FAILED_BOOTS_MAX {
+    let cpu = if failed >= boot::FAILED_BOOTS_MAX || applying_staged {
         0
     } else {
         cfg.cpu
@@ -486,6 +492,9 @@ fn early() -> Rest {
     let sys_hz = clocks.system_clock.freq().to_Hz();
     let peri_hz = clocks.peripheral_clock.freq().to_Hz();
 
+    if applying_staged {
+        apply_staged_config(pending_req);
+    }
     console::ring_init();
     io::init();
     flash::init();
@@ -611,6 +620,54 @@ struct Rest {
     resets: hal::pac::RESETS,
     sys_hz: u32,
     peri_hz: u32,
+}
+
+/// Commit a config image staged by Linux at `boot::STAGED_CONFIG_ADDR` before
+/// `io::init()` clears the IO region. Isolated in its own `#[inline(never)]`
+/// frame so its 1 KiB buffer never sits on core 0's stack during normal boot.
+/// Always ends in a clean chip reset so we never fall through into Linux stuck
+/// at stock 150 MHz with stale pre-erase state.
+#[inline(never)]
+fn apply_staged_config(req: u32) -> ! {
+    let mut img = [0u8; config::LEN];
+    for (i, b) in img.iter_mut().enumerate() {
+        // SAFETY: fixed SRAM handoff slot written by Linux rp2350_restart()
+        // before watchdog reset; read before io::init() zeroes IO.
+        unsafe {
+            *b = core::ptr::read_volatile((boot::STAGED_CONFIG_ADDR + i) as *const u8);
+            core::ptr::write_volatile((boot::STAGED_CONFIG_ADDR + i) as *mut u8, 0);
+        }
+    }
+    let _ = boot::take_request();
+    let mut next_req = if req == boot::REQ_APPLY_SETUP {
+        boot::REQ_SETUP
+    } else {
+        boot::REQ_NO_COUNTDOWN
+    };
+    if let Ok(decoded) = setup_ui::Config::decode(&img, pins::count()) {
+        // Re-encode canonical bytes (board_pins applied) before writing flash.
+        decoded.encode(&mut img);
+        io::init();
+        flash::init();
+        let ok = flash::write_config(&img).is_ok()
+            && config::Config::load().is_ok()
+            && img.iter().enumerate().all(|(i, &want)| {
+                // SAFETY: uncached XIP read of the board config sector.
+                unsafe { core::ptr::read_volatile((0x143f_f000usize + i) as *const u8) == want }
+            });
+        if !ok {
+            next_req = boot::REQ_SETUP;
+        }
+    }
+    // Scrub sensitive passphrase/hash bytes from core 0's SRAM stack before reset.
+    for b in &mut img {
+        // SAFETY: local stack buffer.
+        unsafe { write_volatile(b, 0) };
+    }
+    compiler_fence(Ordering::SeqCst);
+    boot::set_failed_boots(0);
+    boot::request_next(next_req);
+    boot::reboot();
 }
 
 /// The boot from the PSRAM on: the SD card, the radio, the device tree,

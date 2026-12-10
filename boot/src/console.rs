@@ -111,6 +111,13 @@ pub fn out_empty() -> bool {
     rd(OUT_HEAD) == rd(OUT_TAIL)
 }
 
+/// Free bytes remaining in the 4 KiB output ring (for flow-controlled setup output).
+#[unsafe(link_section = ".text.cold.boot")]
+pub fn out_free() -> usize {
+    let used = rd(OUT_TAIL).wrapping_sub(rd(OUT_HEAD)) as usize;
+    (OUT_SIZE as usize).saturating_sub(used)
+}
+
 #[unsafe(link_section = ".text.cold.boot")]
 fn ring_putc(b: u8) {
     let tail = rd(OUT_TAIL);

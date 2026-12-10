@@ -1,0 +1,23 @@
+[package]
+name = "config-cli"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Linux CLI wrapper for the shared no_std RP2350 config setup utility"
+
+# Standalone workspace (like xserver/): compiles for host or RP2350 ATRANS Linux.
+[workspace]
+
+[[bin]]
+name = "config"
+path = "src/main.rs"
+
+[dependencies]
+setup-ui = { path = "../../boot/setup-ui" }
+libc = "0.2"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"

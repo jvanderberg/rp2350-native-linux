@@ -1,0 +1,11 @@
+[package]
+name = "setup-ui"
+version = "0.1.0"
+edition = "2024"
+license = "MIT"
+description = "Shared no_std RP2350 Native Linux config, validation, and paged setup TUI"
+
+[dependencies]
+glass = { path = "../glass" }
+rootpw = { path = "../rootpw" }
+sdcard = { path = "../sdcard" }
