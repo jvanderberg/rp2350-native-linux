@@ -33,8 +33,10 @@ $ ./fetch-shareware.sh
 ```
 
 This downloads the shareware, version 1.4, checks its MD5 and puts the eight
-`*.wl1` files in `data/`. The shareware is free to copy as it comes; see
-`data/READ1ST.TXT`. It also makes `signon.wl1`, the picture shown while the
+`*.wl1` files in this directory, where `./xwolf` looks for them, saying
+what it does as it goes (`./fetch-shareware.sh DIR` puts them in DIR
+instead). The shareware is free to copy as it comes; see `READ1ST.TXT`.
+It also makes `signon.wl1`, the picture shown while the
 game starts, from Wolf4SDL's `signon.c` (the commit in [PROVENANCE](PROVENANCE)),
 which is too big for tcc to compile on the board. Without it the sign-on
 screen is only its red background.
@@ -42,11 +44,11 @@ screen is only its red background.
 ## Building and running
 
 Put `extras/` on the board as in the [extras README](../README.md) (the build
-needs `../lib/x11.h` and `../lib/rp2350-sound.h`), then the data next to the
-program:
+needs `../lib/x11.h` and `../lib/rp2350-sound.h`), then, if you fetched the
+data on a computer, copy it next to the program:
 
 ```
-$ scp data/*.wl1 root@BOARD:/mnt/sd/extras/wolf3d/
+$ scp *.wl1 root@BOARD:/mnt/sd/extras/wolf3d/
 ```
 
 On the board, build it (about a minute):

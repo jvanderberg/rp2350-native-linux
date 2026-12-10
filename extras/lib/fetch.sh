@@ -4,6 +4,7 @@
 # a computer or on the board. Source it with `here` set to the script's
 # directory (the extras layout: ../lib, ../xweb, ../unarc next to it).
 #
+#   say MESSAGE...       tell what is happening
 #   fetch URL FILE       curl, else xweb -get (the board: busybox wget
 #                        has no HTTPS)
 #   check FILE MD5       stop unless FILE's MD5 is MD5
@@ -53,7 +54,11 @@ if [ -z "$unarc" ]; then
     fi
 fi
 
+say() { echo "fetch-shareware: $*"; }
+
 fetch() {
+    host=${1#*://}
+    say "downloading $(basename "$2") from ${host%%/*}"
     if [ $get = curl ]; then
         curl -fsSL -A "$ua" -o "$2" "$1"
     else
@@ -64,9 +69,10 @@ fetch() {
 md5of() { (md5sum "$1" 2> /dev/null || md5 -r "$1") | cut -d' ' -f1; }
 
 check() {
+    say "checking $(basename "$1")"
     sum=$(md5of "$1")
     if [ "$sum" != "$2" ]; then
-        echo "$(basename "$1"): MD5 $sum, expected $2" >&2
+        echo "fetch-shareware: $(basename "$1"): MD5 $sum, expected $2" >&2
         exit 1
     fi
 }
@@ -75,6 +81,7 @@ unpack() {
     a=$1
     d=$2
     shift 2
+    say "unpacking $(basename "$a")"
     if [ -n "$unarc" ]; then
         "$unarc" -d "$d" "$a" "$@" > /dev/null
     else
