@@ -94,9 +94,10 @@ pub const PINS: u8 = 8;
 pub const DVI_SOCK: [u8; 4] = [14, 12, 18, 16];
 
 /// Adafruit's 22-pin HSTX FPC (Feather RP2350, SparkFun IoT RedBoard
-/// RP2350) with Adafruit's HSTX-to-DVI adapter: D0+ GP12, CK+ GP14, D1+
-/// GP16, D2+ GP18.
-pub const ADAFRUIT_HSTX: [u8; 4] = [14, 12, 16, 18];
+/// RP2350) with an HSTX-to-DVI adapter (Adafruit's, SparkFun's BOB-28468):
+/// D2+ GP12 (FPC pin 11), CK+ GP14 (14), D1+ GP16 (17), D0+ GP18 (20), from
+/// the RedBoard's J11 and the SparkFun breakout's J1 in their KiCad sources.
+pub const ADAFRUIT_HSTX: [u8; 4] = [14, 18, 16, 12];
 
 /// The other pin of `p`'s pair.
 pub const fn partner(p: u8) -> u8 {
