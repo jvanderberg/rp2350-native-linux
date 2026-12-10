@@ -547,6 +547,7 @@ The kernel starts init without `PATH`, so `overlay-init` sets it.
 | `S40network` | `eth0` with `udhcpc` in the background |
 | `S41linkwatch` | `S41linkwatch event` (from watchd) renews the lease when the link comes back |
 | `S42watchd` | `watchd` (`tests/watchd.c`): polls the card's size and `eth0`'s carrier every 2 s and runs the scripts above when they change |
+| `S43ntpsync` | `ntpsync` (`tests/ntpsync.c`): sets the clock (there is no battery-backed one; it starts at 1970) from the DHCP lease's NTP servers, else `pool.ntp.org`, as soon as one answers, then every hour. udhcpc's `60-ntp` hook passes it the lease's servers and has it sync again on each new or renewed lease. `ntpsync -q -v` syncs once by hand |
 | `S45mdnsd` | `mdnsd` (`tests/mdnsd.c`): answers as `NAME.local` (the hostname: setup's system name, `rp2350.local` by default) over mDNS and advertises ssh and telnet for service browsers |
 | `S50dropbear` | SSH on port 22, if `dropbear` is in the image. Host keys go in `/home/dropbear` |
 | `S50telnet` | `telnetd` on port 23 |
