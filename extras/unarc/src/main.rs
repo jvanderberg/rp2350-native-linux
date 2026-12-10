@@ -12,6 +12,16 @@
 //! NAMEs everything is extracted. Files are overwritten, but only by
 //! files whose CRC is right.
 
+/// println!, but a reader gone (`unarc -l ARCHIVE | head`) ends unarc
+/// quietly instead of panicking.
+macro_rules! out {
+    ($($a:tt)*) => {{
+        if writeln!(io::stdout(), $($a)*).is_err() {
+            std::process::exit(0)
+        }
+    }};
+}
+
 mod arj;
 mod find;
 mod lha;
@@ -57,7 +67,7 @@ impl Job {
 
     /// An entry in a listing.
     pub fn listed(&mut self, name: &str, size: u64) {
-        println!("{size:>10}  {name}");
+        out!("{size:>10}  {name}");
         self.count += 1;
         self.bytes += size;
     }
@@ -92,7 +102,7 @@ impl Job {
 
     /// A file extracted: `size` bytes to `path`.
     pub fn extracted(&mut self, path: &Path, size: u64) {
-        println!("{size:>10}  {}", path.display());
+        out!("{size:>10}  {}", path.display());
         self.count += 1;
         self.bytes += size;
     }
@@ -165,7 +175,7 @@ fn run(args: &[String]) -> Result<(), String> {
                 job.dir = PathBuf::from(args.get(i).ok_or(USAGE)?);
             }
             "-h" | "--help" => {
-                println!("{USAGE}");
+                out!("{USAGE}");
                 return Ok(());
             }
             _ if a.starts_with('-') && archive.is_none() => return Err(USAGE.into()),
@@ -190,7 +200,7 @@ fn run(args: &[String]) -> Result<(), String> {
         .filter(|(_, f)| !*f)
         .map(|(n, _)| n.as_str())
         .collect();
-    println!(
+    out!(
         "{:>10}  {} {}",
         job.bytes,
         job.count,
