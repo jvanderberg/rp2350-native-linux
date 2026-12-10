@@ -45,7 +45,9 @@ $ ./fetch-shareware.sh
 ```
 
 This downloads the shareware, version 1.9, checks its MD5 and puts
-`doom1.wad` in `data/`, with id's `README.TXT`. The shareware is free to
+`doom1.wad` in this directory, where `./doom` looks for it, with id's
+`README.TXT`, saying what it does as it goes (`./fetch-shareware.sh DIR`
+puts them in DIR instead). The shareware is free to
 copy as it comes. The registered or Ultimate Doom's `doom.wad`, or Doom
 II's `doom2.wad`, work too (`-iwad`); they may need a bigger zone.
 
@@ -54,10 +56,10 @@ II's `doom2.wad`, work too (`-iwad`); they may need a bigger zone.
 Put `extras/` on the board as in the [extras README](../README.md) (the
 build needs `../lib/glass.h`, `../lib/x11.h`, `../lib/lz4.c`, `../lib/lz4.h`
 and `../lib/rp2350-sound.h`),
-then the data next to the program:
+then, if you fetched the data on a computer, copy it next to the program:
 
 ```
-$ ssh root@BOARD 'cat > /mnt/sd/extras/doom/doom1.wad' < data/doom1.wad
+$ ssh root@BOARD 'cat > /mnt/sd/extras/doom/doom1.wad' < doom1.wad
 ```
 
 On the board, build it (a few minutes), or use the release bundle's:
