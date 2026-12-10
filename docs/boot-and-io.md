@@ -56,7 +56,7 @@ writes it: Linux's flash routine refuses that sector.
 | Wi-Fi network | name and WPA passphrase (none for an open network) |
 | Root password | none (the default: root logs in without one), or a password typed twice, kept as its SHA-256-crypt hash only ([below](#the-root-password)). Picking a board or restoring the defaults keeps it |
 | Display | off, or an HDMI mode ([HDMI display and USB keyboards](display.md)) |
-| HDMI pins | the + pins of the CK, D0, D1 and D2 pairs in GP12–19 (the DVI Sock's by default; `14 12 16 18` for Adafruit's 22-pin HSTX FPC and its DVI adapter) |
+| HDMI pins | the + pins of the CK, D0, D1 and D2 pairs in GP12–19 (the DVI Sock's by default; `14 18 16 12` for Adafruit's 22-pin HSTX FPC and its DVI adapter) |
 | I2S audio | off (the default), or `LRC BCLK DIN` for a 3-pin I2S DAC/amplifier such as a MAX98357A: any three distinct pins within one 32-GPIO PIO window (GP0–31 or GP16–47); Enter types the three pins (empty turns it off). Reserved and named (`I2S_LRC`, `I2S_BCLK`, `I2S_DIN`) for Linux and passed in `/chosen/rp2350,i2s-pins` |
 | USB port (Linux) | the console (always composite console + USB Ethernet; USB Ethernet backs `eth0` when Wi-Fi is off or unconfigured), or keyboards (only with the display on) |
 | Setup countdown | 0–60 s, 10 by default |
@@ -147,7 +147,7 @@ rewrites the tree for it ([fdt.rs](../boot/src/fdt.rs)).
 | PSRAM CS | found at boot | GP47 | GP47 |
 | SD card | GP8–11 (SPI1) | GP8–11 (SPI1), card detect on GP2 (low: a card) | no slot: settable (GP8–11 at first) |
 | Wi-Fi WL_ON, DIO, CS, CLK | GP23, 24, 25, 29 | GP24, 38, 36, 37 | GP23, 24, 25, 29 |
-| HDMI CK+, D0+, D1+, D2+ | DVI Sock: 14, 12, 18, 16 | Adafruit HSTX FPC: 14, 12, 16, 18 | no connector: settable (DVI Sock at first) |
+| HDMI CK+, D0+, D1+, D2+ | DVI Sock: 14, 12, 18, 16 | Adafruit HSTX FPC: 14, 18, 16, 12 | no connector: settable (DVI Sock at first) |
 | Power switch (core 1, high) | none | GP7: the 3.3V_P regulator (SD card, Qwiic port and its pull-ups, RGB LED) | none |
 | Linux I2C0 SDA, SCL | GP4, 5 | GP4, 5 (Qwiic, the MAX17048 fuel gauge at 0x36) | GP4, 5 (Qw/ST) |
 | Linux I2C1 SDA, SCL | GP6, 7 | GP30, 31 (header D4, D5) | GP2, 3 |
