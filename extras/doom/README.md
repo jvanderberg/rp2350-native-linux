@@ -29,8 +29,16 @@ anything else while it runs: a new ssh login can fail for want of memory
 
 ## Getting the game data
 
-The data isn't in this repository. On the Mac (it needs curl, unzip and
-7-Zip, `brew install sevenzip`):
+The data isn't in this repository. Fetch it on the board, from the
+extras bundle (it uses the bundle's `xweb` to download and `unarc` to
+unpack):
+
+```
+# cd /mnt/sd/extras/doom && ./fetch-shareware.sh
+```
+
+or on a computer with curl, and `unarc` (`../unarc/build.sh host`) or
+7-Zip (`brew install sevenzip`):
 
 ```
 $ ./fetch-shareware.sh

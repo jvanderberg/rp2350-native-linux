@@ -41,6 +41,10 @@ pub struct Request {
     pub truncate: bool,
     pub accept: &'static str,
     pub referer: Option<String>,
+    /// A download: a successful (2xx) body goes into this file as it
+    /// comes, not into memory, with no size limit, and is asked for
+    /// uncompressed
+    pub save: Option<std::fs::File>,
 }
 
 pub struct Response {
@@ -285,11 +289,16 @@ impl Net {
         let method = if r.post.is_some() { "POST" } else { "GET" };
         let mut s = format!(
             "{method} {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: {}\r\nAccept: {}\r\n\
-             Accept-Encoding: gzip, deflate\r\nAccept-Language: en\r\nConnection: keep-alive\r\n",
+             Accept-Encoding: {}\r\nAccept-Language: en\r\nConnection: keep-alive\r\n",
             u.request_path(),
             u.host_header(),
             self.user_agent,
-            r.accept
+            r.accept,
+            if r.save.is_some() {
+                "identity"
+            } else {
+                "gzip, deflate"
+            }
         );
         if let Some(c) = self.cookie_header(u) {
             s.push_str(&format!("Cookie: {c}\r\n"));
@@ -369,6 +378,9 @@ impl Net {
             .header("content-encoding")
             .map(|s| s.trim().to_ascii_lowercase())
         {
+            if f.saving() && enc != "identity" {
+                return Poll::Failed(format!("the server sent it {enc}-compressed"));
+            }
             let limit = f.req.max_bytes;
             let r = match enc.as_str() {
                 "gzip" | "x-gzip" => gunzip(&resp.body, limit),
@@ -767,7 +779,17 @@ impl Fetch {
         res
     }
 
+    /// The body goes into a file (`Request::save`).
+    fn saving(&self) -> bool {
+        self.req.save.is_some() && (200..300).contains(&self.status)
+    }
+
     fn push_body(&mut self, d: &[u8]) -> Result<(), String> {
+        if self.saving() {
+            if let Some(file) = self.req.save.as_mut() {
+                return file.write_all(d).map_err(|e| e.to_string());
+            }
+        }
         let room = self.req.max_bytes.saturating_sub(self.body.len());
         // grow by doubling, but never past the limit: Vec's own doubling
         // could hold twice the limit for a body that is then cut or refused
@@ -834,11 +856,15 @@ impl Fetch {
             Framing::Chunked
         } else if let Some(n) = h("content-length").and_then(|v| v.trim().parse::<usize>().ok()) {
             self.expected = Some(n);
+            // (to a file: no room needed, and no limit)
+            let saving = self.saving();
             // room for it all at once (growing by doubling needs half as
             // much again, twice over); if the heap has it
-            let _ = self.body.try_reserve_exact(n.min(self.req.max_bytes));
+            if !saving {
+                let _ = self.body.try_reserve_exact(n.min(self.req.max_bytes));
+            }
             let compressed = h("content-encoding").is_some_and(|e| e != "identity");
-            if n > self.req.max_bytes && !self.req.truncate && !compressed {
+            if n > self.req.max_bytes && !self.req.truncate && !compressed && !saving {
                 return Err(format!(
                     "{} KB, over the {} KB limit",
                     n.div_ceil(1024),

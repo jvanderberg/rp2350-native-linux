@@ -135,6 +135,8 @@ const USAGE: &str = "usage: xweb [options] [URL]
   -imgall            load every image of a page (default)
   -ua STRING         the User-Agent header
   -dump URL          print the page as text and exit (no X needed)
+  -get URL FILE      save what URL gives in FILE, as it arrives (no X
+                     needed; HTTPS certificates checked as for pages)
   -dumpimages URL    the same, and load and measure its images
 On a palette display (the board's HDMI screen) the memory defaults are
 smaller, and images load as they come near: -imgkb 128 -imgsize 320x240
@@ -182,6 +184,7 @@ fn main() {
         user_agent: "xweb/0.1 (X11; RP2350 Linux; Mobile)".into(),
     };
     let mut dump: Option<(String, bool)> = None;
+    let mut get: Option<(String, String)> = None;
     // which of the memory options were given: the rest get frugal defaults
     // on a small server
     let (mut set_kb, mut set_size, mut set_mem, mut set_keep, mut set_page, mut set_near) =
@@ -219,6 +222,13 @@ fn main() {
             }
             "-ua" => o.user_agent = args.next().unwrap_or_default(),
             "-dump" => dump = Some((args.next().unwrap_or_default(), false)),
+            "-get" => match (args.next(), args.next()) {
+                (Some(u), Some(f)) => get = Some((u, f)),
+                _ => {
+                    eprintln!("{USAGE}");
+                    exit(2)
+                }
+            },
             "-dumpimages" => dump = Some((args.next().unwrap_or_default(), true)),
             "-h" | "-help" | "--help" => {
                 println!("{USAGE}");
@@ -230,6 +240,9 @@ fn main() {
                 exit(2)
             }
         }
+    }
+    if let Some((u, f)) = get {
+        exit(app::download(&o, &u, &f));
     }
     if let Some((u, imgs)) = dump {
         o.img_w = o.img_w.max(16);

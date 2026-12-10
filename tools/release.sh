@@ -10,7 +10,7 @@
 #       extras/tinyrust/ (tinyrust-board/pack-board.sh), the compiler
 #       extras/rust's build.sh scripts use, and those Rust ports prebuilt;
 #       MMBasic (the mmbasic-anywhere submodule) in extras/mmbasic; and
-#       xweb (extras/xweb/build.sh)
+#       xweb and unarc (extras/xweb/build.sh, extras/unarc/build.sh)
 #   SHA256SUMS
 # VERSION defaults to `git describe --tags --always --dirty`.
 # The GitHub workflow (.github/workflows/release.yml) runs this.
@@ -64,11 +64,16 @@ CARGO_PROFILE_RELEASE_STRIP=false ATRANS_SYSROOT="$PWD/out/atrans-sysroot.tar.gz
   extras/xweb/build.sh 2>&1 | tee out/xweb.log
 mkdir -p out/xweb
 cp extras/xweb/target/$TT/release/xweb out/xweb/xweb
+# unarc, the same way
+CARGO_PROFILE_RELEASE_STRIP=false ATRANS_SYSROOT="$PWD/out/atrans-sysroot.tar.gz" \
+  extras/unarc/build.sh 2>&1 | tee out/unarc.log
+mkdir -p out/unarc
+cp extras/unarc/target/$TT/release/unarc out/unarc/unarc
 docker run --rm -v "$PWD/out:/out" -v "$PWD:/native:ro" -v $WORK_VOLUME:/work --user 0 $BUILD_IMAGE bash -c '
     set -e
     trap "chown -R $1 /out" EXIT
     chown builder /work; chown -R builder /out
-    su builder -c "/native/tools/extras-gcc.sh /out/release/rp2350-extras-$2.zip /native/tinyrust-board/target/tinyrust-board.tar /out/tinyrust/obj /out/xweb/xweb"
+    su builder -c "/native/tools/extras-gcc.sh /out/release/rp2350-extras-$2.zip /native/tinyrust-board/target/tinyrust-board.tar /out/tinyrust/obj /out/xweb/xweb /out/unarc/unarc"
   ' _ "$(id -u):$(id -g)" "$V" 2>&1 | tee out/extras-gcc.log
 cat > "$R/NOTICE.txt" <<EOF
 rp2350-native-linux $V — Third-Party Licenses and Source Notices
@@ -112,7 +117,11 @@ cat >> "$R/NOTICE.txt" <<EOF
 
 4. Extras bundle (rp2350-extras-$V.zip):
    Includes sources and license texts for extras (Wolf4SDL, doomgeneric,
-   Vim, zip/unzip), tinyrust, xweb, and MMBasic Anywhere.
+   Vim, zip/unzip), tinyrust, xweb, unarc, and MMBasic Anywhere. xweb and
+   unarc statically link Rust crates (see their Cargo.lock files at
+   tag/commit $V) under MIT / Apache-2.0 / ISC / BSD-3-Clause /
+   Unicode-3.0; unarc's archive decoders are unarj-rs (MIT) and delharc
+   (MIT or Apache-2.0).
 EOF
 if command -v sha256sum >/dev/null; then sum="sha256sum"; else sum="shasum -a 256"; fi
 (cd $R && $sum -- *.uf2 *.zip NOTICE.txt > SHA256SUMS)

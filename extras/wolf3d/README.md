@@ -17,8 +17,16 @@ about 8 KB a frame. Either way it uses about 1.3 MB of the board's memory.
 
 ## Getting the game data
 
-The data isn't in this repository. On the Mac (it needs curl, unzip, xxd
-and 7-Zip, `brew install sevenzip`):
+The data isn't in this repository. Fetch it on the board, from the
+extras bundle (it uses the bundle's `xweb` to download and `unarc` to
+unpack):
+
+```
+# cd /mnt/sd/extras/wolf3d && ./fetch-shareware.sh
+```
+
+or on a computer with curl, xxd, and `unarc` (`../unarc/build.sh host`)
+or 7-Zip (`brew install sevenzip`):
 
 ```
 $ ./fetch-shareware.sh
