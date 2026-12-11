@@ -9,6 +9,11 @@
  * sysfs_notify on every VT switch, so zero polling) and spawns glassterm /
  * glass-login on ttyN only when the user switches to an unoccupied VT.
  *
+ * The consoles themselves are allocated at start (allocate_vts): the
+ * kernel's Alt+Fn (set_console) ignores a console nobody has opened yet,
+ * so lazy ones could be reached only by chvt or an X server's VT_ACTIVATE,
+ * which allocate first.
+ *
  * Usage: vt-watch [MIN_VT MAX_VT]   (default: 2 4)
  */
 #define _GNU_SOURCE
@@ -109,6 +114,24 @@ static int vt_is_occupied(int n)
 		occupied = 1;
 	close(fd);
 	return occupied;
+}
+
+/* Opening /dev/ttyN allocates console N (con_install), which stays after
+ * the close: Alt+Fn can then switch to it. */
+static void allocate_vts(int min_vt, int max_vt)
+{
+	for (int n = min_vt; n <= max_vt; n++) {
+		char dev[24];
+		int fd;
+
+		snprintf(dev, sizeof(dev), "/dev/tty%d", n);
+		fd = open(dev, O_RDWR | O_NOCTTY | O_CLOEXEC | O_NONBLOCK);
+		if (fd < 0) {
+			fprintf(stderr, "vt-watch: %s: %s\n", dev, strerror(errno));
+			continue;
+		}
+		close(fd);
+	}
 }
 
 static void reset_tty_sane(int fd)
@@ -258,6 +281,7 @@ int main(int argc, char **argv)
 		perror("vt-watch: /sys/class/tty/tty0/active");
 		return 1;
 	}
+	allocate_vts(min_vt, max_vt);
 
 	while (!stopping) {
 		int cur;
