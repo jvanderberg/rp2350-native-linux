@@ -40,12 +40,13 @@ config RP2350_GLASS
 	  one (FONTS) or loaded with setfont; rp2350_glass.font names it.
 
 config RP2350_KBD
-	bool "RP2350 USB keyboards (USB host run by core 1)"
+	bool "RP2350 USB keyboards, mice and gamepads (USB host run by core 1)"
 	depends on OF && HAS_IOMEM && INPUT
 	help
-	  Key events from the keyboards on the board's USB port when core 1
-	  runs it as a host (setup's "USB port: keyboards"), through hubs
-	  too.
+	  Input events from the keyboards, mice, joysticks and gamepads on
+	  the board's USB port when core 1 runs it as a host (setup's "USB
+	  port: keyboards"), through hubs too. Each joystick or gamepad is an
+	  input device of its own (with INPUT_JOYDEV, /dev/input/jsN too).
 
 config RP2350_SOUND
 	bool "RP2350 I2S sound synthesizer and mixer (driven by core 1)"

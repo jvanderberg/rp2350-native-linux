@@ -88,6 +88,16 @@ menu. On the display the mouse turns and its buttons fire, strafe and open
 (Mouse Enabled, on the menu's Control screen). The window can be resized: the picture
 is scaled by a whole number to fit.
 
+A USB gamepad on the board's USB port (`../lib/pad.h`; plug it in before
+or while the game runs) moves and turns with the left stick or the D-pad.
+A (cross) opens doors and chooses in the menus, B (circle) strafes with
+the stick and goes back in the menus, X (square) and R2 fire, Y (triangle)
+and Select pick the next and the previous weapon, L1 and R1 strafe, L2
+runs and Start is the menu: in the menus it goes back as B does, and in a
+game's menu Start, B or Esc go back to the game (Quit, in the menu,
+quits). The menu's Control screen changes them (Customize Controls); a
+config saved before keeps its own.
+
 Settings and saved games go in `$HOME/.wolf4sdl`; `--configdir DIR` puts
 them elsewhere, such as on the SD card. `--nowait` skips the opening screens.
 

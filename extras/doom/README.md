@@ -86,6 +86,28 @@ weapon, Tab is the map, Esc the menu, F1-F11 as in Doom. The mouse turns
 and moves, its left button fires, the right strafes and the middle moves
 forward.
 
+A USB gamepad on the board's USB port (`../lib/pad.h`; plug it in before
+or while Doom runs) moves with the left stick, turns with the right one
+(the left one on a pad without one) and moves and turns with the D-pad.
+Its buttons, as most USB gamepads number them:
+
+| Button | In the game | In the menus |
+|---|---|---|
+| R2, or X (square) | fire | |
+| A (cross) | open doors, switches | choose; yes |
+| B (circle) | | back; no |
+| L2 | run | |
+| L1, R1 | the previous, the next weapon | |
+| Start | the menu | leave the menu |
+| Select | the map | |
+
+`default.cfg` says which pad button each of these is
+(`joystick_physical_button0` to `9`, numbered as `../lib/pad.h`'s `PAD_*`)
+and which axes turn, move and strafe (`joystick_x_axis`, `joystick_y_axis`,
+`joystick_strafe_axis`: 0 and 1 the left stick, 2 and 3 the right, -1
+none). A `default.cfg` written before had other buttons: delete its
+`joyb_*`, `joystick_*` and `use_joystick` lines to have these.
+
 Settings (`default.cfg` and `doomgenericdoom.cfg`) and saved games
 (`.savegame/`) go in the directory it runs in, on the SD card.
 

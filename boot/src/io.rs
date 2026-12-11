@@ -12,7 +12,7 @@
 //! | 0x040 | network control (`NET_*`) |
 //! | 0x080 | SD card control (`BLK_*`), its segment list at 0x0c0 |
 //! | 0x100 | flash control (`FL_*`) |
-//! | 0x140 | keyboards (`KBD_*`, the USB port's in keyboard mode), their ring at 0x160 |
+//! | 0x140 | keyboards, mice, pads (`KBD_*`, the USB port's in keyboard mode), their ring at 0x160 |
 //! | 0x200 | flash page buffer (256 bytes) |
 //! | 0x300 | I2S sound control (`SND_*`), command ring at 0x320 |
 //! | 0x400 | the flash routine's stack (1 KiB, top at 0x800) |
@@ -93,23 +93,34 @@ pub const FL_STALL_MAX_US: usize = FL + 0x14;
 pub const FL_STALL_TOTAL_MS: usize = FL + 0x18;
 pub const FL_PAGE_BUF: usize = IO + 0x200;
 
-// keyboards and mice (usb_host.rs; linux/drivers/rp2350/rp2350-kbd.c): a
-// ring of events, core 1 to Linux. A slot: u32 device (from 1) | kind << 8,
-// then the 8-byte boot report (kind KBD_REPORT), a mouse's buttons, motion
-// right, motion down and wheel, each a byte (KBD_MOUSE), or nothing
-// (KBD_GONE: its keys and buttons are all up).
+// keyboards, mice and pads (usb_host.rs; linux/drivers/rp2350/rp2350-kbd.c):
+// a ring of events, core 1 to Linux. A slot: u32 device (from 1) | kind << 8
+// (| a u16 << 16, for KBD_PAD_HELLO), then 12 bytes: the 8-byte boot report
+// (kind KBD_REPORT), a mouse's buttons, motion right, motion down and wheel,
+// each a byte (KBD_MOUSE), or nothing (KBD_GONE: its keys and buttons are
+// all up, and a pad is gone). A joystick or gamepad (only while Linux sets
+// KBD_PADS): KBD_PAD_HELLO first, the Linux axis (ABS_*) of each of its 8
+// axes (0xff: none), its buttons, flags (bit 0 a gamepad, bit 1 a hat or
+// D-pad) and its product ID, the vendor ID in the u16 above; then
+// KBD_PAD_AXES, axes 0-5 as i16 (-32768..32767), and KBD_PAD_KEYS, the
+// buttons (u32, bit n button n + 1), axes 6 and 7, the hat's x and y (i8,
+// -1..1), each when it changes.
 pub const KBD: usize = IO + 0x140;
 pub const KBD_HEAD: usize = KBD; // Linux: events taken
 pub const KBD_TAIL: usize = KBD + 0x04; // core 1: events put
 pub const KBD_LEDS: usize = KBD + 0x08; // Linux: the LEDs (the boot output report)
 pub const KBD_ATTACHED: usize = KBD + 0x0c; // core 1: keyboards attached now
 pub const KBD_DROPS: usize = KBD + 0x10; // core 1: events dropped (the ring was full)
+pub const KBD_PADS: usize = KBD + 0x14; // Linux: 1 = it takes pads' events
 pub const KBD_RING: usize = IO + 0x160;
 pub const KBD_SLOTS: u32 = 8;
 pub const KBD_SLOT: usize = 16;
 pub const KBD_REPORT: u32 = 0;
 pub const KBD_GONE: u32 = 1;
 pub const KBD_MOUSE: u32 = 2;
+pub const KBD_PAD_HELLO: u32 = 3;
+pub const KBD_PAD_AXES: u32 = 4;
+pub const KBD_PAD_KEYS: u32 = 5;
 const _: () = assert!(KBD_RING + KBD_SLOTS as usize * KBD_SLOT <= FL_PAGE_BUF);
 
 // I2S sound engine (sound.rs; linux/drivers/rp2350/rp2350-sound.c):

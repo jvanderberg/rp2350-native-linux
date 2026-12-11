@@ -1,11 +1,14 @@
-# HDMI display, USB keyboards and mice
+# HDMI display, USB keyboards, mice and gamepads
 
 > **Partly tested.** The display has run on a board with a DVI Sock, seen
 > through a USB HDMI capture card: every mode below, the VT's colours,
 > cursor and fonts; glassterm's 256 colours in 1280x720 at 30 Hz. A USB
 > keyboard has driven `mc` on the board, and a USB mouse (clicks, wheel,
-> plugged in after boot) `mc` and `less`; the rest of the keyboard and
-> mouse support has run only in host tests (`cargo test -p usbhost`).
+> plugged in after boot) `mc` and `less`, and a generic USB gamepad
+> (DragonRise 0079:0006: two sticks, a hat, 12 buttons) through a hub,
+> `tests/padview`, Doom and Wolfenstein 3D; the rest of the keyboard and
+> mouse support, and other gamepads, have run only in host tests (`cargo
+> test -p usbhost`).
 
 The board can be a glass terminal: a text console on an HDMI (DVI) monitor,
 typed on with USB keyboards. Setup turns both on. The text is a grid of
@@ -42,8 +45,9 @@ DVI example uses: 8 mA with fast slew radiated enough to keep the radio
 off its network. The connector board's series resistors (the DVI Sock has
 them) are what the lines expect.
 
-The keyboards and mice go on the board's USB port, through a hub if there
-are several (a receiver for a wireless keyboard and mouse is one device). The port must supply 5 V on VBUS: a Pico's USB socket only
+The keyboards, mice and gamepads go on the board's USB port, through a hub
+if there are several (a receiver for a wireless keyboard and mouse is one
+device). The port must supply 5 V on VBUS: a Pico's USB socket only
 receives it, so power the board another way and give the keyboard power
 through a powered hub (or an OTG adapter that injects power).
 
@@ -155,6 +159,23 @@ colour, cursor, blanking and Unicode-to-font mapping all work. The keyboards
 LEDs sent to all of them. The mice are a second, for evdev
 (`/dev/input/event*`): the VT itself has no pointer, but glassterm shows
 one and gives programs the mouse as xterm does.
+
+Each joystick or gamepad is an input device of its own, made when it is
+plugged in and gone when it is unplugged, for evdev and joydev
+(`/dev/input/jsN`), named "USB Gamepad VID:PID" (or "USB Joystick"). Its
+axes, D-pad and buttons are what Linux's hid-input makes of the same pad
+on a PC: the sticks as ABS_X and ABS_Y, then ABS_Z and ABS_RZ or ABS_RX
+and ABS_RY (whichever its report descriptor says), analog triggers where
+it puts them, the hat switch or D-pad as ABS_HAT0X and ABS_HAT0Y, and the
+buttons from BTN_GAMEPAD (BTN_JOYSTICK for a joystick; BTN_TRIGGER_HAPPY
+past the 16th), every axis from -32768 to 32767.
+[`extras/lib/pad.h`](../extras/lib/pad.h) reads one for a program; Doom and
+Wolfenstein 3D use it. It numbers the buttons as most pads do (four face
+buttons, L1, R1, L2, R2, Select, Start, the sticks' clicks), puts pads that
+number their face buttons otherwise in that order (a table of them, and
+`PAD_LAYOUT` for any other), and with `PAD_DEBUG=1` logs each button to
+stderr. `tests/padview` shows a pad on the display, its buttons lighting
+up as they are pressed; `tests/padtest` prints what it does.
 
 ## The font
 
@@ -286,7 +307,15 @@ buffer a piece at a time (`boot/src/sd.rs`).
 what is on the port: hubs (nested, their ports powered and reset one at
 a time), keyboards through their boot-protocol interface, so any
 keyboard's 8-byte reports work whatever its report descriptor says, and
-mice through theirs. A mouse stays in report protocol, read as its report
+mice through theirs. A joystick or gamepad is a HID interface without a
+boot protocol whose report descriptor has a Joystick, Gamepad or
+Multi-axis Controller collection (`usbhost::hid::parse_pad`): its first
+eight axes, its hat switch or D-pad buttons and buttons 1 to 32 are read
+out of each report, scaled to one range, and sent to Linux when they
+change (`KBD_PAD_*`: what the pad has first, then its axes and its
+buttons). Pads that need a vendor's own protocol (Xbox controllers'
+XInput, a Switch Pro's handshake) aren't HID ones and are left alone. A
+mouse stays in report protocol, read as its report
 descriptor says (`usbhost::hid`: the buttons, X, Y and the wheel, which
 many mice leave out of the boot report); one whose descriptor makes no
 sense is put in boot protocol. A low-speed device behind a full-speed hub
@@ -299,8 +328,8 @@ each keyboard's or mouse's interrupt endpoint is one of the controller's
 15 interrupt pipes, which it polls itself. Core 1's loop polls the host at
 least every millisecond. Reports go to Linux through the I/O area's
 keyboard ring (0x140, a doorbell per batch), and Linux's LEDs come back
-through it. A mouse's motion is summed while the ring is nearly full, so
-a mouse can't crowd out keys.
+through it. A mouse's motion is summed while the ring is nearly full, and
+only a pad's latest state is kept, so neither can crowd out keys.
 
 ## X on the display
 

@@ -1,4 +1,4 @@
-//! The host against simulated devices: hubs, keyboards and mice that answer the
+//! The host against simulated devices: hubs, keyboards, mice and pads that answer the
 //! requests as real ones do, plugged and unplugged while it runs.
 
 use super::*;
@@ -28,9 +28,20 @@ enum FakeKind {
         reports: Vec<[u8; 8]>,
         moves: Vec<[u8; 4]>,
     },
+    /// A joystick (hid's DragonRise): one HID interface, not boot.
+    Pad { reports: Vec<[u8; 8]> },
     /// Stalls everything.
     Broken,
 }
+
+/// The pad's configuration: one HID interface (no boot protocol) with
+/// its report descriptor's length (hid's DRAGONRISE), and an interrupt IN endpoint.
+const PAD_CONFIG: [u8; 34] = [
+    9, 2, 34, 0, 1, 1, 0, 0x80, 50, //
+    9, 4, 0, 0, 1, 3, 0, 0, 0, //
+    9, 0x21, 0x11, 1, 0, 1, 0x22, 101, 0, //
+    7, 5, 0x81, 3, 8, 0, 10,
+];
 
 struct FakeDev {
     addr: u8,
@@ -144,8 +155,12 @@ impl State {
             {
                 Ok(crate::hid::tests::PLAIN.to_vec())
             }
+            (0x81, 6, 0x22) if matches!(self.devs[d].kind, FakeKind::Pad { .. }) => {
+                Ok(crate::hid::tests::DRAGONRISE.to_vec())
+            }
             (0x80, 6, 2) => Ok(match self.devs[d].kind {
                 FakeKind::Hub { .. } => desc::tests::HUB_CONFIG.to_vec(),
+                FakeKind::Pad { .. } => PAD_CONFIG.to_vec(),
                 FakeKind::Combo { .. } => desc::tests::COMBO_CONFIG.to_vec(),
                 _ => desc::tests::KEYBOARD_CONFIG.to_vec(),
             }),
@@ -283,6 +298,10 @@ impl Bus for FakeBus {
                 buf[..8].copy_from_slice(&reports.remove(0));
                 Some(8)
             }
+            FakeKind::Pad { reports } if !reports.is_empty() => {
+                buf[..8].copy_from_slice(&reports.remove(0));
+                Some(8)
+            }
             FakeKind::Combo { reports, .. } if ep == 1 && !reports.is_empty() => {
                 buf[..8].copy_from_slice(&reports.remove(0));
                 Some(8)
@@ -314,6 +333,8 @@ impl Bus for FakeBus {
 struct Sink {
     reports: Vec<(u8, [u8; 8])>,
     moves: Vec<(u8, crate::hid::Motion)>,
+    hellos: Vec<(u8, crate::hid::PadCaps)>,
+    pads: Vec<(u8, crate::hid::PadState)>,
     gone: Vec<u8>,
     leds: u8,
 }
@@ -323,6 +344,12 @@ impl Keys for Rc<RefCell<Sink>> {
     }
     fn mouse(&mut self, id: u8, m: &crate::hid::Motion) {
         self.borrow_mut().moves.push((id, *m));
+    }
+    fn pad_hello(&mut self, id: u8, caps: &crate::hid::PadCaps) {
+        self.borrow_mut().hellos.push((id, *caps));
+    }
+    fn pad(&mut self, id: u8, s: &crate::hid::PadState) {
+        self.borrow_mut().pads.push((id, *s));
     }
     fn gone(&mut self, kbd: u8) {
         self.borrow_mut().gone.push(kbd);
@@ -373,6 +400,10 @@ impl Rig {
     fn mice(&self) -> usize {
         // SAFETY (test): read between polls
         unsafe { &*self.host.as_ptr() }.mice()
+    }
+    fn pads(&self) -> usize {
+        // SAFETY (test): read between polls
+        unsafe { &*self.host.as_ptr() }.pads()
     }
 }
 
@@ -579,4 +610,52 @@ fn hub_whose_pipe_never_reports() {
     rig.step(2000);
     assert_eq!((rig.keyboards(), rig.mice()), (0, 0));
     assert_eq!(rig.sink.borrow().gone.len(), 1);
+}
+
+/// A joystick and a keyboard on a hub: the joystick is told of once, with
+/// what it has, then its reports; the keyboard's second (consumer keys)
+/// interface is not taken for a pad.
+#[test]
+fn joystick_beside_a_keyboard() {
+    let mut st = State::default();
+    let hub = st.add(Speed::Full, State::hub());
+    let pad = st.add(
+        Speed::Low,
+        FakeKind::Pad {
+            reports: Vec::new(),
+        },
+    );
+    let kbd = st.add(Speed::Full, State::kbd());
+    st.plug(hub, 1, pad);
+    st.plug(hub, 2, kbd);
+    st.root = Some(hub);
+    let mut rig = Rig::new(st);
+    rig.step(2000);
+    assert_eq!((rig.keyboards(), rig.pads()), (1, 1));
+    // the hub's pipe, the keyboard's and the pad's
+    assert_eq!(rig.st.borrow().pipes.iter().flatten().count(), 3);
+    let hellos = rig.sink.borrow().hellos.clone();
+    assert_eq!(hellos.len(), 1);
+    let (id, caps) = hellos[0];
+    assert_eq!((caps.vendor, caps.product), (0x1234, 0x5678));
+    assert_eq!(caps.codes[..4], [0, 1, 2, 5]);
+    assert_eq!((caps.nbuttons, caps.gamepad, caps.hat), (12, false, true));
+    // the stick full right, the hat east, button 3
+    if let FakeKind::Pad { reports } = &mut rig.st.borrow_mut().devs[pad].kind {
+        reports.push([0xff, 0x80, 0x80, 0x80, 0x80, 0x42, 0, 0]);
+    }
+    rig.step(10);
+    let pads = rig.sink.borrow().pads.clone();
+    assert_eq!(pads.len(), 1);
+    assert_eq!(pads[0].0, id);
+    let s = pads[0].1;
+    assert_eq!(
+        (s.axes[0], s.hat_x, s.hat_y, s.buttons),
+        (32767, 1, 0, 1 << 2)
+    );
+    rig.st.borrow_mut().unplug(hub, 1);
+    rig.step(20);
+    assert_eq!(rig.pads(), 0);
+    assert_eq!(rig.sink.borrow().gone, [id]);
+    assert_eq!(rig.st.borrow().pipes.iter().flatten().count(), 2);
 }

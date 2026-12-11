@@ -65,8 +65,10 @@ int buttonjoy[32] = {
     bt_attack, bt_strafe, bt_use, bt_run, bt_esc, bt_prevweapon, bt_nobutton, bt_nextweapon,
     bt_pause, bt_strafeleft, bt_straferight, bt_nobutton, bt_nobutton, bt_nobutton, bt_nobutton, bt_nobutton,
 #else
-    bt_attack, bt_strafe, bt_use, bt_run, bt_strafeleft, bt_straferight, bt_esc, bt_pause,
-    bt_prevweapon, bt_nextweapon, bt_nobutton, bt_nobutton, bt_nobutton, bt_nobutton, bt_nobutton, bt_nobutton,
+    // a gamepad as xwolf.c numbers its buttons: A, B, X, Y, L1, R1, L2, R2,
+    // Select, Start
+    bt_use, bt_strafe, bt_attack, bt_nextweapon, bt_strafeleft, bt_straferight, bt_run, bt_attack,
+    bt_prevweapon, bt_esc, bt_nobutton, bt_nobutton, bt_nobutton, bt_nobutton, bt_nobutton, bt_nobutton,
 #endif
     bt_nobutton, bt_nobutton, bt_nobutton, bt_nobutton, bt_nobutton, bt_nobutton, bt_nobutton, bt_nobutton,
     bt_nobutton, bt_nobutton, bt_nobutton, bt_nobutton, bt_nobutton, bt_nobutton, bt_nobutton, bt_nobutton
@@ -298,7 +300,7 @@ void PollJoystickButtons (void)
 
     for(i = 0, val = 1; i < JoyNumButtons; i++, val <<= 1)
     {
-        if(buttons & val)
+        if((buttons & val) && buttonjoy[i] != bt_nobutton)
             buttonstate[buttonjoy[i]] = true;
     }
 }

@@ -28,6 +28,7 @@
 
 #include "config.h"
 #include "d_event.h"
+#include "i_joystick.h"
 #include "d_main.h"
 #include "doomgeneric.h"
 #include "doomkeys.h"
@@ -293,6 +294,8 @@ void I_StartTic(void)
     event_t ev;
     int i;
 
+    // the gamepad, if there is one (in a window too)
+    I_UpdateJoystick();
     if (x11) {
         X11_Events();
         return;

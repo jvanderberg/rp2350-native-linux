@@ -40,6 +40,7 @@
 #define X11_TIMING
 #include "../lib/x11.h"
 #include "../lib/glass.h"
+#include "../lib/pad.h"
 #include <time.h>
 
 #define XW_W 320                        /* the engine's screen */
@@ -456,11 +457,22 @@ int SDL_PollEvent (SDL_Event *e)
     return 1;
 }
 
+static int xw_pad_changed (void);
+
+/* waits for a key, the mouse, or the pad (whose buttons, D-pad or stick
+ * moved: the game reads them itself, so this only wakes it) */
 int SDL_WaitEvent (SDL_Event *e)
 {
     for (;;) {
         if (SDL_PollEvent (e))
             return 1;
+        if (xw_pad_changed ()) {
+            if (e != NULL) {
+                memset (e, 0, sizeof *e);
+                e->type = SDL_JOYBUTTONDOWN;
+            }
+            return 1;
+        }
         if (xw_glass)
             SDL_Delay (10);
         else
@@ -491,15 +503,82 @@ Uint32 SDL_GetRelativeMouseState (int *x, int *y)
 
 int SDL_GetModState (void) { return KMOD_NUM; }
 
-int SDL_NumJoysticks (void) { return 0; }
-SDL_Joystick *SDL_JoystickOpen (int i) { (void)i; return NULL; }
+/* The joystick: a USB gamepad through ../lib/pad.h. There is always one
+ * joystick, which reads as nothing held while no pad is plugged in, so a
+ * pad plugged in while the game runs works. Its axes 0 and 1 are the
+ * left stick, its hat the D-pad. Its buttons are the pad's, with the face
+ * buttons put in the order the game's menus expect (0 selects, 1 goes
+ * back): 0 A (cross), 1 B (circle), 2 X (square), 3 Y (triangle), then L1,
+ * R1, L2, R2, Select, Start (wl_play.c's buttonjoy says what each does). */
+struct SDL_Joystick { int unused; };
+static SDL_Joystick xw_joy;
+static struct pad xw_pad;
+static int xw_pad_started;
+static const int xw_pad_order[4] = { PAD_FACE_DOWN, PAD_FACE_RIGHT, PAD_FACE_LEFT, PAD_FACE_UP };
+
+void SDL_JoystickUpdate (void)
+{
+    if (!xw_pad_started) {
+        pad_init (&xw_pad);
+        xw_pad_started = 1;
+    }
+    pad_poll (&xw_pad);
+}
+
+int SDL_NumJoysticks (void) { return 1; }
+SDL_Joystick *SDL_JoystickOpen (int i) { SDL_JoystickUpdate (); return i == 0 ? &xw_joy : NULL; }
 void SDL_JoystickClose (SDL_Joystick *j) { (void)j; }
-void SDL_JoystickUpdate (void) {}
-int SDL_JoystickNumButtons (SDL_Joystick *j) { (void)j; return 0; }
-int SDL_JoystickNumHats (SDL_Joystick *j) { (void)j; return 0; }
-Sint16 SDL_JoystickGetAxis (SDL_Joystick *j, int a) { (void)j; (void)a; return 0; }
-Uint8 SDL_JoystickGetHat (SDL_Joystick *j, int h) { (void)j; (void)h; return 0; }
-Uint8 SDL_JoystickGetButton (SDL_Joystick *j, int b) { (void)j; (void)b; return 0; }
+int SDL_JoystickNumButtons (SDL_Joystick *j) { (void)j; return 32; }
+int SDL_JoystickNumHats (SDL_Joystick *j) { (void)j; return 1; }
+
+Sint16 SDL_JoystickGetAxis (SDL_Joystick *j, int a)
+{
+    (void)j;
+    return a == 0 ? pad_axis (&xw_pad, PAD_LX) : a == 1 ? pad_axis (&xw_pad, PAD_LY) : 0;
+}
+
+Uint8 SDL_JoystickGetHat (SDL_Joystick *j, int h)
+{
+    Uint8 v = 0;
+
+    (void)j;
+    if (h != 0 || !pad_has_hat (&xw_pad))
+        return 0;
+    if (pad_hat_y (&xw_pad) < 0) v |= SDL_HAT_UP;
+    if (pad_hat_y (&xw_pad) > 0) v |= SDL_HAT_DOWN;
+    if (pad_hat_x (&xw_pad) < 0) v |= SDL_HAT_LEFT;
+    if (pad_hat_x (&xw_pad) > 0) v |= SDL_HAT_RIGHT;
+    return v;
+}
+
+Uint8 SDL_JoystickGetButton (SDL_Joystick *j, int b)
+{
+    (void)j;
+    return pad_button (&xw_pad, b >= 0 && b < 4 ? xw_pad_order[b] : b);
+}
+
+/* Reads the pad: whether its buttons, D-pad or the left stick's direction
+ * changed since the last call (reading it also keeps Linux's queue of its
+ * events from filling while the game waits). */
+static int xw_pad_changed (void)
+{
+    static unsigned long long last;
+    unsigned long long now;
+    int x, y;
+
+    SDL_JoystickUpdate ();
+    x = pad_axis (&xw_pad, PAD_LX);
+    y = pad_axis (&xw_pad, PAD_LY);
+    now = (unsigned long long)pad_buttons (&xw_pad)
+        | (unsigned long long)(pad_hat_x (&xw_pad) + 1) << 32
+        | (unsigned long long)(pad_hat_y (&xw_pad) + 1) << 34
+        | (unsigned long long)(x < -16384 ? 1 : x > 16384 ? 2 : 0) << 36
+        | (unsigned long long)(y < -16384 ? 1 : y > 16384 ? 2 : 0) << 38;
+    if (now == last)
+        return 0;
+    last = now;
+    return 1;
+}
 
 /* ======================================================================
  * The HDMI display (glass)

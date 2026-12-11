@@ -168,26 +168,33 @@ pub struct Iface {
 pub enum Function {
     Hub(IntIn),
     /// A boot keyboard, a boot mouse, or both (a wireless receiver for a
-    /// keyboard and a mouse is one device with an interface for each).
+    /// keyboard and a mouse is one device with an interface for each),
+    /// and the first other HID interfaces, which may be a joystick or
+    /// gamepad (their report descriptors say: `hid::parse_pad`).
     Hid {
         kbd: Option<Iface>,
         mouse: Option<Iface>,
+        others: [Option<Iface>; OTHERS],
     },
     None,
 }
 
+/// HID interfaces besides the boot ones `parse_config` passes on.
+pub const OTHERS: usize = 2;
+
 /// The configuration's value and what in it the host uses: a hub's
 /// interface, else the first boot keyboard and the first boot mouse
-/// interfaces.
+/// interfaces, and the first `OTHERS` other HID ones.
 pub fn parse_config(c: &[u8]) -> Option<(u8, Function)> {
     if c.len() < 9 || c[1] != DT_CONFIG {
         return None;
     }
     let value = c[5];
     let (mut kbd, mut mouse) = (None, None);
+    let mut others = [None; OTHERS];
     // the interface being read: its number, whether it is a hub
-    // (Some(0)), a boot keyboard (Some(1)) or a boot mouse (Some(2)), and
-    // its report descriptor's length
+    // (Some(0)), a boot keyboard (Some(1)), a boot mouse (Some(2)) or
+    // another HID interface (Some(3)), and its report descriptor's length
     let mut cur: Option<(u8, Option<u8>, u16)> = None;
     let mut i = 0;
     while i + 2 <= c.len() {
@@ -203,6 +210,7 @@ pub fn parse_config(c: &[u8]) -> Option<(u8, Function)> {
                     (CLASS_HUB, _, _) => Some(0),
                     (CLASS_HID, HID_SUBCLASS_BOOT, HID_PROTOCOL_KEYBOARD) => Some(1),
                     (CLASS_HID, HID_SUBCLASS_BOOT, HID_PROTOCOL_MOUSE) => Some(2),
+                    (CLASS_HID, _, _) => Some(3),
                     _ => None,
                 };
                 cur = Some((d[2], what, 0));
@@ -238,6 +246,15 @@ pub fn parse_config(c: &[u8]) -> Option<(u8, Function)> {
                             report_len,
                         })
                     }
+                    Some((iface, Some(3), report_len)) => {
+                        if let Some(free) = others.iter_mut().find(|o| o.is_none()) {
+                            *free = Some(Iface {
+                                iface,
+                                ep,
+                                report_len,
+                            });
+                        }
+                    }
                     _ => {}
                 }
                 // one endpoint an interface
@@ -247,10 +264,10 @@ pub fn parse_config(c: &[u8]) -> Option<(u8, Function)> {
         }
         i += len;
     }
-    if kbd.is_none() && mouse.is_none() {
+    if kbd.is_none() && mouse.is_none() && others[0].is_none() {
         return Some((value, Function::None));
     }
-    Some((value, Function::Hid { kbd, mouse }))
+    Some((value, Function::Hid { kbd, mouse, others }))
 }
 
 #[cfg(test)]
@@ -317,7 +334,21 @@ pub mod tests {
                 1,
                 Function::Hid {
                     kbd: Some(KBD),
-                    mouse: None
+                    mouse: None,
+                    // the consumer keys' interface: a pad if its report
+                    // descriptor says so
+                    others: [
+                        Some(Iface {
+                            iface: 1,
+                            ep: IntIn {
+                                ep: 2,
+                                mps: 4,
+                                interval: 10
+                            },
+                            report_len: 50
+                        }),
+                        None
+                    ]
                 }
             ))
         );
@@ -340,7 +371,8 @@ pub mod tests {
                 1,
                 Function::Hid {
                     kbd: None,
-                    mouse: Some(mouse)
+                    mouse: Some(mouse),
+                    others: [None; OTHERS]
                 }
             ))
         );
@@ -359,7 +391,8 @@ pub mod tests {
                 1,
                 Function::Hid {
                     kbd: Some(KBD),
-                    mouse: Some(mouse)
+                    mouse: Some(mouse),
+                    others: [None; OTHERS]
                 }
             ))
         );
@@ -383,7 +416,19 @@ pub mod tests {
     #[test]
     fn other_and_garbage() {
         let mut c = KEYBOARD_CONFIG;
-        c[16] = 0; // no boot protocol
+        c[16] = 0; // no boot protocol: another HID interface
+        assert_eq!(
+            parse_config(&c[..34]),
+            Some((
+                1,
+                Function::Hid {
+                    kbd: None,
+                    mouse: None,
+                    others: [Some(KBD), None]
+                }
+            ))
+        );
+        c[14] = 0xff; // not HID at all
         assert_eq!(parse_config(&c[..34]), Some((1, Function::None)));
         assert_eq!(parse_config(&[9, 4, 0]), None);
         // a descriptor that claims to run past the end

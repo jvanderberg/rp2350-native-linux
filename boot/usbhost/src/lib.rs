@@ -7,7 +7,10 @@
 //!   descriptor says. Mice in report protocol, read as their report
 //!   descriptor says (`hid`: buttons, X, Y, the wheel), or in boot protocol
 //!   if it makes no sense. A device with both (a wireless receiver) has a
-//!   pipe for each. Other devices get an address and are left alone.
+//!   pipe for each. Joysticks and gamepads: a HID interface without boot
+//!   protocol whose report descriptor has a Joystick, Gamepad or
+//!   Multi-axis Controller collection (`hid::parse_pad`: axes, hat or
+//!   D-pad, buttons). Other devices get an address and are left alone.
 //! - **Hubs.** Any number, nested: ports powered, connections and
 //!   disconnections from the hub's status-change endpoint and from reading
 //!   every port's status now and then (the RP2350's controller has been
@@ -20,8 +23,9 @@
 //!   like the radio's driver.
 //! - **Keys** (`Keys`) go to Linux as the reports themselves, per keyboard
 //!   or mouse (linux/drivers/rp2350/rp2350-kbd.c turns them into key and
-//!   pointer events); Linux sends back the LEDs, which go to every
-//!   keyboard.
+//!   pointer events), and a pad's as its state, axes scaled to one range
+//!   (`hid::PadState`), after what it has (`hid::PadCaps`); Linux sends
+//!   back the LEDs, which go to every keyboard.
 
 #![no_std]
 

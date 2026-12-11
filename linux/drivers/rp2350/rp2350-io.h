@@ -96,24 +96,40 @@
 #define RPIO_FL_OP_ERASE	1	/* the 4 KiB sector at addr */
 #define RPIO_FL_OP_PROGRAM	2	/* the 256-byte page at addr, from PAGE_BUF */
 
-/* keyboards and mice (0x140): the USB port's in keyboard mode
+/* keyboards, mice and pads (0x140): the USB port's in keyboard mode
  * (boot/src/usb_host.rs). A ring of events, core 1 to Linux; a slot is a
- * u32 device (from 1) | kind << 8, then for RPIO_KBD_REPORT the 8-byte boot
- * report, for RPIO_KBD_MOUSE a byte each of buttons, motion right, motion
- * down and wheel (signed), and for RPIO_KBD_GONE nothing: that device went
- * away. Linux writes the LEDs (the boot output report:
- * bit 0 Num Lock, 1 Caps Lock, 2 Scroll Lock, 3 Compose, 4 Kana). */
+ * u32 device (from 1) | kind << 8, then 12 bytes: for RPIO_KBD_REPORT the
+ * 8-byte boot report, for RPIO_KBD_MOUSE a byte each of buttons, motion
+ * right, motion down and wheel (signed), and for RPIO_KBD_GONE nothing:
+ * that device went away. Linux writes the LEDs (the boot output report:
+ * bit 0 Num Lock, 1 Caps Lock, 2 Scroll Lock, 3 Compose, 4 Kana).
+ *
+ * Joysticks and gamepads, while Linux sets RPIO_KBD_PADS (core 1 sends a
+ * pad's hello again after that): RPIO_KBD_PAD_HELLO first, with the vendor
+ * ID in the first word's top 16 bits, then the ABS_* code of each of the
+ * pad's 8 axes (0xff: none), its number of buttons, flags
+ * (RPIO_PAD_GAMEPAD, RPIO_PAD_HAT) and its product ID (le16). Then, each
+ * when it changes: RPIO_KBD_PAD_AXES, axes 0-5 as le16 (-32768..32767), and
+ * RPIO_KBD_PAD_KEYS, the buttons (le32, bit n button n + 1), axes 6 and 7
+ * (le16), the hat's x and y (s8, -1..1). RPIO_KBD_GONE ends it. */
 #define RPIO_KBD_HEAD		0x140	/* Linux: events taken */
 #define RPIO_KBD_TAIL		0x144	/* core 1: events put */
 #define RPIO_KBD_LEDS		0x148	/* Linux */
 #define RPIO_KBD_ATTACHED	0x14c	/* core 1: keyboards attached now */
 #define RPIO_KBD_DROPS		0x150	/* core 1: events dropped, ring full */
+#define RPIO_KBD_PADS		0x154	/* Linux: 1 = it takes pads' events */
 #define RPIO_KBD_RING		0x160
 #define RPIO_KBD_SLOTS		8
 #define RPIO_KBD_SLOT		16
 #define RPIO_KBD_REPORT		0
 #define RPIO_KBD_GONE		1
 #define RPIO_KBD_MOUSE		2
+#define RPIO_KBD_PAD_HELLO	3
+#define RPIO_KBD_PAD_AXES	4
+#define RPIO_KBD_PAD_KEYS	5
+#define RPIO_PAD_AXES		8
+#define RPIO_PAD_GAMEPAD	BIT(0)
+#define RPIO_PAD_HAT		BIT(1)
 
 /* I2S sound engine (0x300): core 1 runs OPL2 + 8 waveform voices + 8 PCM
  * channels on PIO2 + DMA ch 6 (boot/src/sound.rs, rp2350-sound.c). */
