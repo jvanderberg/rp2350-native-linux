@@ -150,16 +150,31 @@ nothing more.
 
 ## The toolchain
 
-### The rewriter
+Four compilers make the system's programs, and all four have to follow the
+rule:
+
+| Compiler | Runs on | Produces | Builds |
+|---|---|---|---|
+| GCC 15 (`atrans-gcc`) | the host (the build container) | assembly, then objects | musl, busybox, the Buildroot packages, tinyrust's `librsrt.a` |
+| rustc (LLVM) | the host | objects (assembly on request) | claude-guest-mcp, the tinyrust compiler binary |
+| tcc | the board (and the host) | objects directly; it is also the board's linker | programs built on the board |
+| tinyrust | the board (and the host) | objects directly, linked by tcc | Rust programs built on the board, its `libstd.a` |
+
+The change to the code is the same whichever compiler made it ("The
+rewrite", below). Where it happens is open: in each compiler (option A), or
+in one tool that rewrites object files at link time (option B). Phase 0
+needs neither, and the choice is made after it.
+
+### The rewrite
 
 GCC can't compile for this ABI by itself. Clang's `-frwpi` comes closest:
 it reaches globals relative to r9, but the pointers it stores are still
-absolute, so data still can't move. So the plan is a rewriter between the
-compiler and the assembler, as software fault isolation systems (Native
-Client, for one) use. The compiler runs with `-ffixed-r9` and produces assembly.
-The rewriter changes every load and store that doesn't go through sp:
+absolute, so data still can't move. So every load and store that doesn't go
+through sp is rewritten, the way software fault isolation systems (Native
+Client, for one) rewrite compiler output. The compiler only has to leave r9
+alone.
 
-| The compiler wrote | The rewriter emits | Extra |
+| The compiler wrote | Rewritten | Extra |
 |---|---|---|
 | `ldr r0, [r1]` | `ldr r0, [r9, r1]` | none |
 | `ldr r0, [r1, #8]` | `add r0, r1, #8` · `ldr r0, [r9, r0]` | +1 (the destination is the temporary) |
@@ -168,36 +183,106 @@ The rewriter changes every load and store that doesn't go through sp:
 | `ldr r0, [r1], #4` | `ldr r0, [r9, r1]` · `add r1, r1, #4` | +1 |
 | `ldm r1, {r2-r4}`, `ldrd`, `strd`, `stm` | one `ldr`/`str` per register, through r9 | per register |
 | `ldrex`, `strex` | the address in a scratch register for one instruction; an interrupted attempt fails and retries | +1 to +3 |
-| `add r0, sp, #16` | `sub r0, sp, r9` · `add r0, r0, #16` | +1 |
+| `add r0, sp, #16`, `mov r11, sp` | `sub r0, sp, r9` · `add r0, r0, #16` | +1 |
 | `mov sp, r0` | `add sp, r9, r0` | none |
 | `ldr r0, [sp, #12]`, `push`, `pop` | unchanged | none |
 
 Thumb-2 has `[Rn, Rm]` and `[Rn, Rm, lsl #n]` forms for every plain load
 and store (word, halfword, byte, signed), so a dereference needs nothing
 more. The rare case with no free register (`str r1, [r1, #8]`) spills one
-around the access. The rewriter refuses what it can't rewrite, with the line.
+around the access. A frame pointer made from sp becomes an offset like any
+other sp-derived value, so code that reaches its locals through a frame
+pointer pays the +1 on each. tcc does that (r11), so tcc's locals cost more
+than GCC's. Whatever can't be rewritten is refused, with its place.
 
-It runs inside `atrans-gcc`: a wrapper that runs `gcc -S`, the rewriter and
-then `as`, so Buildroot's packages, musl and busybox need no changes of
-their own. Hand-written assembly (musl's `.s` files, inline asm) goes
-through the same rewriter.
+### Option A: in each compiler
 
-### The other compilers
+- **GCC:** an assembly rewriter in the `atrans-gcc` wrapper: `gcc -S
+  -ffixed-r9`, the rewriter, then `as`. Buildroot's packages, musl and
+  busybox need no changes of their own. Hand-written assembly (musl's `.s`
+  files, inline asm) goes through the same rewriter.
+- **rustc:** cargo builds every crate, `std` included, into objects. To get
+  one assembly file per program: `-Z build-std`, fat LTO, one codegen unit,
+  `--emit=asm`, then the same rewriter, with `+reserve-r9` in
+  `thumbv7em-atrans-linux-musleabi.json`. It's a heavier build, but only a
+  few programs are cross-built in Rust.
+- **tcc:** it writes machine code itself, so its ARM code generator
+  (`arm-gen.c`, through `tcc/patches/`) emits the forms. Loads and stores
+  go through a few routines there. Its built-in assembler (`.S` files,
+  inline asm) needs the same rewrite, or must refuse what doesn't conform.
+  Its register allocator uses only r0–r3 and r12 (and r11 as the frame
+  pointer), so r9 is already free.
+- **tinyrust:** the same forms in its code generator, and a new target next
+  to `thumbv7em-atrans-linux-musleabi`. Not yet sized: its code generator
+  hasn't been read for this.
 
-- **tcc on the board** emits machine code directly, so its ARM code
-  generator (`arm-gen.c`, through `tcc/patches/`) gets the same forms.
-- **tinyrust** gets the same change in its backend, and tinyrust-board a new
-  target next to `thumbv7em-atrans-linux-musleabi`.
-- **Rust built on the host** (claude-guest-mcp) goes through rustc's
-  `--emit=asm` and the rewriter, with `+reserve-r9`.
+For: each compiler can choose its code with the rule in mind (an addressing
+mode that avoids the displacement temporary, for example), so the code can
+be a little faster than a rewrite of finished output. Each piece is small.
+
+Against: four pieces of work in four code bases, two of them compiler forks
+to keep up. And **mixed links**: tcc links musl built by GCC, and tinyrust
+links its own `libstd.a` with `librsrt.a` built by GCC or tcc. One
+unconverted object in a link breaks the rule silently. Each compiler has to
+mark its objects, and the link has to set the binary's note only when every
+input carries the mark.
+
+### Option B: one object-file rewriter, at link time
+
+One tool takes every input of a link (objects and archive members), rewrites
+its code, and hands the result to the linker. On the host it's a linker
+wrapper. On the board it runs inside tcc's link, which links everything
+built there. It would be written in C, small enough to run on the board.
+
+What the compilers still have to do: leave r9 alone. That's `-ffixed-r9`
+for GCC and `+reserve-r9` for LLVM. tcc already leaves it alone. tinyrust is
+to be checked.
+
+What the tool has to handle. Expanding an instruction moves everything
+after it, and the assembler has already resolved a section's internal
+PC-relative references, so the tool has to find and fix them itself:
+
+- telling code from data in a section: the `$t` and `$d` mapping symbols.
+  GCC and LLVM emit them; tcc's and tinyrust's objects are to be checked.
+- branches, with their limits. `cbz` and `cbnz` reach only 126 bytes
+  forward, and a 16-bit conditional branch ±256 bytes. A branch that no
+  longer reaches becomes a longer form or a branch around.
+- IT blocks: an expanded instruction inside one can overflow its four
+  instructions, so the block is split or turned into a branch.
+- literal-pool loads (`ldr rX, [pc, #imm]`, 4 KiB reach) and `adr`
+- `tbb` and `tbh` jump tables, whose entries are distances in the code
+- symbol values, relocation offsets, `.ARM.exidx` ranges and debug
+  information (or debug information dropped)
+
+For:
+
+- one tool for all four compilers, and no compiler forks
+- a normal `cargo build` for Rust, with no LTO-to-assembly detour
+- prebuilt archives covered as they are
+- **mixed links can't happen:** every input goes through the tool at the
+  link, so an unconverted object can't get in
+
+Against: it's the single hardest piece, a Thumb-2 binary rewriter with
+all of the above, and a bug in it shows up as a wrong program rather than
+a compile error. The code is a little slower than option A's could be,
+since the compiler made its choices without knowing about the rule.
+
+### The choice
+
+Phase 0 uses a quick assembly rewriter on GCC's output either way: it only
+has to produce the overhead number. After phase 0, choose between A and B,
+with two facts checked first: whether tcc's and tinyrust's objects carry
+mapping symbols, and whether tinyrust leaves r9 free. The current leaning is
+option B, for the single tool and because it rules out mixed links.
 
 ### The check
 
 `atrans/check-atrans.py` learns the offset contract: no load or store
 through a register other than r9 (as `[r9, rX]`) or sp, no write to r9,
 sp set only from r9 plus a register, and the ELF layout above. It runs on
-every binary the build makes. It catches rewriter mistakes and unconverted
-hand-written assembly. It isn't a security check: the MPU is that.
+every final binary the build makes, whatever compiler made it. It catches
+rewriter mistakes and unconverted hand-written assembly. It isn't a
+security check: the MPU is that.
 
 ## The kernel
 
@@ -311,7 +396,8 @@ ordinary ATRANS process on today's kernel. `[r9, r1]` is `[r1]`, and
 `sub rX, sp, r9` is sp. So the rewriter can be built and measured before
 the kernel changes at all.
 
-1. Write the rewriter, for GCC's Thumb-2 output.
+1. Write a quick assembly rewriter for GCC's Thumb-2 output. It's for the
+   measurement only, whichever option is chosen later.
 2. Build CoreMark, Lua and busybox through it with `-ffixed-r9`, linked as
    ATRANS v3 programs, with `_start` setting r9 to 0.
 3. Run them on the board next to the unrewritten builds:
@@ -322,10 +408,12 @@ decides whether the rest is worth doing.
 
 ### Phase 1: the toolchain
 
-1. The rewriter inside `atrans-gcc`, covering musl's assembly and the
-   packages' inline assembly.
-2. The offset contract in `check-atrans.py`.
-3. The whole ATRANS userland built through it, still with r9 = 0, and
+1. Choose option A or B ("The toolchain").
+2. Option A: the rewriter inside `atrans-gcc`, covering musl's assembly and
+   the packages' inline assembly. Option B: the object-file rewriter as the
+   host's linker wrapper.
+3. The offset contract in `check-atrans.py`.
+4. The whole ATRANS userland built through it, still with r9 = 0, and
    still running on today's kernel. `atrans/test-qemu.sh` and the board's
    tests pass.
 
@@ -345,7 +433,8 @@ ones. The pipe round trip between two offset processes is measured against
 
 ### Phase 3: everything converted
 
-1. tcc's code generator, then tinyrust's.
+1. tcc, then tinyrust. Option A: their code generators. Option B: the
+   object-file rewriter inside tcc's link, plus r9 left free in tinyrust.
 2. Every ATRANS program rebuilt as an offset program.
 
 Exit: no ATRANS process left in a normal boot.
@@ -367,6 +456,9 @@ Two cores running processes would come after this, as its own plan.
 
 ## Decisions for later
 
+- **Where the rewrite happens:** in each compiler (option A) or one
+  object-file rewriter at link time (option B). The leaning is B. Decided
+  after phase 0 ("The choice").
 - **Sharing `.rodata` again.** Two options. Leave the never-escaping part in
   the text: about 20% of busybox's, so it helps a little. Or tagged
   pointers: small values are offsets, large ones are absolute, and the
@@ -392,8 +484,13 @@ Two cores running processes would come after this, as its own plan.
 
 - **The slowdown is unknown** until phase 0. Pointer-chasing code (lists,
   trees, interpreters) pays the most.
-- **Rewriter coverage.** Inline assembly in packages, and GCC output the
-  rewriter didn't expect. The check catches what slips through, at build
+- **Rewriter coverage.** Inline assembly in packages, and compiler output
+  the rewriter didn't expect. The check catches what slips through, at build
   time rather than as a crash.
+- **Option B's difficulty.** Thumb-2 binary rewriting (branch ranges, IT
+  blocks, literal pools, jump tables) is the hardest single piece of the
+  plan, and its bugs produce wrong programs, not build errors. It needs its
+  own test corpus: every compiler's output, rewritten and run against the
+  unrewritten program's results.
 - **Register pressure.** Losing r9 costs a little in register-hungry code.
 - **RAM for `.rodata`,** above.
