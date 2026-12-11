@@ -1,0 +1,28 @@
+#!/usr/bin/env bash
+# gcc for offset programs (docs/offset-processes.md): atrans-gcc with r9
+# reserved, absolute addresses only as data words (so the loader can move
+# the text), every assembly input rewritten (bin/as), and a final link with
+# the offset layout, then the text-relocation table (offset-postlink.py).
+# OFFSET_LIB: the rewritten musl and libgcc (crt*.o, libc.a, libgcc.a).
+D=$(cd "$(dirname "$(readlink -f "$0")")" && pwd)
+REAL=${OFFSET_REAL_GCC:-arm-atrans-linux-musleabi-gcc}
+LIB=${OFFSET_LIB:-/work/offset/lib}
+link=1 out=a.out prev=
+for a in "$@"; do
+  # not a final link: compile only, a relocatable link (busybox's
+  # built-in.o), or a query
+  case $a in -c|-S|-E|-M|-MM|-r|-Wl,-r|-Wl,--relocatable|-print-*|-dump*|--version|--help) link=0;; esac
+  [[ $prev == -o ]] && out=$a
+  prev=$a
+done
+flags=(-ffixed-r9 -mword-relocations -B"$D/bin/")
+[[ -n $OFS_NEG ]] && flags+=(-ffixed-r10)
+if (( link )); then
+  have_t=0
+  for a in "$@"; do [[ $a == -T* || $a == -Wl,-T* ]] && have_t=1; done
+  (( have_t )) || flags+=(-T "$D/offset-v3.ld")
+  flags+=(-B"$LIB/" -Wl,--emit-relocs)
+  "$REAL" "${flags[@]}" "$@" || exit
+  exec python3 "$D/offset-postlink.py" "$out"
+fi
+exec "$REAL" "${flags[@]}" "$@"

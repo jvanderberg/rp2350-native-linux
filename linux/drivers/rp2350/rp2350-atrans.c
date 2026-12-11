@@ -117,7 +117,47 @@ static struct {
 	unsigned long execs, exits, live, live_bytes, nomem, drops, reserve, gaveup, lowres;
 	unsigned long mmaps, munmaps, mremaps, badsp;
 	unsigned long texts, text_bytes, text_loads, text_hits, text_evicts, text_reloads;
+	unsigned long ofs_execs, ofs_switches, ofs_fixes, ofs_winfixes, ofs_decfixes, ofs_decfails, ofs_moves, ofs_flushes;
 } st;
+
+/*
+ * Offset processes (docs/offset-processes.md, rp2350-atrans-internal.h).
+ * ofs_mode: 1, a program carrying an offset table runs as an offset
+ * process; 0, as an ATRANS one with r9 = 0 (the same binary either way).
+ * /sys/module/rp2350_atrans/parameters/ofs_mode, read at exec.
+ */
+static int ofs_mode = 1;
+module_param(ofs_mode, int, 0644);
+
+/* testing: writing N moves every process block in the pool N times
+ * (atrans_pool_shake); reading gives the moves the last write made */
+static int shake_moved;
+
+static int shake_set(const char *val, const struct kernel_param *kp)
+{
+	int n, i, ret = kstrtoint(val, 0, &n);
+
+	if (ret)
+		return ret;
+	shake_moved = 0;
+	for (i = 0; i < n && i < 1000; i++)
+		shake_moved += atrans_pool_shake(i & 1);
+	return 0;
+}
+
+static const struct kernel_param_ops shake_ops = {
+	.set = shake_set,
+	.get = param_get_int,
+};
+module_param_cb(shake, &shake_ops, &shake_moved, 0644);
+
+/* what turns current's window addresses into kernel addresses in the user
+ * accessors (asm/uaccess.h, patched by apply.sh): kva - ATRANS_WINDOW for
+ * an offset process, 0 otherwise */
+unsigned long rp2350_ofs_delta;
+EXPORT_SYMBOL(rp2350_ofs_delta);
+
+static void ofs_fix_regs(struct pt_regs *regs, struct mm_struct *mm);
 
 static inline u32 cycles(void)
 {
@@ -177,6 +217,9 @@ void xip_flush_all(void)
 static unsigned long mpu_size;		/* size of the window the MPU allows, 0: MPU off */
 static unsigned long mpu_tsize;		/* size of the text region allowed */
 static unsigned long mpu_hsize;		/* size of the SRAM text region allowed */
+/* where regions 0-1 and 2 start: the windows, or an offset process's
+ * block and text (their kvas); region 1 as last written */
+static unsigned long mpu_base = ATRANS_WINDOW, mpu_tbase = ATRANS_TEXT, mpu_r1 = ATRANS_TP;
 
 /* MPU for mm (NULL or not ATRANS: off). Interrupts off. */
 void mpu_confine(struct mm_struct *mm)
@@ -184,18 +227,29 @@ void mpu_confine(struct mm_struct *mm)
 	unsigned long size = mm && mm->context.atrans_kva ? mm->context.atrans_size : 0;
 	unsigned long tsize = size ? mm_tsize(mm) : 0;
 	unsigned long hsize = size ? mm_hsize(mm) : 0;
+	bool ofs = size && mm_ofs(mm);
+	unsigned long base = ofs ? mm->context.atrans_kva : ATRANS_WINDOW;
+	unsigned long tbase = ofs && tsize ? mm->context.atrans->text->kva : ATRANS_TEXT;
 
 	rp2350_atrans_dev_mpu(size ? mm : NULL);	/* device ranges, regions 5-7 */
-	if (size == mpu_size && tsize == mpu_tsize && hsize == mpu_hsize)
+	if (size == mpu_size && tsize == mpu_tsize && hsize == mpu_hsize && base == mpu_base &&
+	    tbase == mpu_tbase)
 		return;
 	writel_relaxed(0, M33_MPU_CTRL);
 	if (size) {
 		writel_relaxed(0, M33_MPU_RNR);
-		writel_relaxed((ATRANS_WINDOW + ATRANS_TPSIZE) | RBAR_AP_RW_ANY, M33_MPU_RBAR);
-		writel_relaxed(((ATRANS_WINDOW + size - 1) & ~0x1fUL) | RLAR_EN, M33_MPU_RLAR);
+		writel_relaxed((base + ATRANS_TPSIZE) | RBAR_AP_RW_ANY, M33_MPU_RBAR);
+		writel_relaxed(((base + size - 1) & ~0x1fUL) | RLAR_EN, M33_MPU_RLAR);
+		if (base != mpu_r1) {
+			/* the thread pointer word, read-only */
+			writel_relaxed(1, M33_MPU_RNR);
+			writel_relaxed(base | RBAR_AP_RO_ANY, M33_MPU_RBAR);
+			writel_relaxed(((base + ATRANS_TPSIZE - 1) & ~0x1fUL) | RLAR_EN, M33_MPU_RLAR);
+			mpu_r1 = base;
+		}
 		writel_relaxed(2, M33_MPU_RNR);
-		writel_relaxed(ATRANS_TEXT | RBAR_AP_RO_ANY, M33_MPU_RBAR);
-		writel_relaxed(tsize ? ((ATRANS_TEXT + tsize - 1) & ~0x1fUL) | RLAR_EN : 0, M33_MPU_RLAR);
+		writel_relaxed(tbase | RBAR_AP_RO_ANY, M33_MPU_RBAR);
+		writel_relaxed(tsize ? ((tbase + tsize - 1) & ~0x1fUL) | RLAR_EN : 0, M33_MPU_RLAR);
 		writel_relaxed(3, M33_MPU_RNR);
 		writel_relaxed(RP2350_SRAM_UTEXT | RBAR_AP_RO_ANY, M33_MPU_RBAR);
 		writel_relaxed(hsize ? ((RP2350_SRAM_UTEXT + hsize - 1) & ~0x1fUL) | RLAR_EN : 0,
@@ -207,6 +261,8 @@ void mpu_confine(struct mm_struct *mm)
 	mpu_size = size;
 	mpu_tsize = tsize;
 	mpu_hsize = hsize;
+	mpu_base = base;
+	mpu_tbase = tbase;
 }
 
 /* Point ATRANS4 (and, for the current process, the MPU) at a block. The
@@ -246,14 +302,14 @@ void text_map(struct mm_struct *mm)
  * set_tls. The get_tls syscall keeps working. Interrupts off, the window
  * shows current's block.
  */
-void tp_store(unsigned long tp)
+static void tp_store_at(unsigned long a, unsigned long tp)
 {
 	if (mpu_size) {
 		writel_relaxed(0, M33_MPU_CTRL);
 		dsb(sy);
 		isb();
 	}
-	*(volatile unsigned long *)ATRANS_TP = tp;
+	*(volatile unsigned long *)a = tp;
 	if (mpu_size) {
 		writel_relaxed(M33_MPU_PRIVDEFENA | M33_MPU_ENABLE, M33_MPU_CTRL);
 		dsb(sy);
@@ -261,14 +317,21 @@ void tp_store(unsigned long tp)
 	}
 }
 
+void tp_store(unsigned long tp)
+{
+	tp_store_at(ATRANS_TP, tp);
+}
+
 void rp2350_atrans_set_tls(unsigned long tp)
 {
+	struct mm_struct *mm = current->mm;
 	unsigned long flags;
 
-	if (!current->mm || !current->mm->context.atrans_kva)
+	if (!mm || !mm->context.atrans_kva)
 		return;
 	local_irq_save(flags);
-	tp_store(tp);
+	/* an offset process's word is at its block's kva, not in the window */
+	tp_store_at(mm_ofs(mm) ? mm->context.atrans_kva : ATRANS_TP, tp);
 	local_irq_restore(flags);
 }
 
@@ -283,11 +346,13 @@ void rp2350_atrans_set_tls(unsigned long tp)
  */
 unsigned long rp2350_atrans_stkerr_frame(void)
 {
-	volatile unsigned long *f = (volatile unsigned long *)ATRANS_TP;
 	struct mm_struct *mm = current->mm;
+	unsigned long tpa = mm_ofs(mm) ? mm->context.atrans_kva : ATRANS_TP;
+	volatile unsigned long *f = (volatile unsigned long *)tpa;
 	int i;
 
-	if (!mpu_size || !mm || !loaded || mm->context.atrans_kva != loaded)
+	if (!mpu_size || !mm || !mm->context.atrans_kva ||
+	    (!mm_ofs(mm) && mm->context.atrans_kva != loaded))
 		return 0;
 	writel_relaxed(0, M33_MPU_CTRL);
 	dsb(sy);
@@ -298,7 +363,7 @@ unsigned long rp2350_atrans_stkerr_frame(void)
 	writel_relaxed(M33_MPU_PRIVDEFENA | M33_MPU_ENABLE, M33_MPU_CTRL);
 	dsb(sy);
 	isb();
-	return ATRANS_TP;
+	return tpa;
 }
 
 static int atrans_thread_notify(struct notifier_block *nb, unsigned long cmd, void *t)
@@ -310,8 +375,13 @@ static int atrans_thread_notify(struct notifier_block *nb, unsigned long cmd, vo
 		return NOTIFY_DONE;
 	/* THREAD_INFO_IN_TASK; switch_mm has already loaded the block */
 	mm = container_of(ti, struct task_struct, thread_info)->mm;
-	if (mm && mm->context.atrans_kva && mm->context.atrans_kva == loaded)
+	if (mm && mm->context.atrans_kva && mm_ofs(mm)) {
+		/* its registers, if its block moved since it last ran */
+		ofs_fix_regs(task_pt_regs(container_of(ti, struct task_struct, thread_info)), mm);
+		tp_store_at(mm->context.atrans_kva, ti->tp_value[0]);
+	} else if (mm && mm->context.atrans_kva && mm->context.atrans_kva == loaded) {
 		tp_store(ti->tp_value[0]);
+	}
 	return NOTIFY_DONE;
 }
 
@@ -325,6 +395,17 @@ void rp2350_atrans_switch(struct mm_struct *next)
 	u32 c0, c;
 
 	local_irq_save(flags);
+	if (mm_ofs(next)) {
+		/* an offset process: nothing to map, nothing to flush; the
+		 * user accessors add its base (0 while it is swapped out:
+		 * they find no block, rp2350_atrans_gone) */
+		rp2350_ofs_delta = kva ? kva - ATRANS_WINDOW : 0;
+		mpu_confine(kva ? next : NULL);
+		st.ofs_switches++;
+		local_irq_restore(flags);
+		return;
+	}
+	rp2350_ofs_delta = 0;
 	if (!kva) {
 		if (next && next->context.atrans && loaded) {
 			/* swapped out: it swaps in when it first touches
@@ -352,6 +433,329 @@ void rp2350_atrans_switch(struct mm_struct *next)
 	}
 	mpu_confine(next);
 	local_irq_restore(flags);
+}
+
+/* ---- offset processes: registers ------------------------------------------------ */
+
+/*
+ * The registers that hold absolute block addresses at pc, found from the
+ * code ahead of it (offset-rewrite.py, "absolute registers"). In offset
+ * code a load or store whose base is not sp, pc or r9 is only ever made
+ * through an absolute register, sub.w rX, rX, r9 only ever turns one back
+ * into an offset, add rX, r9 and add.w rX, rY, r9 only ever make one, adr
+ * only ever loads a text address (which ofs_rebase leaves), and no
+ * register is absolute (and live) at a call, a return, or a label reached
+ * other than by a branch. A register's state at a point is the same
+ * whichever way the code got there, so the first of those met for it on
+ * any path forward from pc says what it holds.
+ *
+ * The walk follows branches: fall through first, a conditional branch's
+ * target pushed for later (last pushed, first taken), a point already
+ * walked with a register open not walked again for it. offset-rewrite.py
+ * (dec_walk) runs the same walk with the same limits on everything it
+ * writes, and keeps a register relative wherever this walk wouldn't find
+ * it absolute: change the two together.
+ */
+#define OFS_DEC_BUDGET	512	/* instructions (not it, nop) */
+#define OFS_DEC_STACK	16	/* pending branch targets */
+#define OFS_DEC_SEEN	32	/* (pc, registers walked) */
+#define OFS_DEC_ALL	0x5dffu	/* r0-r8, r10-r12, lr */
+
+struct ofs_walk {
+	const u16 *p;
+	u32 open;
+};
+
+static u32 ofs_visit(struct ofs_walk *seen, int *nseen, const u16 *p, u32 open)
+{
+	int i;
+
+	for (i = 0; i < *nseen; i++) {
+		if (seen[i].p == p) {
+			u32 o = open & ~seen[i].open;
+
+			seen[i].open |= open;
+			return o;
+		}
+	}
+	if (*nseen < OFS_DEC_SEEN) {
+		seen[*nseen].p = p;
+		seen[(*nseen)++].open = open;
+	}
+	return open;
+}
+
+static long ofs_sext(u32 v, int bits)
+{
+	return (long)(v << (32 - bits)) >> (32 - bits);
+}
+
+static u32 ofs_decode(const struct atrans_text *t, unsigned long pc, u32 xpsr)
+{
+	const u16 *lo = (const u16 *)t->kva, *end = (const u16 *)(t->kva + t->size);
+	struct ofs_walk stack[OFS_DEC_STACK], seen[OFS_DEC_SEEN];
+	int nstack = 0, nseen = 0, budget = OFS_DEC_BUDGET;
+	u32 found = 0;
+	/* stopped inside an IT block (whose branch is encoded unconditional):
+	 * the instructions left in it, from ITSTATE (xPSR[15:10], [26:25]) */
+	u32 it = ((xpsr >> 8) & 0xfc) | ((xpsr >> 25) & 3);
+	unsigned int it0 = (it & 0xf) ? 4 - __ffs(it & 0xf) : 0;
+
+	if (pc < t->kva || pc >= t->kva + t->size)
+		return 0;
+	stack[nstack].p = (const u16 *)(pc & ~1UL);
+	stack[nstack++].open = OFS_DEC_ALL;
+	while (nstack) {
+		const u16 *p = stack[--nstack].p;
+		u32 open = ofs_visit(seen, &nseen, p, stack[nstack].open & ~found);
+		unsigned int itn = it0;
+
+		it0 = 0;
+
+		while (open) {
+			const u16 *ia = p, *tgt = NULL;
+			unsigned int rn = 16, rel = 16;
+			bool cond = false, stop = false, count = true;
+			u16 a, b;
+
+			if (p < lo || p >= end)
+				goto fail;
+			a = *p;
+			cond = itn > 0;
+			if (itn)
+				itn--;
+			if (a >= 0xe800) {			/* 32-bit */
+				if (p + 1 >= end)
+					goto fail;
+				b = p[1];
+				p += 2;
+				if ((a & 0xfe00) == 0xe800) {	/* ldm/stm, ldrd/strd, ldrex, tbb */
+					if ((a & 0xfff0) == 0xe8d0 && (b & 0xffe0) == 0xf000)
+						stop = true;	/* tbb/tbh */
+					else if (!(a & 0x40) && (a & 0x10) && (b & 0x8000))
+						stop = true;	/* ldm {.., pc} */
+					else
+						rn = a & 0xf;
+				} else if ((a & 0xfe00) == 0xea00) {	/* data processing, shifted register */
+					unsigned int op = (a >> 5) & 0xf, rd = (b >> 8) & 0xf;
+
+					if (!(a & 0x10) && (b & 0x70f0) == 0 && (b & 0xf) == 9) {
+						if (op == 8)		/* add.w rX, rY, r9 */
+							rel = rd;
+						else if (op == 13 && rd == (a & 0xf))
+							rn = rd;	/* sub.w rX, rX, r9 */
+					}
+				} else if (a >= 0xf000 && a < 0xf800 && (b & 0x8000)) {
+					u32 s = (a >> 10) & 1, j1 = (b >> 13) & 1, j2 = (b >> 11) & 1;
+
+					if (b & 0x4000) {
+						stop = true;		/* bl, blx */
+					} else if (b & 0x1000) {	/* b.w */
+						u32 i1 = !(j1 ^ s), i2 = !(j2 ^ s);
+
+						tgt = (const u16 *)((unsigned long)ia + 4 +
+							ofs_sext(s << 24 | i1 << 23 | i2 << 22 |
+								 (a & 0x3ff) << 12 | (b & 0x7ff) << 1, 25));
+					} else if (((a >> 6) & 0xf) < 14) {	/* b<c>.w */
+						tgt = (const u16 *)((unsigned long)ia + 4 +
+							ofs_sext(s << 20 | j2 << 19 | j1 << 18 |
+								 (a & 0x3f) << 12 | (b & 0x7ff) << 1, 21));
+						cond = true;
+					} else if (a == 0xf3af && b == 0x8000) {
+						count = false;		/* nop.w */
+					}
+				} else if ((a & 0xfe00) == 0xf800) {	/* single loads and stores */
+					if ((a & 0x10) && (b >> 12) == 15) {
+						if (((a >> 5) & 3) == 2)
+							stop = true;	/* ldr pc (pld, pli: nothing) */
+					} else {
+						rn = a & 0xf;
+					}
+				} else if ((a & 0xfbff) == 0xf20f || (a & 0xfbff) == 0xf2af) {
+					rel = (b >> 8) & 0xf;	/* adr.w: a text address */
+				}
+			} else {
+				p++;
+				if ((a & 0xf800) == 0xa000) {		/* adr: a text address */
+					rel = (a >> 8) & 7;
+				} else if (a >= 0x5000 && a < 0x9000) {	/* ldr/str register, immediate */
+					rn = (a >> 3) & 7;
+				} else if ((a & 0xf000) == 0xc000) {	/* ldm/stm */
+					rn = (a >> 8) & 7;
+				} else if ((a & 0xfc00) == 0x4400) {	/* high registers, bx, blx */
+					unsigned int op = (a >> 8) & 3, rd = (a & 7) | ((a >> 4) & 8);
+
+					if (op == 3 || (op != 1 && rd == 15))
+						stop = true;
+					else if (op == 0 && ((a >> 3) & 0xf) == 9)
+						rel = rd;		/* add rX, r9 */
+				} else if ((a & 0xf000) == 0xd000) {
+					if (((a >> 8) & 0xf) >= 14) {
+						stop = true;		/* udf, svc */
+					} else {			/* b<c> */
+						tgt = (const u16 *)((unsigned long)ia + 4 + ofs_sext((a & 0xff) << 1, 9));
+						cond = true;
+					}
+				} else if ((a & 0xf800) == 0xe000) {	/* b */
+					tgt = (const u16 *)((unsigned long)ia + 4 + ofs_sext((a & 0x7ff) << 1, 12));
+				} else if ((a & 0xf500) == 0xb100) {	/* cbz, cbnz */
+					tgt = (const u16 *)((unsigned long)ia + 4 + (((a >> 9) & 1) << 6 | ((a >> 3) & 0x1f) << 1));
+					cond = true;
+				} else if ((a & 0xff00) == 0xbd00 || (a & 0xff00) == 0xbe00) {
+					stop = true;			/* pop {.., pc}, bkpt */
+				} else if ((a & 0xff00) == 0xbf00) {
+					if (a & 0xf) {			/* it */
+						itn = 4 - __ffs(a & 0xf);
+						count = false;
+					} else if (a == 0xbf00) {
+						count = false;		/* nop */
+					}
+				}
+			}
+			if (count && --budget < 0)
+				goto fail;
+			if (rn < 16 && (open & BIT(rn)))
+				found |= BIT(rn);
+			if (rn < 16)
+				open &= ~BIT(rn);
+			if (rel < 16)
+				open &= ~BIT(rel);
+			open &= ~found;
+			if (stop)
+				break;
+			if (tgt) {
+				if (!cond) {
+					p = tgt;
+					open = ofs_visit(seen, &nseen, p, open);
+					continue;
+				}
+				if (nstack >= OFS_DEC_STACK)
+					goto fail;
+				stack[nstack].p = tgt;
+				stack[nstack++].open = open;
+			}
+		}
+	}
+	return found;
+fail:
+	st.ofs_decfails++;
+	return found;
+}
+
+/*
+ * Rebase registers saved relative to a block that has since moved by d:
+ * sp and r9 always, and the registers that hold absolute addresses if the
+ * task stopped where some do: the windows .offset_abs lists (an ldrex
+ * base, sp set from an offset), else what ofs_decode finds. Window
+ * addresses are link-time text addresses: pc less the text's displacement.
+ * A value inside the text block is the address of a constant there (adr)
+ * and stays.
+ */
+static void ofs_rebase(struct pt_regs *regs, struct mm_struct *mm, long d)
+{
+	struct atrans_text *t = mm->context.atrans->text;
+	u32 mask = 0;
+	unsigned int i;
+
+	regs->ARM_sp += d;
+	regs->ARM_r9 += d;
+	if (t && t->ofs && t->kva) {
+		const u32 *w = t->ofs_tab + t->ofs_nsites;
+		u32 pc = regs->ARM_pc - (t->kva - ATRANS_TEXT);
+		unsigned int lo = 0, hi = t->ofs_nwins;
+
+		/* the last window starting at or below pc (sorted, disjoint) */
+		while (lo < hi) {
+			unsigned int mid = (lo + hi) / 2;
+
+			if (w[mid * 3] <= pc)
+				lo = mid + 1;
+			else
+				hi = mid;
+		}
+		if (lo && pc < w[(lo - 1) * 3 + 1]) {
+			mask = w[(lo - 1) * 3 + 2];
+			st.ofs_winfixes++;
+		} else {
+			mask = ofs_decode(t, regs->ARM_pc, regs->ARM_cpsr);
+			if (mask)
+				st.ofs_decfixes++;
+		}
+	}
+	for (i = 0; i < 15; i++)
+		if (mask & BIT(i) && i != 9 && i != 13 && regs->uregs[i] - t->kva >= t->size)
+			regs->uregs[i] += d;
+	st.ofs_fixes++;
+}
+
+/* A task's saved registers onto its block's current base: they are
+ * relative to the base in their r9 (nothing in user mode writes r9). */
+static void ofs_fix_regs(struct pt_regs *regs, struct mm_struct *mm)
+{
+	unsigned long kva = mm->context.atrans_kva;
+	long d = (long)(kva - ATRANS_WINDOW) - (long)regs->ARM_r9;
+
+	if (kva && d)
+		ofs_rebase(regs, mm, d);
+}
+
+/*
+ * current (an offset process) after its block moved, grew, or came back
+ * from swap, or when the kernel is about to touch its block: the MPU
+ * regions, the thread pointer word, the user accessors' base and its
+ * registers. Takes care of interrupts itself.
+ */
+void ofs_load(struct mm_struct *mm)
+{
+	unsigned long flags, kva = mm->context.atrans_kva;
+
+	local_irq_save(flags);
+	rp2350_ofs_delta = kva ? kva - ATRANS_WINDOW : 0;
+	mpu_confine(mm);
+	if (kva) {
+		tp_store_at(kva, current_thread_info()->tp_value[0]);
+		ofs_fix_regs(current_pt_regs(), mm);
+	}
+	local_irq_restore(flags);
+}
+
+/* copy_thread (arch/arm/kernel/process.c, patched): a fork child has its
+ * parent's registers, relative to the parent's block */
+void rp2350_ofs_child(struct task_struct *p, struct pt_regs *regs)
+{
+	if (mm_ofs(p->mm))
+		ofs_fix_regs(regs, p->mm);
+}
+
+/* ...and clone's new stack, which arrives as an offset */
+unsigned long rp2350_ofs_user_sp(struct mm_struct *mm, unsigned long sp)
+{
+	if (mm_ofs(mm) && mm->context.atrans_kva && sp - ATRANS_WINDOW <= ATRANS_MAX)
+		return sp + mm->context.atrans_kva - ATRANS_WINDOW;
+	return sp;
+}
+
+/* setup_rt_frame (arch/arm/kernel/signal.c, patched): the frame is at the
+ * absolute sp; the siginfo and ucontext pointers the handler gets are
+ * offsets, as every pointer it holds */
+void rp2350_ofs_sigframe(struct pt_regs *regs)
+{
+	struct mm_struct *mm = current->mm;
+
+	if (!mm_ofs(mm) || !mm->context.atrans_kva)
+		return;
+	regs->ARM_r1 -= mm->context.atrans_kva - ATRANS_WINDOW;
+	regs->ARM_r2 -= mm->context.atrans_kva - ATRANS_WINDOW;
+}
+
+/* restore_sigframe: the registers saved in the frame are relative to the
+ * block as it was when the signal came; it may have moved since */
+void rp2350_ofs_sigreturn(struct pt_regs *regs)
+{
+	struct mm_struct *mm = current->mm;
+
+	if (mm_ofs(mm))
+		ofs_fix_regs(regs, mm);
 }
 
 /*
@@ -415,6 +819,12 @@ bool rp2350_atrans_access_ok(unsigned long addr, unsigned long size)
 	win = mm->context.atrans_size;
 	if (addr >= ATRANS_WINDOW + ATRANS_TPSIZE && size <= win &&
 	    addr - ATRANS_WINDOW <= win - size)
+		return true;
+	/* an offset process: its block's own addresses too, which the kernel
+	 * makes from its sp (the signal frame) */
+	if (mm->context.atrans->ofs && mm->context.atrans_kva &&
+	    addr >= mm->context.atrans_kva + ATRANS_TPSIZE && size <= win &&
+	    addr - mm->context.atrans_kva <= win - size)
 		return true;
 	/* the shared text and SRAM text, for reading: the write paths (put_user,
 	 * copy_to_user, clear_user, futex ops) refuse them, patched in
@@ -522,6 +932,10 @@ int rp2350_atrans_sp_ok(struct mm_struct *mm, unsigned long sp)
 		return 1;
 	if (mm == current->mm)
 		atrans_self_in(mm, ATRANS_SWIN_UACCESS);	/* clone: back from swap */
+	if (mm->context.atrans->ofs && mm->context.atrans_kva &&
+	    sp >= mm->context.atrans_kva + ATRANS_TPSIZE + 40 &&
+	    sp <= mm->context.atrans_kva + mm->context.atrans_size)
+		return 1;			/* an offset process's: absolute */
 	return sp >= ATRANS_WINDOW + ATRANS_TPSIZE + 40 &&
 	       sp <= ATRANS_WINDOW + mm->context.atrans_size;
 }
@@ -1016,7 +1430,7 @@ bool atrans_may_move(struct mm_struct *mm, struct atrans_text *t)
 	if (mm)
 		return mm != cur || test_thread_flag(TIF_ATRANS_ALLOC);
 	if (t)
-		return t->users && !READ_ONCE(t->evicting) &&
+		return t->users && !t->ofs && !READ_ONCE(t->evicting) &&
 		       (!cur || !cur->context.atrans || cur->context.atrans->text != t ||
 			test_thread_flag(TIF_ATRANS_ALLOC));
 	return false;			/* being filled */
@@ -1155,7 +1569,9 @@ bool atrans_block_move(struct mm_struct *mm, struct atrans_text *t, unsigned lon
 		self = cur && cur->context.atrans && cur->context.atrans->text == t;
 	}
 	local_irq_save(flags);
-	if (self || (mm && loaded == src) || (t && loaded_text == src))
+	/* an offset process's lines are under the kva, dirty or not, and
+	 * stay there across switches */
+	if (self || (mm && loaded == src) || (t && loaded_text == src) || mm_ofs(mm))
 		xip_flush_all();	/* its window lines to PSRAM */
 	if (mm && loaded == src)
 		atrans_map(0, 0);
@@ -1170,6 +1586,11 @@ bool atrans_block_move(struct mm_struct *mm, struct atrans_text *t, unsigned lon
 	psram_move(notrans(dst), notrans(src), size);
 	dsb(sy);
 	local_irq_save(flags);
+	if (mm_ofs(mm)) {
+		/* it runs at dst's kva: no stale line may hit there */
+		xip_flush_all();
+		st.ofs_moves++;
+	}
 	if (mm)
 		mm->context.atrans_kva = dst;
 	else
@@ -1181,7 +1602,11 @@ bool atrans_block_move(struct mm_struct *mm, struct atrans_text *t, unsigned lon
 	 * unloaded, and the swap-in loads them once the block is back
 	 * (ensure_loaded).
 	 */
-	if (self && cur->context.atrans_kva) {
+	if (self && mm_ofs(cur)) {
+		local_irq_restore(flags);
+		ofs_load(cur);		/* its registers, MPU, base */
+		local_irq_save(flags);
+	} else if (self && cur->context.atrans_kva) {
 		atrans_map(cur->context.atrans_kva, cur->context.atrans_size);
 		text_map(cur);
 		mpu_confine(cur);
@@ -1273,6 +1698,13 @@ static unsigned long copy_used(struct mm_struct *mm, unsigned long dst, unsigned
 	local_irq_restore(flags);
 	atrans_for_each_used(mm, sp, copy_range, &c);
 	dsb(sy);
+	if (mm_ofs(mm)) {
+		/* the copy is run at its kva: no stale line may hit there */
+		local_irq_save(flags);
+		xip_flush_all();
+		local_irq_restore(flags);
+		st.ofs_flushes++;
+	}
 	return c.n;
 }
 
@@ -1282,6 +1714,10 @@ void ensure_loaded(struct mm_struct *mm)
 {
 	unsigned long flags;
 
+	if (mm_ofs(mm)) {
+		ofs_load(mm);		/* no window: the kernel uses its kva */
+		return;
+	}
 	local_irq_save(flags);
 	if (loaded != mm->context.atrans_kva) {
 		xip_flush_all();
@@ -1357,6 +1793,20 @@ static int atrans_grow(struct mm_struct *mm, unsigned long need, unsigned long *
 	okva = mm->context.atrans_kva;		/* the pool may have moved it */
 	if (n) {
 in_place:
+		if (mm_ofs(mm)) {
+			/* no window: the new pages are zeroed through the kva
+			 * (win_zero), coherent with whatever lines are there */
+			set_block(mm, okva, size);
+			ofs_load(mm);
+			if (atrans_pool_has(okva)) {
+				/* the pool's new pages have no kva lines */
+				*clean = ATRANS_WINDOW + old;
+				atrans_pool_own(okva, mm, NULL);
+			}
+			st.live_bytes += size - old;
+			st.grows_inplace++;
+			return 0;
+		}
 		local_irq_save(flags);
 		/*
 		 * Pages from the page allocator may have stale lines under
@@ -1419,13 +1869,18 @@ in_place:
 	c0 = cycles();
 	/* nothing below sleeps: no other task can touch the window meanwhile;
 	 * copy_used() already flushed the window lines of the old block */
-	n = copy_used(mm, kva, current_pt_regs()->ARM_sp);
-	local_irq_save(flags);
-	atrans_map(kva, size);
-	set_block(mm, kva, size);
-	mpu_confine(mm);
-	tp_store(current_thread_info()->tp_value[0]);	/* not copied */
-	local_irq_restore(flags);
+	n = copy_used(mm, kva, user_wsp(mm, current_pt_regs()));
+	if (mm_ofs(mm)) {
+		set_block(mm, kva, size);
+		ofs_load(mm);		/* registers onto the new block */
+	} else {
+		local_irq_save(flags);
+		atrans_map(kva, size);
+		set_block(mm, kva, size);
+		mpu_confine(mm);
+		tp_store(current_thread_info()->tp_value[0]);	/* not copied */
+		local_irq_restore(flags);
+	}
 	if (atrans_pool_has(kva))
 		atrans_pool_own(kva, mm, NULL);
 	*clean = ATRANS_WINDOW + ATRANS_TPSIZE;		/* (tp_store's line) */
@@ -1453,7 +1908,7 @@ static unsigned long sp_top(struct mm_struct *mm)
 	struct task_struct *g, *t;
 
 	if (mm == current->mm && atomic_read(&mm->mm_users) == 1) {
-		unsigned long sp = current_pt_regs()->ARM_sp;
+		unsigned long sp = user_wsp(mm, current_pt_regs());
 
 		return sp > ATRANS_WINDOW && sp <= lim ? sp : 0;
 	}
@@ -1463,7 +1918,7 @@ static unsigned long sp_top(struct mm_struct *mm)
 
 		if (READ_ONCE(t->mm) != mm || !try_get_task_stack(t))
 			continue;
-		sp = task_pt_regs(t)->ARM_sp;
+		sp = user_wsp(mm, task_pt_regs(t));
 		put_task_stack(t);
 		if (sp > ATRANS_WINDOW && sp <= lim && sp > hi)
 			hi = sp;
@@ -1490,7 +1945,8 @@ static void atrans_maybe_shrink(struct mm_struct *mm)
 	ensure_loaded(mm);
 	local_irq_save(flags);
 	xip_flush_all();		/* no dirty lines may land in the freed tail */
-	atrans_map(kva, nsize);
+	if (!mm_ofs(mm))
+		atrans_map(kva, nsize);
 	set_block(mm, kva, nsize);
 	mpu_confine(mm);
 	local_irq_restore(flags);
@@ -1529,14 +1985,14 @@ static ssize_t text_read(struct file *file, void *b, unsigned long kva, unsigned
 /* a text block already loaded for this file, with one more user; NULL if
  * none. text_lock held. */
 static struct atrans_text *text_find(struct inode *inode, struct timespec64 *mtime,
-				     unsigned long size, unsigned long hot_end)
+				     unsigned long size, unsigned long hot_end, bool ofs)
 {
 	struct atrans_text *t;
 
 	list_for_each_entry(t, &texts, list) {
 		if (t->inode == inode && t->isize == i_size_read(inode) &&
 		    timespec64_equal(&t->mtime, mtime) && t->size == size &&
-		    t->hot_end == hot_end) {
+		    t->hot_end == hot_end && t->ofs == ofs) {
 			t->users++;
 			st.text_hits++;
 			return t;
@@ -1568,8 +2024,10 @@ static void text_maybe_evict(struct atrans_text *t);
  * and this copy is freed.
  */
 static struct atrans_text *text_get(struct linux_binprm *bprm, struct elf32_phdr *ph, int n,
-				    unsigned long tlo, unsigned long thi, unsigned long hhi)
+				    unsigned long tlo, unsigned long thi, unsigned long hhi,
+				    u32 **ofs_tab, unsigned int nsites, unsigned int nwins)
 {
+	bool ofs = *ofs_tab;
 	struct inode *inode = file_inode(bprm->file);
 	struct timespec64 mtime = inode_get_mtime(inode);
 	unsigned long size = PAGE_ALIGN(thi - ATRANS_TEXT), cur = 0, s;
@@ -1582,7 +2040,7 @@ static struct atrans_text *text_get(struct linux_binprm *bprm, struct elf32_phdr
 	if (hhi)
 		mutex_lock(&utext_mutex);
 	mutex_lock(&text_lock);
-	t = text_find(inode, &mtime, size, hhi);
+	t = text_find(inode, &mtime, size, hhi, ofs);
 	if (!t && hhi && utext) {
 		mutex_unlock(&text_lock);
 		mutex_unlock(&utext_mutex);
@@ -1682,11 +2140,21 @@ static struct atrans_text *text_get(struct linux_binprm *bprm, struct elf32_phdr
 	}
 	if (cur < size)
 		memset(notrans(t->kva) + cur, 0, size - cur);		/* the last page's end */
+	if (ofs) {
+		/* an offset program's text runs where it is: its text
+		 * addresses (literal-pool words) get the displacement once */
+		const u32 *site = *ofs_tab;
+		u32 d = t->kva - ATRANS_TEXT;
+
+		for (i = 0; i < nsites; i++)
+			if (site[i] >= tlo && site[i] + 4 <= thi && !(site[i] & 3))
+				*(u32 *)(notrans(t->kva) + (site[i] - ATRANS_TEXT)) += d;
+	}
 	dsb(sy);
 	if (hhi)
 		isb();			/* the SRAM text is fetched as written */
 	mutex_lock(&text_lock);
-	old = text_find(inode, &mtime, size, hhi);
+	old = text_find(inode, &mtime, size, hhi, ofs);
 	if (old) {
 		mutex_unlock(&text_lock);
 		block_free(t->kva, size);
@@ -1703,8 +2171,16 @@ static struct atrans_text *text_get(struct linux_binprm *bprm, struct elf32_phdr
 	t->inode = inode;
 	ihold(inode);
 	mutex_init(&t->load_mutex);
-	if (!hhi && t->nseg)
+	if (ofs) {
+		/* pinned: never moved (atrans_may_move) nor evicted (no file) */
+		t->ofs = true;
+		t->ofs_tab = *ofs_tab;
+		*ofs_tab = NULL;
+		t->ofs_nsites = nsites;
+		t->ofs_nwins = nwins;
+	} else if (!hhi && t->nseg) {
 		t->file = get_file(bprm->file);
+	}
 	t->isize = i_size_read(inode);
 	t->mtime = mtime;
 	t->users = 1;
@@ -1769,6 +2245,9 @@ static void text_put(struct atrans_text *t, bool out)
 			readl_relaxed(QMI_ATRANS7);
 			loaded_text = 0;
 		}
+		/* an offset text ran at its kva: no line of it may outlive it */
+		if (t->ofs)
+			xip_flush_all();
 		local_irq_restore(flags);
 		block_free(t->kva, t->size);
 		st.text_bytes -= t->size;
@@ -1777,6 +2256,7 @@ static void text_put(struct atrans_text *t, bool out)
 	if (t->file)
 		fput(t->file);
 	iput(t->inode);
+	kfree(t->ofs_tab);
 	kfree(t);
 }
 
@@ -2007,6 +2487,27 @@ static void win_zero(struct mm_struct *mm, unsigned long addr, unsigned long len
 
 	if (!len)
 		return;
+	if (mm_ofs(mm)) {
+		/*
+		 * No window: the edges through the kva (cached, coherent with
+		 * the process), the whole lines through the uncached alias once
+		 * whatever lines the kva has there are dropped. A memset through
+		 * the cache would fetch each line from PSRAM before writing it
+		 * back: three times the PSRAM traffic, and brk 3.6x slower.
+		 */
+		unsigned long d = mm->context.atrans_kva - ATRANS_WINDOW;
+
+		if (a >= b) {
+			memset((void *)(addr + d), 0, len);
+			return;
+		}
+		memset((void *)(addr + d), 0, a - addr);
+		memset((void *)(b + d), 0, end - b);
+		win_drop(a + d, min(b, max(a, clean)) + d);
+		memset(win_nc(mm, a), 0, b - a);
+		dsb(sy);
+		return;
+	}
 	ensure_loaded(mm);	/* (it is: the edges go through the window) */
 	if (a >= b) {
 		memset((void *)addr, 0, len);
@@ -2043,11 +2544,18 @@ static ssize_t win_read(struct mm_struct *mm, struct file *file, unsigned long a
 		r = kernel_read(file, b, min_t(unsigned long, len - done, PAGE_SIZE), &pos);
 		if (r <= 0)
 			break;
-		ensure_loaded(mm);
 		a = (addr + done) & ~(XIP_LINE - 1UL);
 		e = ALIGN(addr + done + r, XIP_LINE);
 		c = atomic_read(&mm->mm_users) == 1 ? clean : ATRANS_WEND;
-		win_drop(a, min(e, max(a, c)));
+		if (mm_ofs(mm)) {
+			/* no window: drop the kva's lines, as win_zero */
+			unsigned long d = mm->context.atrans_kva - ATRANS_WINDOW;
+
+			win_drop(a + d, min(e, max(a, c)) + d);
+		} else {
+			ensure_loaded(mm);
+			win_drop(a, min(e, max(a, c)));
+		}
 		memcpy(win_nc(mm, addr + done), b, r);
 		done += r;
 	}
@@ -2300,8 +2808,13 @@ unsigned long rp2350_atrans_mremap(unsigned long addr, unsigned long old_len,
 	if (to != first) {
 		unsigned long dst = ATRANS_WINDOW + ((unsigned long)to << PAGE_SHIFT);
 
-		/* through the window: its lines of either range stay right */
-		memmove((void *)dst, (void *)addr, old_len);
+		/* through the window: its lines of either range stay right
+		 * (an offset process's block: through its kva) */
+		if (mm_ofs(mm))
+			memmove((void *)(mm->context.atrans_kva + dst - ATRANS_WINDOW),
+				(void *)(mm->context.atrans_kva + addr - ATRANS_WINDOW), old_len);
+		else
+			memmove((void *)dst, (void *)addr, old_len);
 		bitmap_clear(a->map, first, on);
 		addr = dst;
 		clean = ATRANS_WEND;	/* the copy read lines of the old range */
@@ -2404,7 +2917,7 @@ int rp2350_atrans_dup(struct mm_struct *oldmm, struct mm_struct *mm)
 	mm->context.atrans = a;			/* exit_mmap frees it on failure */
 	used = used_top(oldmm);
 	{
-		unsigned long sp = current_pt_regs()->ARM_sp;
+		unsigned long sp = user_wsp(oldmm, current_pt_regs());
 
 		if (sp > used && sp <= ATRANS_WINDOW + oldmm->context.atrans_size)
 			used = PAGE_ALIGN(sp);
@@ -2423,7 +2936,7 @@ int rp2350_atrans_dup(struct mm_struct *oldmm, struct mm_struct *mm)
 	}
 	ensure_loaded(oldmm);
 	c0 = cycles();
-	n = copy_used(oldmm, kva, current_pt_regs()->ARM_sp);
+	n = copy_used(oldmm, kva, user_wsp(oldmm, current_pt_regs()));
 	atrans_alloc_end(prev);
 	mmap_write_unlock(oldmm);
 	set_block(mm, kva, size);
@@ -2450,6 +2963,9 @@ void rp2350_atrans_exit(struct mm_struct *mm)
 			 * evicted later would land in whoever gets it next */
 			xip_flush_all();
 			atrans_map(0, 0);
+		} else if (a && a->ofs) {
+			xip_flush_all();	/* its lines are under the kva */
+			st.ofs_flushes++;
 		}
 		local_irq_restore(flags);
 		block_free(kva, mm->context.atrans_size);
@@ -2509,8 +3025,10 @@ int rp2350_atrans_access(struct mm_struct *mm, unsigned long addr, void *buf, in
 		len = 0;
 	} else {
 		len = min_t(unsigned long, len, ATRANS_WINDOW + size - addr);
-		/* nothing below sleeps, so the window keeps showing what it shows */
-		p = kva == loaded ? (void *)addr : notrans(kva) + (addr - ATRANS_WINDOW);
+		/* nothing below sleeps, so the window keeps showing what it shows;
+		 * an offset process's block through its kva (its lines are there) */
+		p = mm_ofs(mm) ? (void *)(kva + addr - ATRANS_WINDOW) :
+		    kva == loaded ? (void *)addr : notrans(kva) + (addr - ATRANS_WINDOW);
 		if (write)
 			memcpy(p, buf, len);
 		else
@@ -2717,6 +3235,77 @@ static int atrans_tables(struct linux_binprm *bprm, struct mm_struct *mm,
 	return 0;
 }
 
+/*
+ * An offset program's table (offset-postlink.py), from the section of type
+ * SHT_OFFSET_REL: NULL if it has none, else the sites and windows
+ * (kmalloc'd), or an error pointer.
+ */
+static u32 *ofs_table(struct linux_binprm *bprm, struct elf32_hdr *eh, unsigned int *nsites,
+		      unsigned int *nwins)
+{
+	struct elf32_shdr sh;
+	u32 hdr[5], *tab;
+	size_t len;
+	loff_t pos;
+	int i;
+
+	if (!eh->e_shoff || eh->e_shentsize != sizeof(sh) || eh->e_shnum > 128)
+		return NULL;
+	for (i = 0; i < eh->e_shnum; i++) {
+		pos = eh->e_shoff + i * sizeof(sh);
+		if (kernel_read(bprm->file, &sh, sizeof(sh), &pos) != sizeof(sh))
+			return ERR_PTR(-EIO);
+		if (sh.sh_type == SHT_OFFSET_REL)
+			break;
+	}
+	if (i == eh->e_shnum)
+		return NULL;
+	pos = sh.sh_offset;
+	if (sh.sh_size < sizeof(hdr) || sh.sh_size > 1024 * 1024 ||
+	    kernel_read(bprm->file, hdr, sizeof(hdr), &pos) != sizeof(hdr) || hdr[0] != OFS_MAGIC ||
+	    hdr[1] > 256 * 1024 || hdr[4] > 64 * 1024 ||
+	    sizeof(hdr) + 4 * hdr[1] + 12 * hdr[4] != sh.sh_size)
+		return ERR_PTR(-ENOEXEC);
+	len = 4 * hdr[1] + 12 * hdr[4];
+	tab = kmalloc(len ?: 4, GFP_KERNEL);
+	if (!tab)
+		return ERR_PTR(-ENOMEM);
+	if (kernel_read(bprm->file, tab, len, &pos) != len) {
+		kfree(tab);
+		return ERR_PTR(-EIO);
+	}
+	*nsites = hdr[1];
+	*nwins = hdr[4];
+	return tab;
+}
+
+/*
+ * The new program is loaded (through the window, as an ATRANS one) and
+ * becomes an offset process: what the loader wrote goes to PSRAM and no
+ * line stays under its kva, the window is emptied for good, and it starts
+ * with pc in its relocated text, sp absolute and r9 its base.
+ */
+static void ofs_enter(struct mm_struct *mm)
+{
+	struct pt_regs *regs = current_pt_regs();
+	struct atrans_text *t = mm->context.atrans->text;
+	unsigned long flags, kva = mm->context.atrans_kva;
+
+	local_irq_save(flags);
+	xip_flush_all();
+	atrans_map(0, 0);
+	writel_relaxed(0, QMI_ATRANS7);
+	readl_relaxed(QMI_ATRANS7);
+	loaded_text = 0;
+	mm->context.atrans->ofs = true;
+	local_irq_restore(flags);
+	regs->ARM_pc += t->kva - ATRANS_TEXT;
+	regs->ARM_r9 = kva - ATRANS_WINDOW;
+	regs->ARM_sp += kva - ATRANS_WINDOW;
+	ofs_load(mm);
+	st.ofs_execs++;
+}
+
 static int load_atrans_binary(struct linux_binprm *bprm)
 {
 	struct elf32_hdr *eh = (struct elf32_hdr *)bprm->buf;
@@ -2727,7 +3316,8 @@ static int load_atrans_binary(struct linux_binprm *bprm)
 	struct atrans_text *t;
 	struct mm_struct *mm;
 	loff_t pos;
-	unsigned int prev;
+	unsigned int prev, nsites = 0, nwins = 0;
+	u32 *ofs_tab = NULL;
 	int i, ret;
 
 	if (memcmp(eh->e_ident, ELFMAG, SELFMAG) || eh->e_ident[EI_CLASS] != ELFCLASS32 ||
@@ -2804,6 +3394,17 @@ static int load_atrans_binary(struct linux_binprm *bprm)
 	}
 	size = min(PAGE_ALIGN(hi) - ATRANS_WINDOW + ATRANS_HEAP0, ATRANS_MAX);
 
+	/* an offset program, run as one (ofs_mode; not with SRAM text, and
+	 * only where every block has a kernel address: no high pool) */
+	if (ofs_mode && thi && !hhi && !atrans_pool_high_size()) {
+		ofs_tab = ofs_table(bprm, eh, &nsites, &nwins);
+		if (IS_ERR(ofs_tab)) {
+			ret = PTR_ERR(ofs_tab);
+			ofs_tab = NULL;
+			goto out;
+		}
+	}
+
 	ret = -ENOMEM;
 	a = kzalloc(sizeof(*a), GFP_KERNEL);
 	if (!a)
@@ -2812,7 +3413,7 @@ static int load_atrans_binary(struct linux_binprm *bprm)
 	bprm->mm->context.atrans = a;		/* freed with bprm->mm on failure */
 	prev = atrans_alloc_begin(false);
 	if (thi) {
-		t = text_get(bprm, ph, eh->e_phnum, tlo, thi, hhi);
+		t = text_get(bprm, ph, eh->e_phnum, tlo, thi, hhi, &ofs_tab, nsites, nwins);
 		if (IS_ERR(t)) {
 			atrans_alloc_end(prev);
 			ret = PTR_ERR(t);
@@ -2859,6 +3460,19 @@ static int load_atrans_binary(struct linux_binprm *bprm)
 		mm->start_code = tlo;
 		mm->end_code = thi;
 	}
+	if (thi && mm->context.atrans->text->ofs) {
+		/* text addresses in the data (function pointer tables), through
+		 * the window: the displacement of this text */
+		struct atrans_text *ot = mm->context.atrans->text;
+		u32 d = ot->kva - ATRANS_TEXT;
+
+		for (i = 0; i < ot->ofs_nsites; i++) {
+			u32 site = ot->ofs_tab[i];
+
+			if (site >= lo && site + 4 <= hi && !(site & 3))
+				*(u32 *)site += d;
+		}
+	}
 	/* Text and data are in their blocks now: drop the clean page cache the
 	 * reads left (as POSIX_FADV_DONTNEED would). Those pages would sit
 	 * scattered in free memory, splitting the runs the next block needs. */
@@ -2877,8 +3491,11 @@ static int load_atrans_binary(struct linux_binprm *bprm)
 	st.execs++;
 	finalize_exec(bprm);
 	start_thread(current_pt_regs(), (eh->e_entry | 1), mm->start_stack);	/* Thumb */
+	if (thi && mm->context.atrans->text->ofs)
+		ofs_enter(mm);
 	ret = 0;
 out:
+	kfree(ofs_tab);		/* (the text keeps the one it was loaded with) */
 	kfree(ph);
 	return ret;
 }
@@ -2914,15 +3531,18 @@ static int atrans_show(struct seq_file *m, void *v)
 	seq_printf(m, "texts %lu (%lu KiB in), loads %lu, shared hits %lu, evicted %lu, read in again %lu\n",
 		   st.texts, st.text_bytes >> 10, st.text_loads, st.text_hits, st.text_evicts,
 		   st.text_reloads);
+	seq_printf(m, "offset: mode %d, execs %lu, switches %lu, register fixes %lu (in windows %lu, decoded %lu, walks cut short %lu), moves %lu, copy flushes %lu\n",
+		   ofs_mode, st.ofs_execs, st.ofs_switches, st.ofs_fixes, st.ofs_winfixes, st.ofs_decfixes, st.ofs_decfails,
+		   st.ofs_moves, st.ofs_flushes);
 	atrans_pool_show(m);
 	mutex_lock(&text_lock);
 	{
 		struct atrans_text *t;
 
 		list_for_each_entry(t, &texts, list)
-			seq_printf(m, "  text inode %lu: block %08lx %5lu KiB, %d users, %d out\n",
+			seq_printf(m, "  text inode %lu: block %08lx %5lu KiB, %d users, %d out%s\n",
 				   t->inode->i_ino, t->kva ? t->kva - CONFIG_DRAM_BASE : 0,
-				   t->size >> 10, t->users, t->out);
+				   t->size >> 10, t->users, t->out, t->ofs ? ", offset" : "");
 	}
 	mutex_unlock(&text_lock);
 	seq_puts(m, "  pid comm             block     KiB   brk        stack_top  text KiB\n");
@@ -2931,11 +3551,11 @@ static int atrans_show(struct seq_file *m, void *v)
 		struct mm_struct *mm = p->mm;
 
 		if (mm && mm->context.atrans_kva)
-			seq_printf(m, "%5d %-16s %08lx %5lu   %08lx   %08lx   %5lu\n", task_pid_nr(p),
+			seq_printf(m, "%5d %-16s %08lx %5lu   %08lx   %08lx   %5lu%s\n", task_pid_nr(p),
 				   p->comm, mm->context.atrans_kva - CONFIG_DRAM_BASE,
 				   mm->context.atrans_size >> 10, mm->brk,
 				   mm->context.atrans ? mm->context.atrans->stack_top : 0,
-				   mm_tsize(mm) >> 10);
+				   mm_tsize(mm) >> 10, mm_ofs(mm) ? " ofs" : "");
 	}
 	rcu_read_unlock();
 	return 0;

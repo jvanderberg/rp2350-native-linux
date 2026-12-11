@@ -41,6 +41,12 @@ unsigned long rp2350_atrans_free_pages(void);	/* free space in the ATRANS pools 
 unsigned long rp2350_atrans_total_pages(void);	/* the high pool: RAM past the kernel's */
 void rp2350_atrans_statm(struct mm_struct *mm, unsigned long *text, unsigned long *data);
 void arch_report_meminfo(struct seq_file *m);
+struct task_struct;
+/* offset processes (docs/offset-processes.md) */
+void rp2350_ofs_child(struct task_struct *p, struct pt_regs *regs);	/* copy_thread */
+unsigned long rp2350_ofs_user_sp(struct mm_struct *mm, unsigned long sp);	/* clone's stack */
+void rp2350_ofs_sigframe(struct pt_regs *regs);	/* setup_rt_frame: r1, r2 as offsets */
+void rp2350_ofs_sigreturn(struct pt_regs *regs);	/* restore_sigframe: rebase */
 #endif
 
 #ifdef CONFIG_RP2350_ATRANS_SWAP

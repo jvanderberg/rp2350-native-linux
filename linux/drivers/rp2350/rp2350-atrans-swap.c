@@ -1175,7 +1175,7 @@ static bool mm_idle(struct mm_struct *mm, unsigned int *ntasks, unsigned long *s
 		}
 		last = max(last, t->se.exec_start);
 		{
-			unsigned long tsp = task_pt_regs(t)->ARM_sp;
+			unsigned long tsp = user_wsp(mm, task_pt_regs(t));
 
 			if (tsp > ATRANS_WINDOW && tsp <= ATRANS_WINDOW + mm->context.atrans_size &&
 			    tsp > *sp)
@@ -2030,7 +2030,13 @@ void rp2350_atrans_swap_resume(void)
 	 * kswapd say) or unloaded it, the task would come back to an empty
 	 * or stale window: a HardFault on its way to user mode.
 	 */
-	if (mm->context.atrans_kva && READ_ONCE(loaded) != mm->context.atrans_kva) {
+	if (mm_ofs(mm)) {
+		/* an offset process has no window: the user accessors' base
+		 * and its MPU regions, if its block moved meanwhile */
+		if (mm->context.atrans_kva &&
+		    rp2350_ofs_delta != mm->context.atrans_kva - ATRANS_WINDOW)
+			ofs_load(mm);
+	} else if (mm->context.atrans_kva && READ_ONCE(loaded) != mm->context.atrans_kva) {
 		st.reloads++;
 		pr_info_ratelimited("rp2350-atrans-swap: %s[%d]: window reloaded (%#lx, was %#lx)\n",
 				    current->comm, task_pid_nr(current), mm->context.atrans_kva, loaded);

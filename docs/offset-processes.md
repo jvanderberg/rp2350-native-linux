@@ -1,6 +1,7 @@
 # Offset processes: a plan
 
-**Status: a plan. Nothing here is built yet.**
+**Status: a plan, prototyped on branch `proto/offset-processes`. What the
+prototype does and what it measured: [offset-processes-results.md](offset-processes-results.md).**
 
 An offset process is an ATRANS process ([atrans.md](atrans.md)) without
 ATRANS. Its programs are compiled so that no data address is ever stored

@@ -118,6 +118,16 @@ struct atrans_text {
 	struct file *file;		/* held, to read it in again */
 	unsigned int nseg;		/* its segments: block offset, file offset, bytes */
 	struct { unsigned long off, len; loff_t pos; } seg[8];
+	/*
+	 * An offset program's text (docs/offset-processes.md), relocated by
+	 * kva - ATRANS_TEXT for offset processes: pinned (never moved or
+	 * evicted), and run in place rather than through ATRANS7. Its table
+	 * (offset-postlink.py): the sites that hold text addresses (the data
+	 * ones are relocated at each exec), and the absolute windows.
+	 */
+	bool ofs;
+	u32 *ofs_tab;			/* kmalloc'd: sites, then (start, end, mask) */
+	unsigned int ofs_nsites, ofs_nwins;
 };
 
 /* a device range an ATRANS process mapped (rp2350-atrans-dev.c) */
@@ -139,7 +149,32 @@ struct rp2350_atrans_mm {
 	unsigned long zneed;	/* ...the image it would need then, ULONG_MAX: won't shrink */
 	unsigned long map[BITS_TO_LONGS(ATRANS_PAGES)];	/* mmapped pages */
 	struct rp2350_atrans_dev dev[ATRANS_NDEV];	/* device mappings */
+	bool ofs;		/* an offset process: r9 = block - ATRANS_WINDOW, no window */
 };
+
+/*
+ * Offset processes (docs/offset-processes.md). Their pointers are window
+ * addresses, as an ATRANS process's are, but they reach them as r9 + p,
+ * with r9 = kva - ATRANS_WINDOW: the window is never mapped for them, the
+ * kernel reaches their block through its kva (cached, so coherent with
+ * them), and a switch to one flushes nothing. sp is absolute. A move
+ * (compaction, growth, swap-in) rebases sp, r9 and the registers an
+ * absolute window holds (ofs_fix_regs), lazily: a task's saved r9 says
+ * which base its registers are relative to.
+ */
+#define SHT_OFFSET_REL	0x6F465301
+#define OFS_MAGIC	0x3253464fU	/* "OFS2" */
+
+static inline bool mm_ofs(struct mm_struct *mm)
+{
+	return mm && mm->context.atrans && mm->context.atrans->ofs;
+}
+
+/* a user sp as a window address (an offset process's is absolute) */
+static inline unsigned long user_wsp(struct mm_struct *mm, struct pt_regs *regs)
+{
+	return mm_ofs(mm) ? regs->ARM_sp - regs->ARM_r9 : regs->ARM_sp;
+}
 
 /* rp2350-atrans-dev.c: device mappings (MPU regions 5-7) */
 struct seq_file;
@@ -183,6 +218,8 @@ void atrans_map(unsigned long kva, unsigned long size);	/* ATRANS4 (after a flus
 void text_map(struct mm_struct *mm);		/* ATRANS7 (after a flush) */
 void mpu_confine(struct mm_struct *mm);		/* MPU regions for mm, NULL: off */
 void tp_store(unsigned long tp);		/* the thread pointer word */
+void ofs_load(struct mm_struct *mm);		/* current, offset: MPU, tp, delta, registers */
+extern unsigned long rp2350_ofs_delta;	/* current's kva - ATRANS_WINDOW, offset only */
 /* mm (current) into the windows: flush, ATRANS4/7, MPU, thread pointer.
  * Takes care of interrupts itself; a no-op if its block is loaded. */
 void ensure_loaded(struct mm_struct *mm);
@@ -204,6 +241,7 @@ unsigned long atrans_pool_lend(unsigned long pages);	/* pages given to the page 
 unsigned long atrans_pool_free_bytes(void);		/* free space in the pool */
 unsigned long atrans_pool_size(void);			/* bytes, both pools, 0: no pool */
 unsigned long atrans_pool_high_size(void);		/* bytes in the high pool */
+int atrans_pool_shake(bool high);	/* testing: move every process block */
 bool atrans_may_move(struct mm_struct *mm, struct atrans_text *t);
 bool atrans_block_move(struct mm_struct *mm, struct atrans_text *t, unsigned long src,
 		       unsigned long dst, unsigned long size);	/* false: can't now */

@@ -215,6 +215,68 @@ static void slide_down(struct pool *p, struct pool_ext *first, unsigned long dst
 
 static void compact_top(struct pool *p);
 
+/*
+ * Testing (offset processes, docs/offset-processes.md): move every movable
+ * process block of the pool in the kernel's RAM to another free gap that
+ * holds it, the best fit, so that processes are moved while they run.
+ * Returns how many moved.
+ */
+/* the top of the highest gap a block of size fits in */
+static unsigned long fit_high(struct pool *p, unsigned long size, struct pool_ext **after)
+{
+	unsigned long best = 0, s = p->base, d;
+	struct pool_ext *x, *prev = NULL;
+
+	list_for_each_entry(x, &p->exts, list) {
+		if (x->kva - s >= size) {
+			d = (x->kva - size) & PAGE_MASK;
+			if (d >= s) {
+				best = d;
+				*after = prev;
+			}
+		}
+		s = x->kva + x->size;
+		prev = x;
+	}
+	if (p->end - s >= size) {
+		d = (p->end - size) & PAGE_MASK;
+		if (d >= s) {
+			best = d;
+			*after = prev;
+		}
+	}
+	return best;
+}
+
+/* test hook (the shake parameter): move every process block, to the
+ * lowest gap it fits (high false) or the highest */
+int atrans_pool_shake(bool high)
+{
+	struct pool *p = &lo;
+	struct pool_ext *e, *n, *after;
+	unsigned long dst;
+	int moved = 0;
+	LIST_HEAD(done);
+
+	mutex_lock(&pool_mutex);
+	list_for_each_entry_safe_reverse(e, n, &p->exts, list) {
+		if (!e->mm || !movable(e))
+			continue;
+		after = NULL;
+		dst = high ? fit_high(p, e->size, &after) : fit(p, e->size, &after);
+		if (!dst || (!high && after == e))
+			continue;
+		if (!move_ext(e, dst))
+			continue;
+		/* keep the list sorted by address */
+		if (after != e)
+			list_move(&e->list, after ? &after->list : &p->exts);
+		moved++;
+	}
+	mutex_unlock(&pool_mutex);
+	return moved;
+}
+
 /* where the free space at the pool's top starts */
 static unsigned long top_start(struct pool *p)
 {

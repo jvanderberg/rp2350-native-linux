@@ -1,0 +1,68 @@
+#!/usr/bin/env python3
+"""gcc -B<dir>/ finds this as its assembler: every input goes through
+offset-rewrite.py first, then the real gas with -mimplicit-it=always.
+OFFSET_REAL_AS names the real one (default: the ATRANS toolchain's)."""
+import os
+import subprocess
+import sys
+import tempfile
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+REWRITE = os.path.join(HERE, "..", "offset-rewrite.py")
+REAL = os.environ.get("OFFSET_REAL_AS", "/work/atrans-br/host/bin/arm-atrans-linux-musleabi-as")
+TAKES = {"-o", "-I", "--defsym", "-MD", "--debug-prefix-map", "-K", "-L"}
+
+args = sys.argv[1:]
+inputs, i = [], 0
+while i < len(args):
+    a = args[i]
+    if a in TAKES:
+        i += 2
+        continue
+    if a == "-" or not a.startswith("-"):
+        inputs.append(i)
+    i += 1
+tmp = tempfile.mkdtemp(prefix="ofsas")
+srcs = []
+if not inputs:
+    p = os.path.join(tmp, "stdin.s")
+    with open(p, "wb") as f:
+        f.write(sys.stdin.buffer.read())
+    srcs.append((None, p))
+else:
+    for k in inputs:
+        if args[k] == "-":
+            p = os.path.join(tmp, "stdin.s")
+            with open(p, "wb") as f:
+                f.write(sys.stdin.buffer.read())
+            srcs.append((k, p))
+        else:
+            srcs.append((k, args[k]))
+
+
+def run(cbz):
+    new = list(args)
+    extra = []
+    for n, (k, p) in enumerate(srcs):
+        out = os.path.join(tmp, "r%d.s" % n)
+        cmd = [sys.executable, REWRITE, p, out] + (["--cbz"] if cbz else [])
+        r = subprocess.run(cmd)
+        if r.returncode:
+            sys.exit(1)
+        if k is None:
+            extra.append(out)
+        else:
+            new[k] = out
+    return subprocess.run([REAL, "-mimplicit-it=always"] + new + extra, capture_output=True, text=True)
+
+
+r = run(False)
+if r.returncode and "out of range" in r.stderr:
+    r = run(True)
+sys.stdout.write(r.stdout)
+sys.stderr.write(r.stderr)
+if os.environ.get("OFFSET_KEEP"):
+    print("offset-as: kept " + tmp, file=sys.stderr)
+else:
+    subprocess.run(["rm", "-rf", tmp])
+sys.exit(r.returncode)
