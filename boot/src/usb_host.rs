@@ -1,4 +1,5 @@
-//! The USB port as a host, for keyboards and mice (setup's "USB port: keyboards"):
+//! The USB port as a host, for keyboards, mice and joysticks or gamepads
+//! (setup's "USB port: keyboards"):
 //! the RP2350's USB controller in host mode under the `usbhost` crate, on
 //! core 1 while Linux runs. The port is then not the console: Linux's
 //! console is the HDMI display (fdt.rs), and what Linux still writes to
@@ -18,8 +19,8 @@
 //!   every millisecond (its SysTick), which is the keyboards' latency on
 //!   top of their own interval.
 //!
-//! The keys and the mice's reports go to Linux through the I/O area's
-//! keyboard ring (`io::KBD_*`, `BELL_KBD`).
+//! The keys, the mice's reports and the pads' go to Linux through the I/O
+//! area's keyboard ring (`io::KBD_*`, `BELL_KBD`).
 
 use core::future::Future;
 use core::pin::Pin;
@@ -27,6 +28,8 @@ use core::sync::atomic::{Ordering, fence};
 use core::task::{Context, Poll, Waker};
 
 use crate::io::{self, now_us, rd, wr};
+use usbhost::hid::{PAD_AXES, PadCaps, PadState};
+use usbhost::host::MAX_PADS;
 use usbhost::{Bus, Error, Keys, Setup, Speed, Target};
 
 const RESETS: usize = 0x4002_0000;
@@ -421,6 +424,24 @@ pub struct IoKeys {
     /// A mouse's motion not sent yet (the ring was busy): it is summed, so
     /// a mouse can't fill the ring and push keys out.
     held: Option<Held>,
+    /// Each pad: what Linux was told and what it is to be told. A pad's
+    /// state is absolute, so only its latest goes.
+    pads: [Option<PadOut>; MAX_PADS],
+    /// Bit n: device n has gone and Linux hasn't been told (the ring was
+    /// full). It goes before anything else: a gone left out would leave
+    /// its keys, or its pad's buttons, held in Linux.
+    gone: u32,
+}
+
+#[derive(Clone, Copy)]
+struct PadOut {
+    /// Its device number.
+    id: u8,
+    caps: PadCaps,
+    /// Linux has had its hello (since it last set `KBD_PADS`).
+    told: bool,
+    sent: PadState,
+    want: PadState,
 }
 
 #[derive(Clone, Copy)]
@@ -440,12 +461,105 @@ impl IoKeys {
         IoKeys {
             attached: 0,
             held: None,
+            pads: [None; MAX_PADS],
+            gone: 0,
+        }
+    }
+
+    /// Tells Linux of the devices gone while the ring was full, while
+    /// there's room: true once all are told.
+    fn flush_gone(&mut self) -> bool {
+        while self.gone != 0 {
+            if Self::room() == 0 {
+                return false;
+            }
+            let kbd = self.gone.trailing_zeros() as u8;
+            self.gone &= !(1 << kbd);
+            self.push(kbd, io::KBD_GONE, &[0; 8]);
+        }
+        true
+    }
+
+    /// Free slots in the ring.
+    fn room() -> u32 {
+        io::KBD_SLOTS.saturating_sub(rd(io::KBD_TAIL).wrapping_sub(rd(io::KBD_HEAD)))
+    }
+
+    /// Tells Linux what the pads have that it hasn't heard, while there's
+    /// room (as for a mouse, the last slot is for keys): the hello first,
+    /// then the axes and the rest, each if it changed. Until Linux takes
+    /// pads (`KBD_PADS`, set when its driver starts, which throws away
+    /// what was queued before), nothing, and each pad's hello waits.
+    fn flush_pads(&mut self) {
+        if !self.flush_gone() {
+            return;
+        }
+        if rd(io::KBD_PADS) == 0 {
+            for p in self.pads.iter_mut().flatten() {
+                p.told = false;
+                p.sent = PadState::default();
+            }
+            return;
+        }
+        for i in 0..MAX_PADS {
+            let Some(mut p) = self.pads[i] else { continue };
+            let id = p.id;
+            if !p.told {
+                if Self::room() < MOUSE_ROOM {
+                    return;
+                }
+                let c = &p.caps;
+                let mut b = [0u8; 12];
+                b[..PAD_AXES].copy_from_slice(&c.codes);
+                b[8] = c.nbuttons;
+                b[9] = u8::from(c.gamepad) | u8::from(c.hat) << 1;
+                b[10..12].copy_from_slice(&c.product.to_le_bytes());
+                self.push_slot(
+                    u32::from(id) | io::KBD_PAD_HELLO << 8 | u32::from(c.vendor) << 16,
+                    &b,
+                );
+                p.told = true;
+            }
+            if p.want.axes[..6] != p.sent.axes[..6] {
+                if Self::room() < MOUSE_ROOM {
+                    self.pads[i] = Some(p);
+                    return;
+                }
+                let mut b = [0u8; 12];
+                for (k, a) in p.want.axes[..6].iter().enumerate() {
+                    b[2 * k..2 * k + 2].copy_from_slice(&a.to_le_bytes());
+                }
+                self.push_slot(u32::from(id) | io::KBD_PAD_AXES << 8, &b);
+                p.sent.axes[..6].copy_from_slice(&p.want.axes[..6]);
+            }
+            let (w, s) = (&p.want, &p.sent);
+            if w.buttons != s.buttons
+                || w.axes[6..] != s.axes[6..]
+                || (w.hat_x, w.hat_y) != (s.hat_x, s.hat_y)
+            {
+                if Self::room() < MOUSE_ROOM {
+                    self.pads[i] = Some(p);
+                    return;
+                }
+                let mut b = [0u8; 12];
+                b[..4].copy_from_slice(&w.buttons.to_le_bytes());
+                b[4..6].copy_from_slice(&w.axes[6].to_le_bytes());
+                b[6..8].copy_from_slice(&w.axes[7].to_le_bytes());
+                b[8] = w.hat_x as u8;
+                b[9] = w.hat_y as u8;
+                self.push_slot(u32::from(id) | io::KBD_PAD_KEYS << 8, &b);
+                p.sent = p.want;
+            }
+            self.pads[i] = Some(p);
         }
     }
 
     /// Sends the held motion while there's room: in pieces a byte can
     /// carry; what doesn't fit waits for the next call.
     fn flush(&mut self) {
+        if !self.flush_gone() {
+            return;
+        }
         while let Some(mut h) = self.held {
             if io::KBD_SLOTS.saturating_sub(rd(io::KBD_TAIL).wrapping_sub(rd(io::KBD_HEAD)))
                 < MOUSE_ROOM
@@ -473,6 +587,13 @@ impl IoKeys {
     }
 
     fn push(&mut self, kbd: u8, kind: u32, report: &[u8; 8]) {
+        let mut b = [0u8; 12];
+        b[..8].copy_from_slice(report);
+        self.push_slot(u32::from(kbd) | kind << 8, &b);
+    }
+
+    /// An event: the slot's first word, then its 12 bytes.
+    fn push_slot(&mut self, w0: u32, b: &[u8; 12]) {
         let tail = rd(io::KBD_TAIL);
         if tail.wrapping_sub(rd(io::KBD_HEAD)) >= io::KBD_SLOTS {
             wr(io::KBD_DROPS, rd(io::KBD_DROPS).wrapping_add(1));
@@ -480,15 +601,13 @@ impl IoKeys {
             return;
         }
         let slot = io::KBD_RING + (tail % io::KBD_SLOTS) as usize * io::KBD_SLOT;
-        wr(slot, u32::from(kbd) | kind << 8);
-        wr(
-            slot + 4,
-            u32::from_le_bytes([report[0], report[1], report[2], report[3]]),
-        );
-        wr(
-            slot + 8,
-            u32::from_le_bytes([report[4], report[5], report[6], report[7]]),
-        );
+        wr(slot, w0);
+        for (k, w) in b.chunks_exact(4).enumerate() {
+            wr(
+                slot + 4 + 4 * k,
+                u32::from_le_bytes([w[0], w[1], w[2], w[3]]),
+            );
+        }
         fence(Ordering::SeqCst);
         wr(io::KBD_TAIL, tail.wrapping_add(1));
         io::ring_other(io::BELL_KBD);
@@ -501,6 +620,9 @@ impl Keys for IoKeys {
             self.attached |= 1 << kbd;
             wr(io::KBD_ATTACHED, self.attached.count_ones());
         }
+        // a gone not told yet goes first (a keyboard now in its place
+        // would otherwise have its keys let go by it)
+        self.flush_gone();
         self.push(kbd, io::KBD_REPORT, report);
     }
     fn mouse(&mut self, id: u8, m: &usbhost::hid::Motion) {
@@ -528,16 +650,49 @@ impl Keys for IoKeys {
         h.wheel = h.wheel.saturating_add(m.wheel);
         self.flush();
     }
+    fn pad_hello(&mut self, id: u8, caps: &PadCaps) {
+        // its place (again, if it was here), or a free one (the host keeps
+        // no more pads than this)
+        let at = self
+            .pads
+            .iter()
+            .position(|p| p.is_some_and(|p| p.id == id))
+            .or_else(|| self.pads.iter().position(Option::is_none));
+        if let Some(at) = at {
+            self.pads[at] = Some(PadOut {
+                id,
+                caps: *caps,
+                told: false,
+                sent: PadState::default(),
+                want: PadState::default(),
+            });
+        }
+        self.flush_pads();
+    }
+    fn pad(&mut self, id: u8, s: &PadState) {
+        if let Some(p) = self.pads.iter_mut().flatten().find(|p| p.id == id) {
+            p.want = *s;
+        }
+        self.flush_pads();
+    }
     fn idle(&mut self) {
         self.flush();
+        self.flush_pads();
     }
     fn gone(&mut self, kbd: u8) {
         if self.held.is_some_and(|h| h.id == kbd) {
             self.held = None;
         }
+        for p in self.pads.iter_mut() {
+            if p.is_some_and(|p| p.id == kbd) {
+                *p = None;
+            }
+        }
         self.attached &= !(1 << kbd);
         wr(io::KBD_ATTACHED, self.attached.count_ones());
-        self.push(kbd, io::KBD_GONE, &[0; 8]);
+        // never dropped: kept until there's room (`flush_gone`)
+        self.gone |= 1 << kbd;
+        self.flush_gone();
     }
     fn leds(&mut self) -> u8 {
         rd(io::KBD_LEDS) as u8

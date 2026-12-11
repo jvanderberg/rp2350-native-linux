@@ -99,7 +99,7 @@ int     param_samplerate = 11025;       // higher samplerates result in "out of 
 int     param_joystickhat = -1;
 int     param_samplerate = 11025;       // higher samplerates result in "out of memory"
 #else
-int     param_joystickhat = -1;
+int     param_joystickhat = 0;          // the gamepad's D-pad (xwolf.c)
 int     param_samplerate = 44100;
 #endif
 
@@ -200,8 +200,10 @@ void ReadConfig(void)
 
         if (!MousePresent)
             mouseenabled = false;
-        if (!IN_JoyPresent())
-            joystickenabled = false;
+        // the joystick is a gamepad that may be plugged in at any time
+        // (xwolf.c), and one that isn't there reads as nothing held: on,
+        // whatever a config saved before there was one says
+        joystickenabled = IN_JoyPresent();
 
         if(mouseadjustment<0) mouseadjustment=0;
         else if(mouseadjustment>9) mouseadjustment=9;

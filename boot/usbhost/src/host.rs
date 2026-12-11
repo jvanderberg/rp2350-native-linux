@@ -1,4 +1,4 @@
-//! Enumeration, hubs, keyboards and mice (see the crate docs).
+//! Enumeration, hubs, keyboards, mice and pads (see the crate docs).
 //!
 //! Devices are enumerated one at a time, so only one is ever at address 0:
 //! the root port's, or a hub port's right after its reset. A device that
@@ -11,6 +11,9 @@ use crate::{Bus, Error, Speed, Target};
 
 /// Devices at once (hubs included).
 pub const MAX_DEVICES: usize = 8;
+/// Joysticks and gamepads at once (their layouts are big, and core 1's
+/// stack small).
+pub const MAX_PADS: usize = 4;
 /// How many times a request that timed out is sent again.
 const TRIES: usize = 3;
 /// Every this many passes of `serve` (each at least a millisecond apart)
@@ -41,6 +44,12 @@ pub trait Keys {
     /// A report from mouse `id`: its buttons, its motion right and down
     /// and its wheel (0 if the mouse doesn't report one).
     fn mouse(&mut self, id: u8, m: &hid::Motion);
+    /// Device `id` is a joystick or gamepad: what it has. Before any of
+    /// its `pad` reports.
+    fn pad_hello(&mut self, id: u8, caps: &hid::PadCaps);
+    /// A report from pad `id` (every one it sends: the same state again
+    /// is for the implementation to drop).
+    fn pad(&mut self, id: u8, s: &hid::PadState);
     /// Device `id` went away (its keys and buttons are all up now).
     fn gone(&mut self, id: u8);
     /// Called on every pass over the pipes (what was held back can go).
@@ -59,10 +68,12 @@ enum Kind {
     },
     /// A keyboard (`kbd`: its interface and the LEDs it shows), a mouse
     /// (`mouse`: its pipe, and its reports' layout in report protocol;
-    /// None: boot protocol), or both.
+    /// None: boot protocol), a joystick or gamepad (`pad`: its pipe; its
+    /// layout is `Host::pads`' for its slot), or several.
     Hid {
         kbd: Option<(u8, u8)>,
         mouse: Option<(u8, Option<hid::Mouse>)>,
+        pad: Option<u8>,
     },
     Other,
 }
@@ -79,6 +90,9 @@ struct Device {
 
 pub struct Host {
     devs: [Option<Device>; MAX_DEVICES],
+    /// Each pad's report layout, with its slot in `devs` (apart: it is
+    /// big, and `Device`s are copied about).
+    pads: [Option<(usize, hid::Pad)>; MAX_PADS],
     root: Speed,
     /// Passes of `serve` since the hub ports were last read.
     passes: u16,
@@ -94,6 +108,7 @@ impl Host {
     pub const fn new() -> Host {
         Host {
             devs: [None; MAX_DEVICES],
+            pads: [None; MAX_PADS],
             root: Speed::Full,
             passes: 0,
         }
@@ -114,6 +129,15 @@ impl Host {
             .iter()
             .flatten()
             .filter(|d| matches!(d.kind, Kind::Hid { mouse: Some(_), .. }))
+            .count()
+    }
+
+    /// Joysticks and gamepads attached now.
+    pub fn pads(&self) -> usize {
+        self.devs
+            .iter()
+            .flatten()
+            .filter(|d| matches!(d.kind, Kind::Hid { pad: Some(_), .. }))
             .count()
     }
 
@@ -196,6 +220,15 @@ impl Host {
             {
                 keys.mouse(kbd_id(i), &m);
             }
+            if let Kind::Hid {
+                pad: Some(pipe), ..
+            } = d.kind
+                && let Some((_, layout)) = self.pads.iter().flatten().find(|p| p.0 == i)
+                && let Some(n) = bus.pipe_take(pipe, &mut buf)
+                && let Some(s) = layout.read(&buf[..n])
+            {
+                keys.pad(kbd_id(i), &s);
+            }
             let Some(pipe) = d.pipe else { continue };
             let Some(n) = bus.pipe_take(pipe, &mut buf) else {
                 continue;
@@ -229,6 +262,7 @@ impl Host {
             if let Kind::Hid {
                 kbd: Some((iface, leds)),
                 mouse,
+                pad,
             } = d.kind
                 && leds != want
             {
@@ -239,6 +273,7 @@ impl Host {
                     Kind::Hid {
                         kbd: Some((iface, want)),
                         mouse,
+                        pad,
                     },
                 );
             }
@@ -297,6 +332,8 @@ impl Host {
         if n < 18 {
             return Err(Error::Protocol);
         }
+        // also a report descriptor's, as much as fits (what is cut off is
+        // lost, `hid::walk`: a pad's report is the first in most)
         let mut cfg = [0u8; 256];
         retry!(bus_in(
             bus,
@@ -320,7 +357,7 @@ impl Host {
         retry!(bus_out(bus, t, desc::set_configuration(value), &[]))?;
         match function {
             Function::Hub(ep) => self.hub_up(bus, slot, ep).await,
-            Function::Hid { kbd, mouse } => {
+            Function::Hid { kbd, mouse, others } => {
                 // A mouse stays in report protocol if its report descriptor
                 // says where its X and Y are (the wheel too, which many
                 // leave out of the boot report); else boot protocol. The
@@ -368,7 +405,60 @@ impl Host {
                 let mouse = mouse
                     .and_then(|m| self.open(bus, t, m.ep))
                     .map(|p| (p, layout));
-                self.set_kind(slot, Kind::Hid { kbd, mouse });
+                self.set_kind(
+                    slot,
+                    Kind::Hid {
+                        kbd,
+                        mouse,
+                        pad: None,
+                    },
+                );
+                // the first other interface whose report descriptor is a
+                // joystick's or gamepad's (no boot protocol, nothing to set)
+                for o in others.iter().flatten() {
+                    let Some(free) = self.pads.iter().position(Option::is_none) else {
+                        break;
+                    };
+                    let len = usize::from(o.report_len).min(cfg.len());
+                    if len == 0 {
+                        continue;
+                    }
+                    let Ok(n) = retry!(bus_in(
+                        bus,
+                        t,
+                        desc::report_descriptor(o.iface, len as u16),
+                        &mut cfg[..len]
+                    )) else {
+                        continue;
+                    };
+                    let Some(layout) = hid::parse_pad(&cfg[..n]) else {
+                        continue;
+                    };
+                    // a report longer than a packet comes in pieces, and
+                    // each is read as a report: not taken (no such pad
+                    // has been seen; low-speed ones send 8 bytes at most)
+                    if layout.len > o.ep.mps.min(64) {
+                        continue;
+                    }
+                    let Some(pipe) = self.open(bus, t, o.ep) else {
+                        break;
+                    };
+                    self.pads[free] = Some((slot, layout));
+                    let (vendor, product) = (
+                        u16::from_le_bytes([dd[8], dd[9]]),
+                        u16::from_le_bytes([dd[10], dd[11]]),
+                    );
+                    keys.pad_hello(kbd_id(slot), &layout.caps(vendor, product));
+                    self.set_kind(
+                        slot,
+                        Kind::Hid {
+                            kbd,
+                            mouse,
+                            pad: Some(pipe),
+                        },
+                    );
+                    break;
+                }
                 Ok(())
             }
             Function::None => Ok(()),
@@ -503,6 +593,7 @@ impl Host {
             self.devs.iter().flatten().any(|d| {
                 d.pipe == Some(p)
                     || matches!(d.kind, Kind::Hid { mouse: Some((m, _)), .. } if m == p)
+                    || matches!(d.kind, Kind::Hid { pad: Some(m), .. } if m == p)
             })
         };
         let pipe = (1..=bus.pipes()).find(|&p| !used(p))?;
@@ -548,8 +639,16 @@ impl Host {
             if let Some(p) = d.pipe {
                 bus.pipe_close(p);
             }
-            if let Kind::Hid { mouse, .. } = d.kind {
+            for p in self.pads.iter_mut() {
+                if p.is_some_and(|p| p.0 == j) {
+                    *p = None;
+                }
+            }
+            if let Kind::Hid { mouse, pad, .. } = d.kind {
                 if let Some((p, _)) = mouse {
+                    bus.pipe_close(p);
+                }
+                if let Some(p) = pad {
                     bus.pipe_close(p);
                 }
                 keys.gone(kbd_id(j));

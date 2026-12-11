@@ -177,20 +177,22 @@ int key_menu_screenshot = 0;
 // Joystick controls
 //
 
-int joybfire = 0;
-int joybstrafe = 1;
-int joybuse = 3;
-int joybspeed = 2;
+// Virtual buttons (i_joystick.c maps a pad's buttons to them): 0 is also
+// the menu's "forward", 1 its "back".
+int joybfire = 2;
+int joybstrafe = -1;
+int joybuse = 0;
+int joybspeed = 3;
 
 int joybstrafeleft = -1;
 int joybstraferight = -1;
 
 int joybjump = -1;
 
-int joybprevweapon = -1;
-int joybnextweapon = -1;
+int joybprevweapon = 4;
+int joybnextweapon = 5;
 
-int joybmenu = -1;
+int joybmenu = 6;
 
 // Control whether if a mouse button is double clicked, it acts like 
 // "use" has been pressed

@@ -57,8 +57,8 @@ at once. [Boards](docs/boot-and-io.md#boards)
 | External RAM | 8 MiB APS6404L PSRAM on QMI CS1, or a 16 MiB chip (the upper 8 MiB is for ATRANS processes only, [docs/memory.md](docs/memory.md#the-high-pool)). Chip select can be GP0, GP8, GP19 or GP47. |
 | Wi-Fi | CYW43439 (RM2) on PIO0. Defaults follow the Pico 2 W wiring, with WL_ON on GP23, data/IRQ on GP24, CS on GP25 and clock on GP29. |
 | microSD | SPI0 or SPI1. The default is SPI1 with MISO on GP8, CS on GP9, SCK on GP10 and MOSI on GP11. |
-| USB | Connection to a host for flashing, the serial console and USB Ethernet (CDC-ECM, active when Wi-Fi is off or unconfigured), or (optional) USB keyboards for the HDMI display |
-| HDMI (optional) | A DVI/HDMI connector on GP12–19, as on the DVI Sock: 256-colour terminal, framebuffer graphics, on-board X11 (`crystalx`), and USB keyboards/mice. [HDMI display and USB keyboards](docs/display.md) |
+| USB | Connection to a host for flashing, the serial console and USB Ethernet (CDC-ECM, active when Wi-Fi is off or unconfigured), or (optional) USB keyboards, mice and gamepads for the HDMI display |
+| HDMI (optional) | A DVI/HDMI connector on GP12–19, as on the DVI Sock: 256-colour terminal, framebuffer graphics, on-board X11 (`crystalx`), and USB keyboards, mice and gamepads. [HDMI display and USB keyboards](docs/display.md) |
 
 Core 1 owns the configured peripheral pins, PIO0 and the SD card’s SPI
 controller (or, for SD pins off the SPI order, a PIO0 state machine). The remaining pins are available to Linux. [Board setup and I/O](docs/boot-and-io.md)

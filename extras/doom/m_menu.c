@@ -1464,8 +1464,36 @@ boolean M_Responder (event_t* ev)
   
     ch = 0;
     key = -1;
-	
-    if (ev->type == ev_joystick && joywait < I_GetTime())
+
+    // The pad's state comes every tic: its buttons act once a press
+    // (data5; held, they would open the menu and close it again, or go
+    // through the menus several screens at a time); the D-pad and stick
+    // repeat.
+    if (ev->type == ev_joystick)
+    {
+        if (ev->data5 & 1)
+        {
+            // choose; "yes" when asked
+            key = messageToPrint && messageNeedsInput ? key_menu_confirm
+                                                      : key_menu_forward;
+        }
+        else if (ev->data5 & 2)
+        {
+            // back; "no" when asked
+            key = messageToPrint && messageNeedsInput ? key_menu_abort
+                                                      : key_menu_back;
+        }
+        else if (joybmenu >= 0 && (ev->data5 & (1 << joybmenu)) != 0)
+        {
+            key = key_menu_activate;
+        }
+        if (key != -1)
+        {
+            joywait = I_GetTime() + 5;
+        }
+    }
+
+    if (ev->type == ev_joystick && key == -1 && joywait < I_GetTime())
     {
 	if (ev->data3 < 0)
 	{
@@ -1488,22 +1516,6 @@ boolean M_Responder (event_t* ev)
 	    key = key_menu_right;
 	    joywait = I_GetTime() + 2;
 	}
-		
-	if (ev->data1&1)
-	{
-	    key = key_menu_forward;
-	    joywait = I_GetTime() + 5;
-	}
-	if (ev->data1&2)
-	{
-	    key = key_menu_back;
-	    joywait = I_GetTime() + 5;
-	}
-        if (joybmenu >= 0 && (ev->data1 & (1 << joybmenu)) != 0)
-        {
-            key = key_menu_activate;
-	    joywait = I_GetTime() + 5;
-        }
     }
     else
     {

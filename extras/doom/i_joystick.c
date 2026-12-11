@@ -12,232 +12,136 @@
 // GNU General Public License for more details.
 //
 // DESCRIPTION:
-//       SDL Joystick code.
+//       Joystick code: a USB gamepad on the board's USB port, through
+//       ../lib/pad.h (Linux's evdev), in place of SDL's.
 //
-
-#ifdef ORIGCODE
-#include "SDL.h"
-#include "SDL_joystick.h"
-#endif
+// The first pad there is is used, plugged in before Doom starts or while
+// it runs. Its buttons map to Doom's "virtual" buttons through
+// joystick_physical_button0-9 (default.cfg), which are numbered as pad.h's
+// PAD_* (a DirectInput gamepad's): see README.md for the defaults. The
+// axes joystick_x_axis (turning), joystick_y_axis (moving) and
+// joystick_strafe_axis are pad.h's PAD_LX, PAD_LY, PAD_RX or PAD_RY (-1:
+// none); on a pad with no right stick the left stick's X turns. The D-pad
+// turns and moves as well, and Select toggles the automap.
+//
 
 #include <stdlib.h>
 #include <stdio.h>
 #include <string.h>
 
+#include "../lib/pad.h"
+
 #include "doomtype.h"
+#include "doomstat.h"
 #include "d_event.h"
 #include "i_joystick.h"
 #include "i_system.h"
 
 #include "m_config.h"
+#include "m_controls.h"
 #include "m_misc.h"
 
 // When an axis is within the dead zone, it is set to zero.
-// This is 5% of the full range:
+// This is a third of the full range:
 
 #define DEAD_ZONE (32768 / 3)
 
-#ifdef ORIGCODE
-static SDL_Joystick *joystick = NULL;
-#endif
+static struct pad pad;
+static int pad_started;
+// a pad was there at the last update (its going sends a last, empty event)
+static int pad_was_there;
+// Select's last state, for the automap
+static int map_held;
+// the buttons held at the last event, for its data5 (those pressed since)
+static int last_buttons;
+// buttons held while the menu was up: not the game's until let go
+static int menu_buttons;
 
-// Configuration variables:
+// Standard default.cfg Joystick enable/disable (kept for the config file:
+// a pad is used whenever there is one)
 
-// Standard default.cfg Joystick enable/disable
+static int usejoystick = 1;
 
-static int usejoystick = 0;
+// Joystick to use (kept for the config file: the first pad is used)
 
-// Joystick to use, as an SDL joystick index:
+static int joystick_index = 0;
 
-static int joystick_index = -1;
+// Which joystick axis to use for turning, and whether to invert the
+// direction:
 
-// Which joystick axis to use for horizontal movement, and whether to
-// invert the direction:
-
-static int joystick_x_axis = 0;
+static int joystick_x_axis = PAD_RX;
 static int joystick_x_invert = 0;
 
-// Which joystick axis to use for vertical movement, and whether to
-// invert the direction:
+// Which joystick axis to use for moving, and whether to invert the
+// direction:
 
-static int joystick_y_axis = 1;
+static int joystick_y_axis = PAD_LY;
 static int joystick_y_invert = 0;
 
 // Which joystick axis to use for strafing?
 
-static int joystick_strafe_axis = -1;
+static int joystick_strafe_axis = PAD_LX;
 static int joystick_strafe_invert = 0;
 
-// Virtual to physical button joystick button mapping. By default this
-// is a straight mapping.
+// Virtual to physical button joystick button mapping: virtual 0 is Doom's
+// menu "forward" and use, 1 the menu's "back", 2 fire, 3 run, 4 and 5 the
+// previous and next weapon, 6 the menu, 7 the automap (Select), 8 fire too
+// (for pads without R2), 9 unused (m_controls.c's joyb* say which is what).
 static int joystick_physical_buttons[NUM_VIRTUAL_BUTTONS] = {
-    0, 1, 2, 3, 4, 5, 6, 7, 8, 9
+    PAD_FACE_DOWN, PAD_FACE_RIGHT, PAD_R2, PAD_L2, PAD_L1, PAD_R1,
+    PAD_START, PAD_SELECT, PAD_FACE_LEFT, PAD_FACE_UP
 };
+
+#define VBUTTON_AUTOMAP 7
+#define VBUTTON_FIRE2 8
 
 void I_ShutdownJoystick(void)
 {
-#ifdef ORIGCODE
-    if (joystick != NULL)
+    if (pad_started && pad_present(&pad))
     {
-        SDL_JoystickClose(joystick);
-        joystick = NULL;
-        SDL_QuitSubSystem(SDL_INIT_JOYSTICK);
+        close(pad.fd);
+        pad_init(&pad);
     }
-#endif
+    pad_started = 0;
 }
-
-#ifdef ORIGCODE
-static boolean IsValidAxis(int axis)
-{
-    int num_axes;
-
-    if (axis < 0)
-    {
-        return true;
-    }
-
-    if (IS_BUTTON_AXIS(axis))
-    {
-        return true;
-    }
-
-    if (IS_HAT_AXIS(axis))
-    {
-        return HAT_AXIS_HAT(axis) < SDL_JoystickNumHats(joystick);
-    }
-
-    num_axes = SDL_JoystickNumAxes(joystick);
-
-    return axis < num_axes;
-}
-#endif
 
 void I_InitJoystick(void)
 {
-#ifdef ORIGCODE
-    if (!usejoystick)
+    if (pad_started)
     {
         return;
     }
-
-    if (SDL_Init(SDL_INIT_JOYSTICK) < 0)
+    pad_init(&pad);
+    pad_started = 1;
+    if (pad_poll(&pad))
     {
-        return;
+        printf("I_InitJoystick: %s\n", pad.name);
     }
-
-    if (joystick_index < 0 || joystick_index >= SDL_NumJoysticks())
-    {
-        printf("I_InitJoystick: Invalid joystick ID: %i\n", joystick_index);
-        SDL_QuitSubSystem(SDL_INIT_JOYSTICK);
-        return;
-    }
-
-    // Open the joystick
-
-    joystick = SDL_JoystickOpen(joystick_index);
-
-    if (joystick == NULL)
-    {
-        printf("I_InitJoystick: Failed to open joystick #%i\n",
-               joystick_index);
-        SDL_QuitSubSystem(SDL_INIT_JOYSTICK);
-        return;
-    }
-
-    if (!IsValidAxis(joystick_x_axis)
-     || !IsValidAxis(joystick_y_axis)
-     || !IsValidAxis(joystick_strafe_axis))
-    {
-        printf("I_InitJoystick: Invalid joystick axis for joystick #%i "
-               "(run joystick setup again)\n",
-               joystick_index);
-
-        SDL_JoystickClose(joystick);
-        joystick = NULL;
-        SDL_QuitSubSystem(SDL_INIT_JOYSTICK);
-    }
-
-    SDL_JoystickEventState(SDL_ENABLE);
-
-    // Initialized okay!
-
-    printf("I_InitJoystick: %s\n", SDL_JoystickName(joystick_index));
-
     I_AtExit(I_ShutdownJoystick, true);
-#endif
 }
 
-#ifdef ORIGCODE
-static boolean IsAxisButton(int physbutton)
-{
-    if (IS_BUTTON_AXIS(joystick_x_axis))
-    {
-        if (physbutton == BUTTON_AXIS_NEG(joystick_x_axis)
-         || physbutton == BUTTON_AXIS_POS(joystick_x_axis))
-        {
-            return true;
-        }
-    }
-    if (IS_BUTTON_AXIS(joystick_y_axis))
-    {
-        if (physbutton == BUTTON_AXIS_NEG(joystick_y_axis)
-         || physbutton == BUTTON_AXIS_POS(joystick_y_axis))
-        {
-            return true;
-        }
-    }
-    if (IS_BUTTON_AXIS(joystick_strafe_axis))
-    {
-        if (physbutton == BUTTON_AXIS_NEG(joystick_strafe_axis)
-         || physbutton == BUTTON_AXIS_POS(joystick_strafe_axis))
-        {
-            return true;
-        }
-    }
-
-    return false;
-}
-
-// Get the state of the given virtual button.
-
-static int ReadButtonState(int vbutton)
-{
-    int physbutton;
-
-    // Map from virtual button to physical (SDL) button.
-    if (vbutton < NUM_VIRTUAL_BUTTONS)
-    {
-        physbutton = joystick_physical_buttons[vbutton];
-    }
-    else
-    {
-        physbutton = vbutton;
-    }
-
-    // Never read axis buttons as buttons.
-    if (IsAxisButton(physbutton))
-    {
-        return 0;
-    }
-
-    return SDL_JoystickGetButton(joystick, physbutton);
-}
-
-// Get a bitmask of all currently-pressed buttons
+// Get a bitmask of all currently-pressed virtual buttons
 
 static int GetButtonsState(void)
 {
+    uint32_t held = pad_buttons(&pad);
     int i;
-    int result;
+    int result = 0;
 
-    result = 0;
-
-    for (i = 0; i < 20; ++i)
+    for (i = 0; i < NUM_VIRTUAL_BUTTONS; ++i)
     {
-        if (ReadButtonState(i))
+        int physical = joystick_physical_buttons[i];
+
+        if (physical >= 0 && physical < 32 && (held >> physical & 1))
         {
             result |= 1 << i;
         }
+    }
+
+    // the second fire button
+    if ((result & 1 << VBUTTON_FIRE2) && joybfire >= 0)
+    {
+        result |= 1 << joybfire;
     }
 
     return result;
@@ -256,58 +160,11 @@ static int GetAxisState(int axis, int invert)
         return 0;
     }
 
-    // Is this a button axis, or a hat axis?
-    // If so, we need to handle it specially.
+    result = pad_axis(&pad, axis);
 
-    result = 0;
-
-    if (IS_BUTTON_AXIS(axis))
+    if (result < DEAD_ZONE && result > -DEAD_ZONE)
     {
-        if (SDL_JoystickGetButton(joystick, BUTTON_AXIS_NEG(axis)))
-        {
-            result -= 32767;
-        }
-        if (SDL_JoystickGetButton(joystick, BUTTON_AXIS_POS(axis)))
-        {
-            result += 32767;
-        }
-    }
-    else if (IS_HAT_AXIS(axis))
-    {
-        int direction = HAT_AXIS_DIRECTION(axis);
-        int hatval = SDL_JoystickGetHat(joystick, HAT_AXIS_HAT(axis));
-
-        if (direction == HAT_AXIS_HORIZONTAL)
-        {
-            if ((hatval & SDL_HAT_LEFT) != 0)
-            {
-                result -= 32767;
-            }
-            else if ((hatval & SDL_HAT_RIGHT) != 0)
-            {
-                result += 32767;
-            }
-        }
-        else if (direction == HAT_AXIS_VERTICAL)
-        {
-            if ((hatval & SDL_HAT_UP) != 0)
-            {
-                result -= 32767;
-            }
-            else if ((hatval & SDL_HAT_DOWN) != 0)
-            {
-                result += 32767;
-            }
-        }
-    }
-    else
-    {
-        result = SDL_JoystickGetAxis(joystick, axis);
-
-        if (result < DEAD_ZONE && result > -DEAD_ZONE)
-        {
-            result = 0;
-        }
+        result = 0;
     }
 
     if (invert)
@@ -317,23 +174,100 @@ static int GetAxisState(int axis, int invert)
 
     return result;
 }
-#endif
+
+static int Clamp(int v)
+{
+    return v < -32767 ? -32767 : v > 32767 ? 32767 : v;
+}
+
+// Select: the automap's key, pressed and let go
+
+static void Automap(int held)
+{
+    event_t ev;
+
+    if (held == map_held)
+    {
+        return;
+    }
+    map_held = held;
+    memset(&ev, 0, sizeof ev);
+    ev.type = held ? ev_keydown : ev_keyup;
+    ev.data1 = key_map_toggle;
+    D_PostEvent(&ev);
+}
+
 void I_UpdateJoystick(void)
 {
-#ifdef ORIGCODE
-    if (joystick != NULL)
+    event_t ev;
+    int x_axis = joystick_x_axis;
+    int strafe_axis = joystick_strafe_axis;
+    int buttons;
+
+    if (!pad_started)
     {
-        event_t ev;
-
-        ev.type = ev_joystick;
-        ev.data1 = GetButtonsState();
-        ev.data2 = GetAxisState(joystick_x_axis, joystick_x_invert);
-        ev.data3 = GetAxisState(joystick_y_axis, joystick_y_invert);
-        ev.data4 = GetAxisState(joystick_strafe_axis, joystick_strafe_invert);
-
-        D_PostEvent(&ev);
+        return;
     }
-#endif
+    if (!pad_poll(&pad))
+    {
+        if (pad_was_there)
+        {
+            // unplugged: nothing is held any more
+            pad_was_there = 0;
+            Automap(0);
+            last_buttons = 0;
+            menu_buttons = 0;
+            memset(&ev, 0, sizeof ev);
+            ev.type = ev_joystick;
+            D_PostEvent(&ev);
+        }
+        return;
+    }
+    pad_was_there = 1;
+
+    // no right stick: the left stick turns, as on a classic pad
+    if (!pad_has_right_stick(&pad)
+     && (x_axis == PAD_RX || x_axis == PAD_RY))
+    {
+        x_axis = PAD_LX;
+        if (strafe_axis == PAD_LX)
+        {
+            strafe_axis = -1;
+        }
+    }
+
+    buttons = GetButtonsState();
+    Automap((buttons >> VBUTTON_AUTOMAP) & 1);
+
+    // a button pressed in the menu and still held when it closes (A
+    // choosing Load Game, say) is the game's (use) only once pressed again
+    if (menuactive)
+    {
+        menu_buttons = buttons;
+    }
+    else
+    {
+        menu_buttons &= buttons;
+    }
+
+    memset(&ev, 0, sizeof ev);
+    ev.type = ev_joystick;
+    ev.data1 = buttons & ~menu_buttons;
+    ev.data5 = buttons & ~last_buttons;
+    last_buttons = buttons;
+    ev.data2 = GetAxisState(x_axis, joystick_x_invert);
+    ev.data3 = GetAxisState(joystick_y_axis, joystick_y_invert);
+    ev.data4 = GetAxisState(strafe_axis, joystick_strafe_invert);
+
+    // the D-pad turns and moves (on a pad without a hat the left stick is
+    // its D-pad, and is read above)
+    if (pad_has_hat(&pad))
+    {
+        ev.data2 = Clamp(ev.data2 + 32767 * pad_hat_x(&pad));
+        ev.data3 = Clamp(ev.data3 + 32767 * pad_hat_y(&pad));
+    }
+
+    D_PostEvent(&ev);
 }
 
 void I_BindJoystickVariables(void)
@@ -356,4 +290,3 @@ void I_BindJoystickVariables(void)
         M_BindVariable(name, &joystick_physical_buttons[i]);
     }
 }
-

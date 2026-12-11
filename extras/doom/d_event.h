@@ -63,8 +63,10 @@ typedef struct
     //    data2: X axis mouse movement (turn).
     //    data3: Y axis mouse movement (forward/backward).
     //    data4: Third axis mouse movement (strafe).
+    //    data5: Bitfield of buttons pressed since the last such event
+    //           (for the menus, which act once a press).
 
-    int data1, data2, data3, data4;
+    int data1, data2, data3, data4, data5;
 } event_t;
 
  

@@ -76,10 +76,11 @@ CONFIG_INOTIFY_USER=y
 CONFIG_SYSVIPC=y
 # The HDMI display and USB keyboards, both through core 1 (setup turns them
 # on; docs/display.md): a VT console (rp2350-glass.c) with the
-# compiled-in fonts it can use, and two input devices, the keyboards and
-# the mice (rp2350-kbd.c). evdev for the mice (glassterm reads them; the
-# VT's keyboard handler takes the keys). No other keyboard, mouse, serio or
-# HID drivers, no framebuffer.
+# compiled-in fonts it can use, and input devices for the keyboards, the
+# mice and each joystick or gamepad (rp2350-kbd.c). evdev for the mice
+# (glassterm reads them; the VT's keyboard handler takes the keys) and the
+# pads, joydev for the pads too (/dev/input/jsN, what games read). No other
+# keyboard, mouse, serio or HID drivers, no framebuffer.
 CONFIG_VT=y
 CONFIG_CONSOLE_TRANSLATIONS=y
 CONFIG_VT_CONSOLE=y
@@ -89,6 +90,7 @@ CONFIG_INPUT=y
 # CONFIG_INPUT_MOUSE is not set
 # CONFIG_INPUT_MOUSEDEV is not set
 CONFIG_INPUT_EVDEV=y
+CONFIG_INPUT_JOYDEV=y
 # CONFIG_SERIO is not set
 # CONFIG_HID_SUPPORT is not set
 CONFIG_RP2350_GLASS=y

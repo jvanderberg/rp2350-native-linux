@@ -486,6 +486,16 @@ US_ControlPanel (ScanCode scancode)
                 break;
 
             case -1:
+                if (ingame)
+                {
+                    // Esc, or a pad's Start or B, in the game's menu: back
+                    // to the game (Quit, in the menu, quits)
+                    WaitKeyUp ();
+                    StartGame = 1;
+                    VL_FadeOut (0, 255, 0, 0, 0, 10);
+                    break;
+                }
+                /* fall through */
             case quit:
                 CP_Quit (0);
                 break;
@@ -1982,6 +1992,21 @@ enum
 { FWRD, RIGHT, BKWD, LEFT };
 int moveorder[4] = { LEFT, RIGHT, FWRD, BKWD };
 
+// whether a pad's button that opens the menu in the game (Start) is held
+static boolean
+JoyBackHeld (void)
+{
+    int i, jb;
+
+    if (!joystickenabled)
+        return false;
+    jb = IN_JoyButtons ();
+    for (i = 0; i < 32; i++)
+        if (buttonjoy[i] == bt_esc && (jb >> i & 1))
+            return true;
+    return false;
+}
+
 void
 EnterCtrlData (int index, CustomCtrls * cust, void (*DrawRtn) (int), void (*PrintRtn) (int),
                int type)
@@ -2026,6 +2051,11 @@ EnterCtrlData (int index, CustomCtrls * cust, void (*DrawRtn) (int), void (*Prin
 
         SDL_Delay(5);
         ReadAnyControl (&ci);
+
+        // a pad's Start leaves the row (its other buttons, B among them,
+        // are what the mouse and joystick rows set)
+        if (JoyBackHeld ())
+            break;
 
         if (type == MOUSE || type == JOYSTICK)
             if (Keyboard[sc_Enter] || Keyboard[sc_Control] || Keyboard[sc_Alt])
@@ -3013,6 +3043,10 @@ HandleMenu (CP_iteminfo * item_i, CP_itemtype * items, void (*routine) (int w))
     timer = 8;
     exit = 0;
     lastBlinkTime = GetTimeCount ();
+    // what chose or left the last screen, let go first: a pad's buttons are
+    // read as held, not as pressed, and one still held would act here too
+    // (Start leaving a help page would ask to quit)
+    WaitKeyUp ();
     IN_ClearKeysDown ();
     IN_ClearTextInput ();
 
@@ -3450,6 +3484,10 @@ ReadAnyControl (ControlInfo * ci)
             ci->button1 = jb & 2;
             ci->button2 = jb & 4;
             ci->button3 = jb & 8;
+            // the button that opens the menu in the game (Start) goes back
+            // in it, and so from the main menu back to the game
+            if (JoyBackHeld ())
+                ci->button1 = true;
         }
     }
 }

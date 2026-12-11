@@ -753,7 +753,7 @@ boolean G_Responder (event_t* ev)
     { 
 	if (ev->type == ev_keydown ||  
 	    (ev->type == ev_mouse && ev->data1) || 
-	    (ev->type == ev_joystick && ev->data1) ) 
+	    (ev->type == ev_joystick && ev->data5) ) 
 	{ 
 	    M_StartControlPanel (); 
 	    return true; 
