@@ -427,6 +427,10 @@ pub struct IoKeys {
     /// Each pad: what Linux was told and what it is to be told. A pad's
     /// state is absolute, so only its latest goes.
     pads: [Option<PadOut>; MAX_PADS],
+    /// Bit n: device n has gone and Linux hasn't been told (the ring was
+    /// full). It goes before anything else: a gone left out would leave
+    /// its keys, or its pad's buttons, held in Linux.
+    gone: u32,
 }
 
 #[derive(Clone, Copy)]
@@ -458,7 +462,22 @@ impl IoKeys {
             attached: 0,
             held: None,
             pads: [None; MAX_PADS],
+            gone: 0,
         }
+    }
+
+    /// Tells Linux of the devices gone while the ring was full, while
+    /// there's room: true once all are told.
+    fn flush_gone(&mut self) -> bool {
+        while self.gone != 0 {
+            if Self::room() == 0 {
+                return false;
+            }
+            let kbd = self.gone.trailing_zeros() as u8;
+            self.gone &= !(1 << kbd);
+            self.push(kbd, io::KBD_GONE, &[0; 8]);
+        }
+        true
     }
 
     /// Free slots in the ring.
@@ -472,6 +491,9 @@ impl IoKeys {
     /// pads (`KBD_PADS`, set when its driver starts, which throws away
     /// what was queued before), nothing, and each pad's hello waits.
     fn flush_pads(&mut self) {
+        if !self.flush_gone() {
+            return;
+        }
         if rd(io::KBD_PADS) == 0 {
             for p in self.pads.iter_mut().flatten() {
                 p.told = false;
@@ -535,6 +557,9 @@ impl IoKeys {
     /// Sends the held motion while there's room: in pieces a byte can
     /// carry; what doesn't fit waits for the next call.
     fn flush(&mut self) {
+        if !self.flush_gone() {
+            return;
+        }
         while let Some(mut h) = self.held {
             if io::KBD_SLOTS.saturating_sub(rd(io::KBD_TAIL).wrapping_sub(rd(io::KBD_HEAD)))
                 < MOUSE_ROOM
@@ -595,6 +620,9 @@ impl Keys for IoKeys {
             self.attached |= 1 << kbd;
             wr(io::KBD_ATTACHED, self.attached.count_ones());
         }
+        // a gone not told yet goes first (a keyboard now in its place
+        // would otherwise have its keys let go by it)
+        self.flush_gone();
         self.push(kbd, io::KBD_REPORT, report);
     }
     fn mouse(&mut self, id: u8, m: &usbhost::hid::Motion) {
@@ -662,7 +690,9 @@ impl Keys for IoKeys {
         }
         self.attached &= !(1 << kbd);
         wr(io::KBD_ATTACHED, self.attached.count_ones());
-        self.push(kbd, io::KBD_GONE, &[0; 8]);
+        // never dropped: kept until there's room (`flush_gone`)
+        self.gone |= 1 << kbd;
+        self.flush_gone();
     }
     fn leds(&mut self) -> u8 {
         rd(io::KBD_LEDS) as u8

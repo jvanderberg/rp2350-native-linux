@@ -228,9 +228,13 @@ pub fn parse_config(c: &[u8]) -> Option<(u8, Function)> {
                     mps: u16::from_le_bytes([d[4], d[5]]) & 0x7ff,
                     interval: d[6],
                 };
-                let int_in = addr & 0x80 != 0 && attr & 3 == 3;
+                // an interface's first interrupt IN endpoint (a pad may
+                // list an OUT one, for rumble or its LEDs, before it)
+                if addr & 0x80 == 0 || attr & 3 != 3 {
+                    i += len;
+                    continue;
+                }
                 match cur {
-                    _ if !int_in => {}
                     Some((_, Some(0), _)) => return Some((value, Function::Hub(ep))),
                     Some((iface, Some(1), report_len)) if kbd.is_none() => {
                         kbd = Some(Iface {
@@ -435,6 +439,41 @@ pub mod tests {
         let mut c = KEYBOARD_CONFIG;
         c[9] = 200;
         assert_eq!(parse_config(&c), Some((1, Function::None)));
+    }
+
+    #[test]
+    fn out_endpoint_first() {
+        // a gamepad whose interface lists its interrupt OUT endpoint (for
+        // rumble) before its IN one
+        let c: [u8; 41] = [
+            9, 2, 41, 0, 1, 1, 0, 0x80, 50, //
+            9, 4, 0, 0, 2, 3, 0, 0, 0, //
+            9, 0x21, 0x11, 1, 0, 1, 0x22, 90, 0, //
+            7, 5, 0x02, 3, 32, 0, 4, //
+            7, 5, 0x81, 3, 32, 0, 4,
+        ];
+        assert_eq!(
+            parse_config(&c),
+            Some((
+                1,
+                Function::Hid {
+                    kbd: None,
+                    mouse: None,
+                    others: [
+                        Some(Iface {
+                            iface: 0,
+                            ep: IntIn {
+                                ep: 1,
+                                mps: 32,
+                                interval: 4
+                            },
+                            report_len: 90
+                        }),
+                        None
+                    ]
+                }
+            ))
+        );
     }
 
     #[test]

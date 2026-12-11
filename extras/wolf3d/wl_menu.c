@@ -1992,6 +1992,21 @@ enum
 { FWRD, RIGHT, BKWD, LEFT };
 int moveorder[4] = { LEFT, RIGHT, FWRD, BKWD };
 
+// whether a pad's button that opens the menu in the game (Start) is held
+static boolean
+JoyBackHeld (void)
+{
+    int i, jb;
+
+    if (!joystickenabled)
+        return false;
+    jb = IN_JoyButtons ();
+    for (i = 0; i < 32; i++)
+        if (buttonjoy[i] == bt_esc && (jb >> i & 1))
+            return true;
+    return false;
+}
+
 void
 EnterCtrlData (int index, CustomCtrls * cust, void (*DrawRtn) (int), void (*PrintRtn) (int),
                int type)
@@ -2036,6 +2051,11 @@ EnterCtrlData (int index, CustomCtrls * cust, void (*DrawRtn) (int), void (*Prin
 
         SDL_Delay(5);
         ReadAnyControl (&ci);
+
+        // a pad's Start leaves the row (its other buttons, B among them,
+        // are what the mouse and joystick rows set)
+        if (JoyBackHeld ())
+            break;
 
         if (type == MOUSE || type == JOYSTICK)
             if (Keyboard[sc_Enter] || Keyboard[sc_Control] || Keyboard[sc_Alt])
@@ -3460,17 +3480,14 @@ ReadAnyControl (ControlInfo * ci)
         jb = IN_JoyButtons ();
         if (jb)
         {
-            int i;
-
             ci->button0 = jb & 1;
             ci->button1 = jb & 2;
             ci->button2 = jb & 4;
             ci->button3 = jb & 8;
             // the button that opens the menu in the game (Start) goes back
             // in it, and so from the main menu back to the game
-            for (i = 0; i < 32; i++)
-                if (buttonjoy[i] == bt_esc && (jb >> i & 1))
-                    ci->button1 = true;
+            if (JoyBackHeld ())
+                ci->button1 = true;
         }
     }
 }

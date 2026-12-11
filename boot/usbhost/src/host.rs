@@ -434,6 +434,12 @@ impl Host {
                     let Some(layout) = hid::parse_pad(&cfg[..n]) else {
                         continue;
                     };
+                    // a report longer than a packet comes in pieces, and
+                    // each is read as a report: not taken (no such pad
+                    // has been seen; low-speed ones send 8 bytes at most)
+                    if layout.len > o.ep.mps.min(64) {
+                        continue;
+                    }
                     let Some(pipe) = self.open(bus, t, o.ep) else {
                         break;
                     };

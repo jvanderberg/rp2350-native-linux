@@ -26,9 +26,9 @@
  * Start and the sticks' clicks. Pads known to number their face buttons
  * otherwise are put in this order (pad_layouts_); PAD_LAYOUT in the
  * environment does it for any pad: a comma-separated list of the PAD_*
- * number of the pad's buttons 0, 1, 2... (as `padtest` shows them raw),
- * e.g. PAD_LAYOUT=3,2,1,0 for face buttons numbered top, right, bottom,
- * left. A pad whose L2 and R2 are only analog (axes that rest at their
+ * number of the pad's buttons 0, 1, 2... (PAD_DEBUG=1 shows these as "the
+ * pad's n"), e.g. PAD_LAYOUT=3,2,1,0 for face buttons numbered top, right,
+ * bottom, left. A pad whose L2 and R2 are only analog (axes that rest at their
  * minimum) has them as buttons too, pressed past half way.
  *
  * If the program reads too seldom, Linux's queue of the pad's events fills
@@ -40,14 +40,17 @@
  * the program was busy) still reads as held: it is let go only once a
  * pad_poll() has said it was held and PAD_MIN_HOLD_MS after its press, so
  * a program reading it now and then, or several times a frame, sees it.
+ * Pressed again before then, it reads as let go for one pad_poll() and
+ * then as pressed again, so a double tap is two presses.
  *
  * PAD_DEBUG=1 in the environment logs each button pressed and let go to
  * stderr, as the pad numbers it and as PAD_* does.
  *
  * Axes: the left stick is X and Y; the right stick is Z and Rz, or Rx and
  * Ry, whichever pair rests in the middle (the other pair, if any, is L2
- * and R2). The D-pad is the hat switch, or the left stick on pads with no
- * hat (pad_hat_x and pad_hat_y read it either way, as -1, 0 or 1).
+ * and R2, which count as pressed once they have been seen let go, at
+ * their minimum). The D-pad is the hat switch, or the left stick on pads
+ * with no hat (pad_hat_x and pad_hat_y read it either way, as -1, 0 or 1).
  */
 #ifndef RP2350_PAD_LIB_H
 #define RP2350_PAD_LIB_H
@@ -140,10 +143,14 @@ struct pad {
     uint32_t buttons;           /* bit n: button n held */
     uint32_t letgo;             /* bit n: button n let go, not yet shown as so */
     uint32_t told;              /* bit n: a pad_poll() has said button n was held */
+    uint32_t down;              /* bit n: button n held now (what the pad says) */
+    uint32_t again;             /* bit n: pressed again before its let-go was shown */
     long long since[32];        /* when pad_poll() saw button n pressed (ms) */
     int nbuttons;
     int rx, ry;                 /* the right stick's axes, -1: none */
     int l2, r2;                 /* L2's and R2's axes, -1: none */
+    int chosen;                 /* the stick and triggers are known (an axis moved) */
+    int triggers;               /* L2 and R2 seen let go: they count as pressed */
 };
 
 static inline void pad_init(struct pad *p)
@@ -190,6 +197,48 @@ static inline int pad_centred_(const struct pad *p, int x, int y)
            b < 16384;
 }
 
+/* axes `x` and `y` rest at their minimum (triggers let go) */
+static inline int pad_low_(const struct pad *p, int x, int y)
+{
+    return pad_has_(p, x) && pad_has_(p, y) && pad_abs_(p, x) < -16384 && pad_abs_(p, y) < -16384;
+}
+
+/* Which axes are the right stick and which are L2 and R2: the pair that
+ * rests in the middle is the stick, the other the triggers, which rest at
+ * their minimum. Linux has every axis in the middle until the pad's first
+ * report, so the choice is made again after each read until an axis has
+ * moved. The triggers count as pressed only once they have been seen let
+ * go: a pair that rests in the middle (a pad with two such pairs) would
+ * read as half pressed. */
+static inline void pad_axes_(struct pad *p, int moved)
+{
+    if (!p->chosen) {
+        p->chosen = moved;
+        p->rx = p->ry = p->l2 = p->r2 = -1;
+        if (pad_centred_(p, PAD_ABS_Z_, PAD_ABS_RZ_)) {
+            p->rx = PAD_ABS_Z_;
+            p->ry = PAD_ABS_RZ_;
+            if (pad_has_(p, PAD_ABS_RX_) && pad_has_(p, PAD_ABS_RY_)) {
+                p->l2 = PAD_ABS_RX_;
+                p->r2 = PAD_ABS_RY_;
+            }
+        } else if (pad_centred_(p, PAD_ABS_RX_, PAD_ABS_RY_)) {
+            p->rx = PAD_ABS_RX_;
+            p->ry = PAD_ABS_RY_;
+            if (pad_has_(p, PAD_ABS_Z_) && pad_has_(p, PAD_ABS_RZ_)) {
+                p->l2 = PAD_ABS_Z_;
+                p->r2 = PAD_ABS_RZ_;
+            }
+        }
+        if (pad_has_(p, PAD_ABS_BRAKE_) && pad_has_(p, PAD_ABS_GAS_)) {
+            p->l2 = PAD_ABS_BRAKE_;
+            p->r2 = PAD_ABS_GAS_;
+        }
+    }
+    if (!p->triggers)
+        p->triggers = p->l2 >= 0 && pad_low_(p, p->l2, p->r2);
+}
+
 /* reads what is held and where the axes are now (at the start, and when
  * Linux dropped events) */
 static inline void pad_sync_(struct pad *p)
@@ -209,6 +258,7 @@ static inline void pad_sync_(struct pad *p)
                 p->buttons |= 1u << p->map[k];
             }
         }
+        p->down = p->buttons;
     }
     for (i = 0; i < PAD_ABSES_; i++) {
         int info[6];
@@ -217,7 +267,9 @@ static inline void pad_sync_(struct pad *p)
             p->raw[i] = info[0];
     }
     p->letgo = 0;
+    p->again = 0;
     p->told = p->buttons;
+    pad_axes_(p, 0);
     if (p->debug)
         fprintf(stderr, "pad: synced, buttons %08x (the pad's %08x)\n", (unsigned)p->buttons,
                 (unsigned)p->raw_buttons);
@@ -292,27 +344,6 @@ static inline int pad_try_(struct pad *p, const char *name)
             env = *end == ',' ? end + 1 : end;
         }
     }
-    /* the right stick: the pair that rests in the middle; the other is
-     * the triggers */
-    if (pad_centred_(p, PAD_ABS_Z_, PAD_ABS_RZ_)) {
-        p->rx = PAD_ABS_Z_;
-        p->ry = PAD_ABS_RZ_;
-        if (pad_has_(p, PAD_ABS_RX_) && pad_has_(p, PAD_ABS_RY_)) {
-            p->l2 = PAD_ABS_RX_;
-            p->r2 = PAD_ABS_RY_;
-        }
-    } else if (pad_centred_(p, PAD_ABS_RX_, PAD_ABS_RY_)) {
-        p->rx = PAD_ABS_RX_;
-        p->ry = PAD_ABS_RY_;
-        if (pad_has_(p, PAD_ABS_Z_) && pad_has_(p, PAD_ABS_RZ_)) {
-            p->l2 = PAD_ABS_Z_;
-            p->r2 = PAD_ABS_RZ_;
-        }
-    }
-    if (pad_has_(p, PAD_ABS_BRAKE_) && pad_has_(p, PAD_ABS_GAS_)) {
-        p->l2 = PAD_ABS_BRAKE_;
-        p->r2 = PAD_ABS_GAS_;
-    }
     pad_sync_(p);
     return 1;
 }
@@ -354,7 +385,7 @@ static inline int pad_poll(struct pad *p)
     /* a struct input_event: its time (two longs), type, code, value */
     unsigned char b[2 * sizeof(long) + 8];
     ssize_t n;
-    int dropped = 0, i;
+    int dropped = 0, moved = 0, i;
     long long now = pad_ms_();
 
     if (p->fd < 0) {
@@ -364,6 +395,17 @@ static inline int pad_poll(struct pad *p)
             return 0;
         }
     }
+    /* pressed again before the let-go was shown: shown now, the let-go
+     * having been */
+    for (i = 0; i < 32; i++)
+        if (p->again >> i & 1 && !(p->buttons >> i & 1)) {
+            p->again &= ~(1u << i);
+            p->buttons |= 1u << i;
+            p->told &= ~(1u << i);
+            p->since[i] = now;
+            if (!(p->down >> i & 1))
+                p->letgo |= 1u << i;
+        }
     while ((n = read(p->fd, b, sizeof b)) == (ssize_t)sizeof b) {
         uint16_t type, code;
         int32_t value;
@@ -379,11 +421,18 @@ static inline int pad_poll(struct pad *p)
 
                 p->raw_buttons = value ? p->raw_buttons | 1u << k : p->raw_buttons & ~(1u << k);
                 if (value) {
-                    p->buttons |= 1u << m;
-                    p->letgo &= ~(1u << m);
-                    p->told &= ~(1u << m);
-                    p->since[m] = now;
+                    p->down |= 1u << m;
+                    if (p->letgo >> m & 1) {
+                        /* still shown held from a tap: shown let go
+                         * first, then pressed again */
+                        p->again |= 1u << m;
+                    } else {
+                        p->buttons |= 1u << m;
+                        p->told &= ~(1u << m);
+                        p->since[m] = now;
+                    }
                 } else {
+                    p->down &= ~(1u << m);
                     p->letgo |= 1u << m;    /* below, when it may be */
                 }
                 if (p->debug)
@@ -392,6 +441,7 @@ static inline int pad_poll(struct pad *p)
             }
         } else if (type == PAD_EV_ABS_ && code < PAD_ABSES_) {
             p->raw[code] = value;
+            moved = 1;
         } else if (type == PAD_EV_SYN_ && code == PAD_SYN_DROPPED_) {
             dropped = 1;
         }
@@ -405,6 +455,7 @@ static inline int pad_poll(struct pad *p)
     }
     if (dropped)
         pad_sync_(p);
+    pad_axes_(p, moved);
     /* let go of what was told held and has been for long enough */
     for (i = 0; i < 32; i++)
         if ((p->letgo & p->told) >> i & 1 && now - p->since[i] >= PAD_MIN_HOLD_MS) {
@@ -452,9 +503,9 @@ static inline uint32_t pad_buttons(const struct pad *p)
 {
     uint32_t b = p->buttons;
 
-    if (p->l2 >= 0 && pad_abs_(p, p->l2) > 0)
+    if (p->triggers && pad_abs_(p, p->l2) > 0)
         b |= 1u << PAD_L2;
-    if (p->r2 >= 0 && pad_abs_(p, p->r2) > 0)
+    if (p->triggers && pad_abs_(p, p->r2) > 0)
         b |= 1u << PAD_R2;
     return b;
 }

@@ -32,6 +32,7 @@
 #include "../lib/pad.h"
 
 #include "doomtype.h"
+#include "doomstat.h"
 #include "d_event.h"
 #include "i_joystick.h"
 #include "i_system.h"
@@ -53,6 +54,8 @@ static int pad_was_there;
 static int map_held;
 // the buttons held at the last event, for its data5 (those pressed since)
 static int last_buttons;
+// buttons held while the menu was up: not the game's until let go
+static int menu_buttons;
 
 // Standard default.cfg Joystick enable/disable (kept for the config file:
 // a pad is used whenever there is one)
@@ -213,6 +216,7 @@ void I_UpdateJoystick(void)
             pad_was_there = 0;
             Automap(0);
             last_buttons = 0;
+            menu_buttons = 0;
             memset(&ev, 0, sizeof ev);
             ev.type = ev_joystick;
             D_PostEvent(&ev);
@@ -235,9 +239,20 @@ void I_UpdateJoystick(void)
     buttons = GetButtonsState();
     Automap((buttons >> VBUTTON_AUTOMAP) & 1);
 
+    // a button pressed in the menu and still held when it closes (A
+    // choosing Load Game, say) is the game's (use) only once pressed again
+    if (menuactive)
+    {
+        menu_buttons = buttons;
+    }
+    else
+    {
+        menu_buttons &= buttons;
+    }
+
     memset(&ev, 0, sizeof ev);
     ev.type = ev_joystick;
-    ev.data1 = buttons;
+    ev.data1 = buttons & ~menu_buttons;
     ev.data5 = buttons & ~last_buttons;
     last_buttons = buttons;
     ev.data2 = GetAxisState(x_axis, joystick_x_invert);

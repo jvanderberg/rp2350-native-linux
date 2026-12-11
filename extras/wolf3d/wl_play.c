@@ -1303,6 +1303,10 @@ void PlayLoop (void)
     facecount = 0;
     funnyticount = 0;
     memset (buttonstate, 0, sizeof (buttonstate));
+    // a pad's button still held from the menu (A choosing Back to Game,
+    // say) counts as held already: it acts (use) only once pressed again
+    if (joystickenabled && !demoplayback)
+        PollJoystickButtons ();
     ClearPaletteShifts ();
 
     IN_CenterMouse ();

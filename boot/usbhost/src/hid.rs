@@ -157,9 +157,10 @@ struct Var {
 }
 
 /// Calls `f` for each data field of each Input item in `desc` (a report
-/// descriptor), in order; None if the descriptor is malformed past what
-/// a device could mean (counts that overflow, too many report IDs).
-fn walk(desc: &[u8], mut f: impl FnMut(&Var)) -> Option<()> {
+/// descriptor), in order, up to the `REPORT_IDS + 1`th report ID's; None
+/// if the descriptor is malformed past what a device could mean (counts
+/// that overflow).
+fn walk(desc: &[u8], mut f: impl FnMut(&Var)) -> Option<Sizes> {
     // globals
     let (mut page, mut lmin, mut size, mut count, mut id) = (0u16, 0i64, 0u32, 0u32, 0u8);
     // Logical Maximum, signed and unsigned: which it is depends on the
@@ -213,7 +214,10 @@ fn walk(desc: &[u8], mut f: impl FnMut(&Var)) -> Option<()> {
                         nbits += 1;
                         nbits - 1
                     }
-                    None => return None,
+                    // more reports than are counted: stop, and what came
+                    // before still counts (as when the descriptor is cut
+                    // short)
+                    None => break,
                 };
                 let (constant, variable, relative) = (u & 1 != 0, u & 2 != 0, u & 4 != 0);
                 // Cap per-item field count and use checked arithmetic so a
@@ -312,7 +316,25 @@ fn walk(desc: &[u8], mut f: impl FnMut(&Var)) -> Option<()> {
             umax = None;
         }
     }
-    Some(())
+    Some(Sizes { bits, n: nbits })
+}
+
+/// The Input reports' sizes `walk` counted.
+struct Sizes {
+    /// (ID, bits)
+    bits: [(u8, u32); REPORT_IDS],
+    n: usize,
+}
+
+impl Sizes {
+    /// Report `id`'s length in bytes, its ID byte (if it has one) not
+    /// counted.
+    fn bytes(&self, id: u8) -> usize {
+        self.bits[..self.n]
+            .iter()
+            .find(|b| b.0 == id)
+            .map_or(0, |b| b.1.div_ceil(8) as usize)
+    }
 }
 
 /// A field found, with its report's ID (0: none).
@@ -422,6 +444,8 @@ pub struct Pad {
     pub buttons: [Option<Buttons>; BUTTON_RUNS],
     /// The highest button number (from 1) in `buttons`.
     pub nbuttons: u8,
+    /// The report's length in bytes, its ID included.
+    pub len: u16,
 }
 
 /// What a pad is, for Linux to make its input device: `codes[i]` is the
@@ -554,11 +578,12 @@ pub fn parse_pad(desc: &[u8]) -> Option<Pad> {
         dpad: [None; 4],
         buttons: [None; BUTTON_RUNS],
         nbuttons: 0,
+        len: 0,
     };
     // the report the pad's fields are in, once one is found
     let mut report: Option<u8> = None;
     let clamp = |v: i64| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32;
-    walk(desc, |v| {
+    let sizes = walk(desc, |v| {
         if !matches!(v.app, USAGE_JOYSTICK | USAGE_GAMEPAD | USAGE_MULTI_AXIS) {
             return;
         }
@@ -625,7 +650,8 @@ pub fn parse_pad(desc: &[u8]) -> Option<Pad> {
             pad.nbuttons = pad.nbuttons.max(n);
         }
     })?;
-    report?;
+    let id = report?;
+    pad.len = u16::try_from(sizes.bytes(id) + usize::from(id != 0)).unwrap_or(u16::MAX);
     Some(pad)
 }
 
@@ -811,6 +837,8 @@ pub mod tests {
     fn dragonrise_joystick() {
         let p = parse_pad(&DRAGONRISE).unwrap();
         assert_eq!((p.id, p.gamepad, p.nbuttons), (None, false, 12));
+        // 8 bytes, a low-speed packet's
+        assert_eq!(p.len, 8);
         let caps = p.caps(0x0079, 0x0006);
         // X, Y, Z, Rz: the second Z is left out
         assert_eq!(caps.codes, [0, 1, 2, 5, 0xff, 0xff, 0xff, 0xff]);
@@ -832,6 +860,8 @@ pub mod tests {
     fn gamepad_with_report_id() {
         let p = parse_pad(&GAMEPAD).unwrap();
         assert_eq!((p.id, p.gamepad, p.nbuttons), (Some(1), true, 14));
+        // its ID, then 9 bytes
+        assert_eq!(p.len, 10);
         assert_eq!(p.caps(1, 2).codes, [0, 1, 2, 5, 3, 4, 0xff, 0xff]);
         // one run of 14 buttons after the hat
         assert_eq!(
