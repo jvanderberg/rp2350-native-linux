@@ -149,6 +149,8 @@ Measurements on the board at **348 MHz** show how those costs scale:
 The design notes cover the [process ABI and fork](docs/atrans.md),
 [QMI address translation](docs/qmi-atrans.md), [memory allocation](docs/memory.md)
 and [benchmark conditions and results](docs/performance.md).
+[Offset processes](docs/offset-processes.md) is a plan to replace ATRANS
+with processes that a compiler rule makes movable.
 
 ## Building from scratch
 
