@@ -262,6 +262,10 @@ def main():
             has_vtwatch = "vt-watch" in ps1
             res.check("vt-watch running", has_vtwatch)
             if has_vtwatch:
+                # Alt+Fn (the kernel's set_console) reaches only allocated
+                # consoles; chvt below allocates first, so check before it
+                _, vcs, _ = board.run("for n in 2 3 4; do [ -e /sys/class/vc/vcs$n ] && echo -n $n; done; echo")
+                res.check("consoles 2-4 allocated for Alt+Fn", vcs.strip() == "234", f"allocated={vcs.strip()}")
                 _, had_vt2, _ = board.run("[ -e /run/glassterm.2 ] && echo yes || echo no")
                 try:
                     board.run("chvt 2")

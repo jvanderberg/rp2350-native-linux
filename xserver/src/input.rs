@@ -6,7 +6,10 @@
 //!
 //! - Keys: X keycodes are evdev codes plus 8 (`keymap`); the modifiers
 //!   are kept from the keys, Caps Lock a toggle.
-//! - Alt-Fn (or Ctrl-Alt-Fn) shows console n, as on a text console.
+//! - Alt-Fn (or Ctrl-Alt-Fn) shows console n, as on a text console. The
+//!   modifiers are followed on the other consoles too (`HELD`), without
+//!   waking the server: an Alt held through a switch back here (Alt-F2
+//!   there, then F3) still makes Alt-Fn.
 //! - The mouse: relative motion moves the pointer, inside the screen; its
 //!   left, middle and right buttons are X's 1, 2 and 3, the wheel 4 and 5.
 
@@ -23,6 +26,30 @@ const REL_WHEEL: u16 = 8;
 const BTN_LEFT: u16 = 0x110;
 const BTN_RIGHT: u16 = 0x111;
 const BTN_MIDDLE: u16 = 0x112;
+
+/// The modifier keys, left and right: Shift, Ctrl, Alt, Super. Bit i of
+/// `HELD` is `MODS[i]`.
+const MODS: [u16; 8] = [42, 54, 29, 97, 56, 100, 125, 126];
+
+/// The modifiers held now, on whichever console is on view: the input
+/// threads follow them while another console has the keys, so that
+/// `State` starts from them when the display is the server's again.
+static HELD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// A key event's effect on `HELD`.
+fn follow(ty: u16, code: u16, value: i32) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if ty != EV_KEY || value == 2 {
+        return;
+    }
+    if let Some(i) = MODS.iter().position(|&m| m == code) {
+        if value != 0 {
+            HELD.fetch_or(1 << i, Relaxed);
+        } else {
+            HELD.fetch_and(!(1 << i), Relaxed);
+        }
+    }
+}
 
 /// A thread for each input device, sending its events.
 pub fn start(notify: Notify) {
@@ -45,15 +72,17 @@ pub fn start(notify: Notify) {
                 if n == 0 {
                     return;
                 }
-                // another console on view: its keys aren't the server's
-                if !crate::glass::ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {
-                    continue;
-                }
+                // another console on view: its keys aren't the server's,
+                // but the modifiers held are followed
+                let active = crate::glass::ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
                 for ev in b[..n - n % 16].chunks(16) {
                     let ty = u16::from_le_bytes([ev[8], ev[9]]);
                     let code = u16::from_le_bytes([ev[10], ev[11]]);
                     let value = i32::from_le_bytes([ev[12], ev[13], ev[14], ev[15]]);
-                    notify(Msg::Input(ty, code, value));
+                    follow(ty, code, value);
+                    if active {
+                        notify(Msg::Input(ty, code, value));
+                    }
                 }
             }
         });
@@ -82,11 +111,17 @@ impl State {
             | (any(self.sup) as u16) << 6
     }
 
-    /// Nothing held (the display taken again: keys let go elsewhere).
+    /// The modifiers as held now (the display taken again: keys pressed
+    /// and let go on another console, `HELD`).
     pub fn reset(&mut self) {
-        let caps = self.caps;
+        let h = HELD.load(std::sync::atomic::Ordering::Relaxed);
+        let held = |i: usize| [h >> i & 1 != 0, h >> (i + 1) & 1 != 0];
         *self = State {
-            caps,
+            shift: held(0),
+            ctrl: held(2),
+            alt: held(4),
+            sup: held(6),
+            caps: self.caps,
             ..State::default()
         };
     }
