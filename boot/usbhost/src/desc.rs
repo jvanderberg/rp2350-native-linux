@@ -13,6 +13,7 @@ pub const DT_REPORT: u8 = 0x22;
 
 pub const CLASS_HID: u8 = 3;
 pub const CLASS_HUB: u8 = 9;
+pub const CLASS_MASS_STORAGE: u8 = 8;
 pub const HID_SUBCLASS_BOOT: u8 = 1;
 pub const HID_PROTOCOL_KEYBOARD: u8 = 1;
 pub const HID_PROTOCOL_MOUSE: u8 = 2;

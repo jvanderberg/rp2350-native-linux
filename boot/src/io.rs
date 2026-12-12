@@ -55,7 +55,7 @@ pub const NET_JOIN_FAILS: usize = NET + 0x2c; // failed attempts
 pub const NET_CMD: usize = NET + 0x30; // Linux sets, core 1 clears
 pub const NET_CMD_REJOIN: u32 = 1; // leave and join again now
 /// core 1: 1 while a USB Ethernet adapter on the host port carries eth0
-/// (in place of Wi-Fi, which stays joined; `WIRED`)
+/// (in place of Wi-Fi, which leaves its network meanwhile; `WIRED`)
 pub const NET_WIRED: usize = NET + 0x34;
 pub const NET_SLOTS: u32 = 4;
 pub const NET_SLOT: usize = 0x600;

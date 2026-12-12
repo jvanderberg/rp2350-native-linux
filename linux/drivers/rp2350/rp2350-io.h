@@ -53,7 +53,7 @@
 #define RPIO_NET_CMD		0x070	/* Linux sets, core 1 clears */
 #define RPIO_NET_CMD_REJOIN	1	/* leave and join again (a test) */
 #define RPIO_NET_WIRED		0x074	/* core 1: 1 while a USB Ethernet adapter on the
-					 * host port carries eth0 (Wi-Fi stays joined) */
+					 * host port carries eth0 (Wi-Fi off its network) */
 #define RPIO_NET_SLOTS		4
 #define RPIO_NET_SLOT		0x600	/* u32 length, then the frame */
 #define RPIO_NET_FRAME_MAX	(RPIO_NET_SLOT - 4)

@@ -24,8 +24,8 @@
 //!
 //! A USB Ethernet adapter (CDC-ECM) carries Linux's eth0 while its cable
 //! has a link: its frames go through the frame rings (`io::RX`, `io::TX`)
-//! that Wi-Fi's otherwise do (`io::WIRED`; Wi-Fi stays joined, off the
-//! rings). Linux keeps its MAC address (the adapter passes every frame,
+//! that Wi-Fi's otherwise do (`io::WIRED`; Wi-Fi leaves its network
+//! meanwhile, wifi.rs). Linux keeps its MAC address (the adapter passes every frame,
 //! and those to other unicast addresses are dropped here), and sees its
 //! link go down for `HANDOVER_US` at each change of hands, which makes it
 //! ask for a lease again (S41linkwatch).

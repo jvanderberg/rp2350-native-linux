@@ -361,11 +361,11 @@ uses DMA.
 
 ### USB Ethernet adapter (keyboard mode)
 
-> **Host tests only so far.** The CDC-ECM side is written against an ASIX
-> AX88179B's descriptors (read on a Mac); the ASIX side is transcribed
-> from Linux's `asix` driver. Both run in `cargo test -p usbhost` against
-> fakes of those adapters. Neither has run on a board yet: the AX88179B
-> is USB 3, and the board's hub never saw it.
+> **On a board: a Realtek RTL8152 (CDC-ECM), about 480 KB/s down.** The
+> ASIX side is transcribed from Linux's `asix` driver and runs only in
+> `cargo test -p usbhost`, against a fake of the adapter, as do the
+> CDC-ECM side and the Realtek switch. An AX88179B (USB 3) was never seen
+> by the board's hub.
 
 When the USB port takes keyboards, a USB Ethernet adapter can be plugged
 in with them (on the hub). One at a time is taken:
@@ -373,6 +373,12 @@ in with them (on the hub). One at a time is taken:
 - **CDC-ECM:** any adapter with a CDC-ECM configuration
   (`usbhost::desc::parse_ecm`). Realtek's RTL8152/8153 and ASIX's
   AX88179 have one besides their vendor configuration.
+- **Realtek RTL8152 in driver-CD mode:** an RTL8152 adapter first shows
+  itself as a CD of Windows drivers (0bda:8151, or 0bda:8152 with a
+  mass-storage interface). Core 1 sends it the mass-storage command that
+  ChromeOS's mist sends (`REALTEK_CD_SWITCH` in
+  `boot/usbhost/src/host/net.rs`), and it comes back as 0bda:8152, an
+  adapter with a CDC-ECM configuration.
 - **ASIX AX88772, AX88772A, AX88772B** (USB 2.0 10/100), which have only
   ASIX's protocol (`usbhost::asix`, `boot/usbhost/src/host/net.rs`).
   They are known by their USB IDs, the ones Linux's driver takes as
@@ -391,9 +397,10 @@ USB 3 adapters must fall back to USB 2: the AX88179B behind a USB 3 hub
 never did. The port runs at full speed, so expect about 1 MB/s at best.
 
 - **While the adapter's cable has a link, it carries `eth0`** in place of
-  Wi-Fi. Wi-Fi stays joined but keeps off the frame rings
-  (`io::WIRED`), throwing away what it receives. When the link goes, or
-  the adapter does, Wi-Fi has the rings again.
+  Wi-Fi (`io::WIRED`). Wi-Fi leaves its network meanwhile: eth0 keeps
+  Wi-Fi's MAC address, and an access point that still had the board
+  joined would send the board's unicast frames over the air. When the
+  link goes, or the adapter does, Wi-Fi joins again and has the rings.
 - **Each change of hands** shows Linux the link down for 2 s
   (`HANDOVER_US` in `boot/src/usb_host.rs`). S41linkwatch then has
   udhcpc ask for a lease again, so Linux gets an address on the new network.

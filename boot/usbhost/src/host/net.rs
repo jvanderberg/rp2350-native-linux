@@ -161,10 +161,47 @@ impl Net {
     }
 }
 
+/// Realtek's RTL8152 adapters first come up as a CD of Windows drivers
+/// (0bda:8151, or 0bda:8152 with a mass-storage interface) until told to be
+/// an adapter with this mass-storage command block (vendor command 0xe0),
+/// as ChromeOS's mist sends it. The adapter then leaves the bus and comes
+/// back as 0bda:8152, with a CDC-ECM configuration.
+pub(super) const REALTEK_CD_SWITCH: [u8; 31] = [
+    0x55, 0x53, 0x42, 0x43, 0x08, 0x60, 0xd9, 0xa9, 0xc0, 0, 0, 0, 0x80, 0, 0x06, 0xe0, 0, 0, 0, 0,
+    0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+];
+
+/// Whether `vendor:product`, its first interface `iface` (class, subclass,
+/// protocol), is a Realtek adapter in its driver-CD mode. Realtek's card
+/// readers are mass storage too, so only these IDs.
+pub(super) fn realtek_cd(vendor: u16, product: u16, iface: [u8; 3]) -> bool {
+    vendor == 0x0bda && matches!(product, 0x8151 | 0x8152) && iface[0] == desc::CLASS_MASS_STORAGE
+}
+
 impl Host {
     /// Whether a USB Ethernet adapter is attached now.
     pub fn net(&self) -> bool {
         self.net.is_some()
+    }
+
+    /// A Realtek adapter in its driver-CD mode (`realtek_cd`): configuration
+    /// `value`, then the command to its bulk OUT endpoint. It goes, and is
+    /// attached again as an adapter.
+    pub(super) async fn realtek_switch<B: Bus>(
+        &mut self,
+        bus: &mut B,
+        slot: usize,
+        value: u8,
+        b: desc::Bulk,
+    ) -> Result<(), Error> {
+        let Some(d) = self.devs[slot] else {
+            return Err(Error::Protocol);
+        };
+        self.step = 7;
+        retry!(bus_out(bus, d.t, desc::set_configuration(value), &[]))?;
+        self.step = 10;
+        bus.bulk_out(d.t, b.bulk_out, false, &REALTEK_CD_SWITCH)
+            .await
     }
 
     /// A CDC-ECM adapter: configuration `value`, its data interface's bulk

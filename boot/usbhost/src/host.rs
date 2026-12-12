@@ -127,7 +127,8 @@ pub trait Keys {
 /// nibble: 1 the first 8 bytes of its device descriptor, 2 its address, 3
 /// its device descriptor, 4 its configuration's first 9 bytes, 5 its
 /// configuration, 6 parsing that, 7 setting it, 8 setting up what it is, 9
-/// reading its other configurations for a CDC-ECM one)
+/// reading its other configurations for a CDC-ECM one, 10 telling a Realtek
+/// adapter in its driver-CD mode to be an adapter)
 /// and the error (high nibble: 1 stall, 2 timeout, 3 gone, 4 protocol).
 pub mod outcome {
     pub const NOT_ENABLED: u8 = 0xff;
@@ -470,8 +471,14 @@ impl Host {
             return Err(Error::Protocol);
         };
         if function == Function::None {
-            // an Ethernet adapter: an ASIX one with its own protocol, or
-            // one with a CDC-ECM configuration
+            // an Ethernet adapter: a Realtek one still a CD of drivers, an
+            // ASIX one with its own protocol, or one with a CDC-ECM
+            // configuration
+            if net::realtek_cd(info.vendor, info.product, info.iface[0])
+                && let Some(b) = desc::parse_bulk(&cfg[..n])
+            {
+                return self.realtek_switch(bus, slot, value, b).await;
+            }
             if let Some(eeprom_mac) = asix::known(info.vendor, info.product)
                 && let Some(b) = desc::parse_bulk(&cfg[..n])
             {

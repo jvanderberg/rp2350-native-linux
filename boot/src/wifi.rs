@@ -688,7 +688,7 @@ async fn run(pwr: Pwr, spi: PioSpi, creds: Option<Creds>) {
             let mut down_s = 0;
             while down_s < LINK_DOWN_REJOIN_S {
                 embassy_time::Timer::after_secs(1).await;
-                if STALLED.swap(false, Ordering::Relaxed) {
+                if STALLED.swap(false, Ordering::Relaxed) || io::WIRED.load(Ordering::Relaxed) {
                     break;
                 }
                 down_s = if LINK_UP.load(Ordering::Relaxed) {
@@ -696,6 +696,20 @@ async fn run(pwr: Pwr, spi: PioSpi, creds: Option<Creds>) {
                 } else {
                     down_s + 1
                 };
+            }
+            if io::WIRED.load(Ordering::Relaxed) {
+                // USB Ethernet carries eth0, with Linux's MAC address, which
+                // is this radio's: while joined, the access point would keep
+                // sending the board's unicast frames over the air, where they
+                // are thrown away. So off the network until eth0 comes back.
+                rprintln!("[wifi] USB Ethernet has eth0; leaving until it gives it back");
+                REJOINING.store(true, Ordering::Relaxed);
+                control.leave().await;
+                while io::WIRED.load(Ordering::Relaxed) {
+                    embassy_time::Timer::after_secs(1).await;
+                }
+                rprintln!("[wifi] eth0 back from USB Ethernet; joining again");
+                continue;
             }
             REJOINS.fetch_add(1, Ordering::Relaxed);
             io::wr(io::NET_REJOINS, REJOINS.load(Ordering::Relaxed));

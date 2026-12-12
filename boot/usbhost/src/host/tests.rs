@@ -36,6 +36,9 @@ enum FakeKind {
     Ecm(Box<FakeEcm>),
     /// An ASIX AX88772 family adapter (`crate::asix`).
     Asix(Box<FakeAsix>),
+    /// A Realtek RTL8152 adapter in its driver-CD mode (0bda:8151, mass
+    /// storage): what came to its bulk OUT endpoint.
+    RealtekCd { out: Vec<Vec<u8>> },
     /// Stalls everything.
     Broken,
 }
@@ -258,6 +261,15 @@ const PAD_CONFIG: [u8; 34] = [
     7, 5, 0x81, 3, 8, 0, 10,
 ];
 
+/// A Realtek adapter's driver CD: one mass-storage interface (SCSI, bulk
+/// only), its bulk IN and OUT endpoints.
+const REALTEK_CD_CONFIG: [u8; 32] = [
+    9, 2, 32, 0, 1, 1, 0, 0x80, 50, //
+    9, 4, 0, 0, 2, 8, 6, 0x50, 0, //
+    7, 5, 0x81, 2, 64, 0, 0, //
+    7, 5, 0x02, 2, 64, 0, 0,
+];
+
 struct FakeDev {
     addr: u8,
     speed: Speed,
@@ -380,8 +392,13 @@ impl State {
                 } else {
                     1
                 };
+                let [v0, v1, p0, p1] = if let FakeKind::RealtekCd { .. } = self.devs[d].kind {
+                    [0xda, 0x0b, 0x51, 0x81]
+                } else {
+                    [0x34, 0x12, 0x78, 0x56]
+                };
                 Ok(vec![
-                    18, 1, 0, 2, class, 0, 0, mps0, 0x34, 0x12, 0x78, 0x56, 0, 1, 0, 0, 0, configs,
+                    18, 1, 0, 2, class, 0, 0, mps0, v0, v1, p0, p1, 0, 1, 0, 0, 0, configs,
                 ])
             }
             (0x80, 6, 2) if matches!(self.devs[d].kind, FakeKind::Ecm(_)) => {
@@ -440,6 +457,7 @@ impl State {
                 FakeKind::Hub { .. } => desc::tests::HUB_CONFIG.to_vec(),
                 FakeKind::Pad { .. } => PAD_CONFIG.to_vec(),
                 FakeKind::Combo { .. } => desc::tests::COMBO_CONFIG.to_vec(),
+                FakeKind::RealtekCd { .. } => REALTEK_CD_CONFIG.to_vec(),
                 _ => desc::tests::KEYBOARD_CONFIG.to_vec(),
             }),
             (0x00, 5, _) => {
@@ -653,6 +671,12 @@ impl Bus for FakeBus {
             assert_eq!(data1, a.out1, "bulk OUT toggle");
             a.out1 = !a.out1;
             a.out(data);
+            return Ok(());
+        }
+        if let FakeKind::RealtekCd { out } = &mut s.devs[d].kind {
+            assert!(ep == 2 && !data1, "bulk OUT");
+            out.push(data.to_vec());
+            assert!(s.devs[d].configured);
             return Ok(());
         }
         let FakeKind::Ecm(e) = &mut s.devs[d].kind else {
@@ -1164,6 +1188,44 @@ fn ethernet_adapter() {
     assert_eq!(rig.sink.borrow().net.gone, 1);
     assert_eq!(rig.keyboards(), 1);
     assert_eq!(rig.st.borrow().pipes.iter().flatten().count(), 2);
+}
+
+/// A Realtek adapter plugged in as its driver CD: configured and told to
+/// be an adapter, once; when it comes back as one (a CDC-ECM adapter on the
+/// same port), it carries eth0.
+#[test]
+fn realtek_adapter_in_cd_mode() {
+    let mut st = State::default();
+    let hub = st.add(Speed::Full, State::hub());
+    let kbd = st.add(Speed::Full, State::kbd());
+    let cd = st.add(Speed::Full, FakeKind::RealtekCd { out: Vec::new() });
+    st.plug(hub, 1, kbd);
+    st.plug(hub, 3, cd);
+    st.root = Some(hub);
+    let mut rig = Rig::new(st);
+    rig.step(3000);
+    assert_eq!(rig.keyboards(), 1);
+    assert!(!rig.net());
+    {
+        let s = rig.st.borrow();
+        let FakeKind::RealtekCd { out } = &s.devs[cd].kind else {
+            panic!()
+        };
+        assert_eq!(out, &[net::REALTEK_CD_SWITCH.to_vec()]);
+        assert_eq!(&out[0][..4], b"USBC");
+        assert_eq!(out[0][15], 0xe0);
+    }
+    // it leaves, and comes back as the adapter
+    rig.st.borrow_mut().unplug(hub, 3);
+    rig.step(20);
+    let eth = rig
+        .st
+        .borrow_mut()
+        .add(Speed::Full, FakeKind::Ecm(Box::default()));
+    rig.st.borrow_mut().plug(hub, 3, eth);
+    rig.step(3000);
+    assert!(rig.net());
+    assert_eq!(rig.keyboards(), 1);
 }
 
 /// An AX88772B (its MAC address in its EEPROM) on a hub, with Linux's
