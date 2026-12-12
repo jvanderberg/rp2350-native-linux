@@ -329,7 +329,9 @@ each keyboard's or mouse's interrupt endpoint is one of the controller's
 least every millisecond. Reports go to Linux through the I/O area's
 keyboard ring (0x140, a doorbell per batch), and Linux's LEDs come back
 through it. A mouse's motion is summed while the ring is nearly full, and
-only a pad's latest state is kept, so neither can crowd out keys.
+only a pad's latest state is kept, so neither can crowd out keys. A USB
+Ethernet adapter (CDC-ECM) on the port carries eth0 while its cable has a
+link (docs/boot-and-io.md, "USB Ethernet adapter").
 
 ## X on the display
 

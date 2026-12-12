@@ -941,6 +941,9 @@ pub struct RadioService<F> {
     /// (0: it had room last time).
     rx_head: u32,
     rx_head_at: u64,
+    /// `io::WIRED` as last seen: while set the rings are the USB Ethernet
+    /// adapter's, and what the radio receives is thrown away.
+    wired: bool,
 }
 
 // SAFETY: built on core 0 before core 1 starts, then used by core 1 only.
@@ -965,6 +968,7 @@ impl<F: Future<Output = ()>> RadioService<F> {
             rx_unknown: false,
             rx_head: 0,
             rx_head_at: 0,
+            wired: false,
         }
     }
 
@@ -1048,13 +1052,17 @@ impl<F: Future<Output = ()>> RadioService<F> {
         // and we never move `self.fut` out.
         let this = unsafe { self.get_unchecked_mut() };
         let mut cx = Context::from_waker(waker());
+        let wired = io::WIRED.load(Ordering::Relaxed);
         // Linux -> radio: as many frames as the driver takes. A frame
-        // Linux has queued starts the stall clock, sent or not.
-        if !io::TX.is_empty() && this.unanswered_since == 0 {
+        // Linux has queued starts the stall clock, sent or not (not while
+        // Linux sends by USB Ethernet).
+        if wired {
+            this.unanswered_since = 0;
+        } else if !io::TX.is_empty() && this.unanswered_since == 0 {
             this.unanswered_since = io::now_us();
         }
         // SAFETY: core1's radio service is the sole consumer of `NET`.
-        if let Some(d) = unsafe { net() } {
+        if !wired && let Some(d) = unsafe { net() } {
             while !io::TX.is_empty() {
                 let Some(tx) = d.transmit(&mut cx) else { break };
                 io::TX.pop_with(|f| tx.consume(f.len(), |b| b.copy_from_slice(f)));
@@ -1089,10 +1097,11 @@ impl<F: Future<Output = ()>> RadioService<F> {
         let mut got = false;
         this.rx_unknown = false;
         loop {
-            let room = io::RX.has_room();
+            // with USB Ethernet carrying eth0, all of it is thrown away
+            let room = !wired && io::RX.has_room();
             if room {
                 this.rx_head_at = 0;
-            } else if !this.linux_rx_stalled() {
+            } else if !wired && !this.linux_rx_stalled() {
                 break;
             }
             let Some((rx, _tx)) = d.receive(&mut cx) else {
@@ -1153,11 +1162,15 @@ impl<F: Future<Output = ()>> RadioService<F> {
             got = true;
         }
         let up = d.link_state(&mut cx) == LinkState::Up && !REJOINING.load(Ordering::Relaxed);
-        if up != LINK_UP.load(Ordering::Relaxed) {
+        if up != LINK_UP.load(Ordering::Relaxed) || this.wired && !wired {
+            // and again once USB Ethernet gives eth0 back
             LINK_UP.store(up, Ordering::Release);
-            io::wr(io::NET_LINK, u32::from(up));
-            got = true;
+            if !wired {
+                io::wr(io::NET_LINK, u32::from(up));
+                got = true;
+            }
         }
+        this.wired = wired;
         if up && io::rd(io::NET_CMD) == io::NET_CMD_REJOIN {
             // Linux asked for a rejoin (/sys/class/net/eth0/rejoin): handled
             // as a stalled link, so it tests that path

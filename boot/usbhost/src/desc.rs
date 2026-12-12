@@ -145,6 +145,232 @@ pub fn set_leds(iface: u8) -> Setup {
         length: 1,
     }
 }
+pub fn set_interface(iface: u8, alt: u8) -> Setup {
+    Setup {
+        request_type: 0x01,
+        request: 11,
+        value: u16::from(alt),
+        index: u16::from(iface),
+        length: 0,
+    }
+}
+/// CLEAR_FEATURE(ENDPOINT_HALT) on endpoint `ep` (its address: bit 7 for
+/// IN), which also sets its toggle back to DATA0 (USB 2.0 9.4.5).
+pub fn clear_halt(ep: u8) -> Setup {
+    Setup {
+        request_type: 0x02,
+        request: 1,
+        value: 0,
+        index: u16::from(ep),
+        length: 0,
+    }
+}
+/// String descriptor `index` in US English.
+pub fn get_string(index: u8, length: u16) -> Setup {
+    Setup {
+        request_type: 0x80,
+        request: 6,
+        value: u16::from(DT_STRING) << 8 | u16::from(index),
+        index: 0x0409,
+        length,
+    }
+}
+/// CDC-ECM's SET_ETHERNET_PACKET_FILTER (ECM 1.2 6.2.4) on the
+/// communications interface `iface`: the `PF_*` bits.
+pub fn set_packet_filter(iface: u8, filter: u16) -> Setup {
+    Setup {
+        request_type: 0x21,
+        request: 0x43,
+        value: filter,
+        index: u16::from(iface),
+        length: 0,
+    }
+}
+
+// CDC (1.2) and its Ethernet Control Model (ECM 1.2)
+pub const DT_STRING: u8 = 3;
+pub const CLASS_CDC: u8 = 2;
+pub const CLASS_CDC_DATA: u8 = 0x0a;
+pub const CDC_SUBCLASS_ECM: u8 = 6;
+pub const DT_CS_INTERFACE: u8 = 0x24;
+pub const CDC_UNION: u8 = 6;
+pub const CDC_ETHERNET: u8 = 0x0f;
+pub const PF_PROMISCUOUS: u16 = 1 << 0;
+pub const PF_ALL_MULTICAST: u16 = 1 << 1;
+pub const PF_DIRECTED: u16 = 1 << 2;
+pub const PF_BROADCAST: u16 = 1 << 3;
+/// The interrupt endpoint's NETWORK_CONNECTION notification (CDC 1.2 6.3.1).
+pub const NOTIFY_NETWORK_CONNECTION: u8 = 0;
+
+/// A CDC-ECM function: its communications interface (with its MAC
+/// address's string and, if it has one, its notification endpoint) and the
+/// alternate setting of its data interface that has the bulk endpoints.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Ecm {
+    pub comm: u8,
+    pub mac_string: u8,
+    pub notify: Option<IntIn>,
+    pub data: u8,
+    pub alt: u8,
+    /// Bulk IN and OUT endpoint numbers, and their packet size.
+    pub bulk_in: u8,
+    pub bulk_out: u8,
+    pub mps: u16,
+}
+
+/// An Ethernet adapter's endpoints: bulk IN and OUT (their packet size),
+/// and the interrupt IN its link comes on.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub struct Bulk {
+    pub bulk_in: u8,
+    pub bulk_out: u8,
+    pub mps: u16,
+    pub notify: Option<IntIn>,
+}
+
+/// The first interface's endpoints (alternate setting 0), if it has a bulk
+/// IN and a bulk OUT: an adapter with a protocol of its own (ASIX's).
+pub fn parse_bulk(c: &[u8]) -> Option<Bulk> {
+    let mut b = Bulk {
+        bulk_in: 0,
+        bulk_out: 0,
+        mps: 0,
+        notify: None,
+    };
+    let mut first = None;
+    let mut i = 0;
+    while i + 2 <= c.len() {
+        let len = usize::from(c[i]);
+        if len < 2 || i + len > c.len() {
+            break;
+        }
+        let d = &c[i..i + len];
+        match d[1] {
+            DT_INTERFACE if len >= 9 => {
+                if first.is_none() {
+                    first = Some((d[2], d[3]));
+                } else if first != Some((d[2], d[3])) {
+                    break;
+                }
+            }
+            DT_ENDPOINT if len >= 7 && first.is_some() => {
+                let (addr, attr) = (d[2], d[3]);
+                let size = u16::from_le_bytes([d[4], d[5]]) & 0x7ff;
+                match (attr & 3, addr & 0x80 != 0) {
+                    (2, true) => (b.bulk_in, b.mps) = (addr & 0x0f, size),
+                    (2, false) => b.bulk_out = addr & 0x0f,
+                    (3, true) => {
+                        b.notify = Some(IntIn {
+                            ep: addr & 0x0f,
+                            mps: size,
+                            interval: d[6],
+                        })
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        i += len;
+    }
+    (b.bulk_in != 0 && b.bulk_out != 0 && b.mps > 0).then_some(b)
+}
+
+/// The configuration's value and its CDC-ECM function, if it has one.
+pub fn parse_ecm(c: &[u8]) -> Option<(u8, Ecm)> {
+    if c.len() < 9 || c[1] != DT_CONFIG {
+        return None;
+    }
+    let mut e = Ecm {
+        comm: 0,
+        mac_string: 0,
+        notify: None,
+        data: 0,
+        alt: 0,
+        bulk_in: 0,
+        bulk_out: 0,
+        mps: 0,
+    };
+    let (mut have_comm, mut have_data) = (false, false);
+    // the interface being read: its number, alternate setting and whether
+    // it is the ECM communications interface or a CDC data one
+    let mut cur: Option<(u8, u8, u8, u8)> = None;
+    // the data interface the union names
+    let mut slave = None;
+    // the endpoints of the data alternate setting being read
+    let (mut bin, mut bout) = (0u8, 0u8);
+    let mut i = 0;
+    while i + 2 <= c.len() {
+        let len = usize::from(c[i]);
+        if len < 2 || i + len > c.len() {
+            break;
+        }
+        let d = &c[i..i + len];
+        match d[1] {
+            DT_INTERFACE if len >= 9 => {
+                (bin, bout) = (0, 0);
+                cur = Some((d[2], d[3], d[5], d[6]));
+                if (d[5], d[6]) == (CLASS_CDC, CDC_SUBCLASS_ECM) && !have_comm {
+                    have_comm = true;
+                    e.comm = d[2];
+                }
+            }
+            DT_CS_INTERFACE if len >= 5 && cur.is_some_and(|c| c.0 == e.comm && have_comm) => {
+                match d[2] {
+                    CDC_UNION => slave = Some(d[4]),
+                    CDC_ETHERNET => e.mac_string = d[3],
+                    _ => {}
+                }
+            }
+            DT_ENDPOINT if len >= 7 => {
+                let (addr, attr) = (d[2], d[3]);
+                let size = u16::from_le_bytes([d[4], d[5]]) & 0x7ff;
+                match cur {
+                    Some((n, _, CLASS_CDC, CDC_SUBCLASS_ECM))
+                        if n == e.comm && attr & 3 == 3 && addr & 0x80 != 0 =>
+                    {
+                        e.notify = Some(IntIn {
+                            ep: addr & 0x0f,
+                            mps: size,
+                            interval: d[6],
+                        });
+                    }
+                    Some((n, alt, CLASS_CDC_DATA, _))
+                        if have_comm && slave.is_none_or(|s| s == n) && attr & 3 == 2 =>
+                    {
+                        if addr & 0x80 != 0 {
+                            bin = addr & 0x0f;
+                        } else {
+                            bout = addr & 0x0f;
+                        }
+                        if bin != 0 && bout != 0 && !have_data {
+                            have_data = true;
+                            (e.data, e.alt, e.bulk_in, e.bulk_out, e.mps) =
+                                (n, alt, bin, bout, size);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
+        i += len;
+    }
+    (have_comm && have_data && e.mps > 0).then_some((c[5], e))
+}
+
+/// A MAC address from its string descriptor (12 hex digits in UTF-16LE).
+pub fn parse_mac(s: &[u8]) -> Option<[u8; 6]> {
+    if s.len() < 2 + 24 || s[1] != DT_STRING {
+        return None;
+    }
+    let mut mac = [0u8; 6];
+    for (i, m) in mac.iter_mut().enumerate() {
+        let hex = |k: usize| char::from(s[2 + 2 * k]).to_digit(16);
+        *m = (hex(2 * i)? << 4 | hex(2 * i + 1)?) as u8;
+    }
+    Some(mac)
+}
 
 /// An interrupt IN endpoint.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -181,6 +407,32 @@ pub enum Function {
 
 /// HID interfaces besides the boot ones `parse_config` passes on.
 pub const OTHERS: usize = 2;
+
+/// How many interfaces `interfaces` tells the class of.
+pub const IFACES: usize = 4;
+
+/// How many interfaces (alternate setting 0) a configuration descriptor
+/// has, and the first `IFACES`' class, subclass and protocol.
+pub fn interfaces(c: &[u8]) -> (u8, [[u8; 3]; IFACES]) {
+    let mut out = [[0u8; 3]; IFACES];
+    let mut n = 0u8;
+    let mut i = 0;
+    while i + 2 <= c.len() {
+        let len = usize::from(c[i]);
+        if len < 2 || i + len > c.len() {
+            break;
+        }
+        let d = &c[i..i + len];
+        if d[1] == DT_INTERFACE && len >= 9 && d[3] == 0 {
+            if let Some(o) = out.get_mut(usize::from(n)) {
+                *o = [d[5], d[6], d[7]];
+            }
+            n = n.saturating_add(1);
+        }
+        i += len;
+    }
+    (n, out)
+}
 
 /// The configuration's value and what in it the host uses: a hub's
 /// interface, else the first boot keyboard and the first boot mouse
@@ -481,5 +733,77 @@ pub mod tests {
         let s = get_descriptor(DT_CONFIG, 0, 9);
         assert_eq!(s.bytes(), [0x80, 6, 0, 2, 0, 0, 9, 0]);
         assert_eq!(Setup::from_bytes(&s.bytes()), s);
+    }
+
+    /// An ASIX AX88179B's third configuration, CDC-ECM (read from one at
+    /// SuperSpeed, its companion descriptors left out and its bulk packets
+    /// 64 bytes, as at full speed).
+    pub const AX88179B_ECM: [u8; 80] = [
+        9, 2, 80, 0, 2, 3, 0, 0xa0, 0x17, //
+        9, 4, 0, 0, 1, 2, 6, 0, 0, //
+        5, 0x24, 0, 0x10, 1, //
+        5, 0x24, 6, 0, 1, //
+        13, 0x24, 0x0f, 5, 0, 0, 0, 0, 0xea, 5, 0x40, 0x80, 0, //
+        7, 5, 0x81, 3, 0x10, 0, 0x0b, //
+        9, 4, 1, 0, 0, 0x0a, 0, 0, 0, //
+        9, 4, 1, 1, 2, 0x0a, 0, 0, 0, //
+        7, 5, 0x82, 2, 0x40, 0, 0, //
+        7, 5, 0x03, 2, 0x40, 0, 0,
+    ];
+
+    /// The same dongle's second configuration, CDC-NCM (not ECM).
+    pub const AX88179B_NCM: [u8; 86] = [
+        9, 2, 86, 0, 2, 2, 0, 0xa0, 0x17, //
+        9, 4, 0, 0, 1, 2, 0x0d, 0, 0, //
+        5, 0x24, 0, 0x10, 1, //
+        5, 0x24, 6, 0, 1, //
+        13, 0x24, 0x0f, 5, 0, 0, 0, 0, 0xea, 5, 0x40, 0x80, 0, //
+        6, 0x24, 0x1a, 0, 1, 0x2b, //
+        7, 5, 0x81, 3, 0x10, 0, 0x0b, //
+        9, 4, 1, 0, 0, 0x0a, 0, 1, 0, //
+        9, 4, 1, 1, 2, 0x0a, 0, 1, 0, //
+        7, 5, 0x82, 2, 0x40, 0, 0, //
+        7, 5, 0x03, 2, 0x40, 0, 0,
+    ];
+
+    #[test]
+    fn ecm() {
+        let (value, e) = parse_ecm(&AX88179B_ECM).unwrap();
+        assert_eq!(value, 3);
+        assert_eq!(
+            e,
+            Ecm {
+                comm: 0,
+                mac_string: 5,
+                notify: Some(IntIn {
+                    ep: 1,
+                    mps: 16,
+                    interval: 11
+                }),
+                data: 1,
+                alt: 1,
+                bulk_in: 2,
+                bulk_out: 3,
+                mps: 64,
+            }
+        );
+        // nothing the HID side takes
+        assert_eq!(parse_config(&AX88179B_ECM), Some((3, Function::None)));
+        assert_eq!(parse_ecm(&AX88179B_NCM), None);
+        assert_eq!(parse_ecm(&KEYBOARD_CONFIG), None);
+    }
+
+    #[test]
+    fn mac_string() {
+        let mut s = [0u8; 26];
+        s[0] = 26;
+        s[1] = DT_STRING;
+        for (i, ch) in "00D1fbF60A9b".bytes().enumerate() {
+            s[2 + 2 * i] = ch;
+        }
+        assert_eq!(parse_mac(&s), Some([0x00, 0xd1, 0xfb, 0xf6, 0x0a, 0x9b]));
+        s[4] = b'x';
+        assert_eq!(parse_mac(&s), None);
+        assert_eq!(parse_mac(&s[..20]), None);
     }
 }

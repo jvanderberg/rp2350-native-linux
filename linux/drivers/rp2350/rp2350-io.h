@@ -52,6 +52,8 @@
 #define RPIO_NET_JOIN_FAILS	0x06c
 #define RPIO_NET_CMD		0x070	/* Linux sets, core 1 clears */
 #define RPIO_NET_CMD_REJOIN	1	/* leave and join again (a test) */
+#define RPIO_NET_WIRED		0x074	/* core 1: 1 while a USB Ethernet adapter on the
+					 * host port carries eth0 (Wi-Fi stays joined) */
 #define RPIO_NET_SLOTS		4
 #define RPIO_NET_SLOT		0x600	/* u32 length, then the frame */
 #define RPIO_NET_FRAME_MAX	(RPIO_NET_SLOT - 4)
@@ -174,6 +176,22 @@
 #define RPIO_DBG_NET_RX_FRAMES	(RPIO_DBG + 0x4c)
 #define RPIO_DBG_NET_RX_HELD	(RPIO_DBG + 0x50)
 #define RPIO_DBG_NET_RX_DISCARDED (RPIO_DBG + 0x54)
+
+/* The USB port's devices in keyboard mode (rp2350-kbd's usb_devices), an
+ * entry for each of core 1's device slots, all zero while empty: vendor |
+ * product << 16; address | class << 8 | subclass << 16 | protocol << 24;
+ * configurations | interfaces << 8 | low speed << 16; the first four
+ * interfaces' classes, a byte each. */
+/* and the last RPIO_USB_PORTS_N devices plugged in on a hub's port (a ring,
+ * by RPIO_USB_PORTS_DONE): hub address | port << 8 | outcome << 16 (0
+ * attached, 0xff the port not enabled, else attach's step | error << 4);
+ * the port's status after */
+#define RPIO_USB_PORTS		(RPIO_DBG + 0x58)
+#define RPIO_USB_PORTS_N	4
+#define RPIO_USB_PORTS_DONE	(RPIO_DBG + 0x78)
+#define RPIO_USB_DEVS		0x3880
+#define RPIO_USB_DEV		16
+#define RPIO_USB_DEVS_N		8
 
 /* SD read slots: core 1 never writes Linux's RAM. It receives each block
  * of a read into one of RPIO_BLK_RD_SLOTS slots here, then sets the slot's
