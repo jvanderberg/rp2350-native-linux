@@ -1239,6 +1239,8 @@ static long glass_present(struct rp_glass_present __user *up, bool chase)
 		return -EINVAL;
 	if (!mm || !mm->context.atrans)
 		return -EINVAL;
+	if (mm->context.atrans->slot)
+		return -EOPNOTSUPP;
 	if (glass_rd(RP_GLASS_OWNER_OFF) != RP_GLASS_OWNER_FB)
 		return -EBUSY;
 	if (chase && !(glass_rd(RP_GLASS_FEATURES_OFF) & RP_GLASS_FEATURE_COPY))

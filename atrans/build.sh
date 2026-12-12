@@ -7,7 +7,7 @@
 #   toolchain  Buildroot for ATRANS programs -> /work/atrans-br (toolchain in
 #              host/, packages in target/)
 #   extras     the ATRANS tests and busybox, cross-compiled -> /work/atrans-extras
-#              (the extras/ programs are not in the image)
+#   pic        the r9 X clients and compiler for /out/tcc-root
 #   sysroot    /out/atrans-sysroot.tar.gz alone, for the host's Rust builds
 #              (needs only the toolchain)
 #   root       /out/atrans-root (+ /out/atrans-root.tar.gz, /out/atrans-sysroot.tar.gz)
@@ -119,6 +119,7 @@ sysroot() {
 case "$stage" in
   toolchain) toolchain;;
   extras) v3_default; extras;;
+  pic) PATH=$BR/host/bin:$PATH /native/atrans/hybrid/build-pic.sh /out/tcc-root/usr/bin;;
   root) root;;
   sysroot) sysroot;;
   all) toolchain; extras; root;;

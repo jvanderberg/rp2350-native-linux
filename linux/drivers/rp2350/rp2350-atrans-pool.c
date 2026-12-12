@@ -702,6 +702,43 @@ void atrans_pool_trim(unsigned long kva, unsigned long nsize)
 	mutex_unlock(&pool_mutex);
 }
 
+/* Opportunistic affinity move on return to user mode. Only use a free
+ * gap in the same pool. Never reclaim or displace a third process here.
+ * Like compaction this is UP/nonpreemptible, with no sleeping operations
+ * between the extent lookup and the list update. */
+bool atrans_pool_place(struct mm_struct *mm, unsigned long dst)
+{
+	unsigned long src = mm->context.atrans_kva;
+	struct pool *p = pool_of(src);
+	struct pool_ext *e, *x;
+	struct list_head *after;
+	unsigned int prev;
+	bool ok = false;
+
+	if (!p || !in_pool(p, dst) || !mutex_trylock(&pool_mutex))
+		return false;
+	e = ext_find(p, src);
+	if (!e || e->mm != mm || e->size > p->end - dst)
+		goto out;
+	after = &p->exts;
+	list_for_each_entry(x, &p->exts, list) {
+		if (x->kva >= dst + e->size)
+			break;
+		if (x->kva + x->size > dst)
+			goto out;
+		if (x != e)
+			after = &x->list;
+	}
+	prev = atrans_alloc_begin(false);
+	ok = move_ext(e, dst);
+	atrans_alloc_end(prev);
+	if (ok)
+		list_move(&e->list, after);
+out:
+	mutex_unlock(&pool_mutex);
+	return ok;
+}
+
 /*
  * Move current's data block (mm is current->mm) out of the high pool into
  * the pool in the kernel's RAM, compacting or growing that pool for room if

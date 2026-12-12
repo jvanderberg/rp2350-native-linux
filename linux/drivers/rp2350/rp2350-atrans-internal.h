@@ -130,6 +130,10 @@ struct rp2350_atrans_dev {
 
 /* per-process state beyond mm->context.atrans_kva/atrans_size */
 struct rp2350_atrans_mm {
+	/* v4 fixed-size private slot. Zero base denotes the legacy ABI. */
+	unsigned long slot;
+	unsigned long peer_base;
+	unsigned int peer_switches;
 	unsigned long stack_top;			/* lowest data-window p_vaddr */
 	struct atrans_text *text;			/* NULL: v2 single window */
 	struct rp2350_atrans_swap *swap;		/* rp2350-atrans-swap.c */
@@ -214,6 +218,8 @@ bool atrans_pool_extend(unsigned long kva, unsigned long nsize);
 void atrans_pool_trim(unsigned long kva, unsigned long nsize);
 void atrans_pool_own(unsigned long kva, struct mm_struct *mm, struct atrans_text *t);
 void atrans_pool_sync(void);	/* any move under way is done */
+void atrans_regroup(struct mm_struct *mm);
+bool atrans_pool_place(struct mm_struct *mm, unsigned long dst);
 bool atrans_pool_lower(struct mm_struct *mm);	/* current's block into the kernel's RAM */
 void atrans_pool_mark_free(u8 *cls, unsigned long start_pfn, unsigned long end_pfn);
 #define ATRANS_PICK_MAX	32				/* candidates atrans_pool_pick takes */

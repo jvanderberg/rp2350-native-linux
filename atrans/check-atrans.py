@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""check-atrans.py FILE...: checks ELF files against the ATRANS v2/v3 contract.
+"""check-atrans.py FILE...: checks ELF files against the ATRANS v2/v3/v4 contract.
 
   - static ELF32 ET_EXEC EM_ARM, EABI5, no PT_INTERP/PT_DYNAMIC
   - every PT_LOAD inside the data window [0x11000000, 0x11400000) or (v3)
@@ -68,6 +68,7 @@ def check(path):
         errs.append("not EABI5 (e_flags %#x)" % info["flags"])
     if info["flags"] & 0x400:
         errs.append("hard-float ABI")
+    slots = []
     loads = []   # (start, end, filesz, writable)
     for (p_type, _, p_vaddr, _, p_filesz, p_memsz, p_flags, _) in info["phs"]:
         if p_type == 3:
@@ -75,6 +76,8 @@ def check(path):
         elif p_type == 2:
             errs.append("has PT_DYNAMIC")
         elif p_type == 1 and p_memsz:
+            if p_flags & 0x10000000 and LO <= p_vaddr < HI:
+                slots.append((p_vaddr, p_filesz, p_memsz, p_flags))
             loads.append((p_vaddr, p_vaddr + p_memsz, p_filesz, bool(p_flags & 2)))
     if not loads:
         errs.append("no PT_LOAD")
@@ -111,6 +114,16 @@ def check(path):
         filesz = sum(s for _, _, s, _ in loads)
         summary = "v2: image %#x-%#x (%d KiB, %d KiB in file), stack %d KiB" % (
             lo, hi, (hi - lo + 1023) // 1024, (filesz + 1023) // 1024, (lo - LO) // 1024)
+
+    if slots:
+        small = slots == [(LO + 16384, 0, 4096, 0x10000006)]
+        addr, filesz, memsz, flags = slots[0]
+        pic = (addr == LO + 65536 and flags == 0x30000006 and
+               12 <= filesz <= memsz <= 512 * 1024)
+        if (len(slots) != 1 or not (small or pic) or len(data) != 1 or sram
+                or not any(a <= (info["entry"] & ~1) < b for a, b, _, _ in text)):
+            errs.append("invalid v4 private slot or entry")
+        summary = summary.replace("v3:", "v4 r9:", 1)
 
     syms = subprocess.run([READELF, "-sW", path], capture_output=True, text=True).stdout
     mapping = re.findall(r"\s\$([atd])(?:\.\S*)?$", syms, re.M)

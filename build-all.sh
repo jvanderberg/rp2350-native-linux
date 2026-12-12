@@ -6,7 +6,7 @@
 #      downloads the busybox source busybox-atrans is built from
 #   2. the ATRANS toolchain and packages, claude-guest-mcp
 #      -> out/atrans-root, out/atrans-sysroot.tar.gz
-#   3. tcc for the board against that sysroot, the lean tree -> out/tcc-root
+#   3. tcc for the board against that sysroot, plus v4 programs -> out/tcc-root
 #   4. the pins userland (libpio, MicroPython, ...; PIO tests built by the
 #      ATRANS gcc and by tcc) -> out/pins-root
 #   5. the root filesystem again, with the three trees, and the kernel
@@ -40,6 +40,7 @@ fi
 tcc/run-host.sh sh /native/tcc/import-sysroot.sh /native/out/atrans-sysroot.tar.gz
 tcc/run-host.sh sh /native/tcc/host-build.sh
 BOARD_LIBC=/usr/lib/atrans tcc/run-host.sh sh /native/tcc/native-build.sh /native/out/tcc-root
+atrans/run-build.sh pic
 step "4/6 pins"
 pins/run-build.sh root
 step "5/6 rootfs with the trees, kernel"

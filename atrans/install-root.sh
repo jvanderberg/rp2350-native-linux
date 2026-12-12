@@ -42,6 +42,7 @@ ln -sfn /home/dropbear "$ROOT/etc/dropbear"
 
 # xauth, the ATRANS tests and busybox (build-extras.sh)
 cp -a "$EX/usr" "$ROOT/"
+install -m 755 /native/atrans/hybrid/S98hybrid "$ROOT/etc/init.d/S98hybrid"
 # claude-remote: the script and claude-guest-mcp (Rust, built on the host)
 install -m 755 /native/claude-remote/claude-remote "$ROOT/usr/bin/claude-remote"
 install -m 755 /out/atrans-cargo/thumbv7m-none-eabi/release/claude-guest-mcp "$ROOT/usr/bin/claude-guest-mcp"

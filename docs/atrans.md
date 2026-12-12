@@ -19,6 +19,10 @@ The driver is `linux/drivers/rp2350/rp2350-atrans.c`, and
 blocks from is `rp2350-atrans-pool.c` ([memory.md](memory.md)); whole-process
 swap is `rp2350-atrans-swap.c` ([atrans-swap.md](atrans-swap.md)).
 
+The opt-in [v4 Linux pilot](../atrans/hybrid/README.md) assigns each exec a
+stable private slot and uses r9 for globals. Compatible slots can share
+both translations across a switch. The default ABI is described below.
+
 ## The ABI
 
 An ATRANS program is a static ELF32 `ET_EXEC`, `EM_ARM`, Thumb-2 ARMv7-M

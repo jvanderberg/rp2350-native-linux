@@ -9,9 +9,10 @@ mappings. Frequent pipe traffic is uncommon in the intended use of this
 board. We need evidence of a benefit during ordinary use before taking on
 another ABI.
 
-This note records a local prototype based on `c7bdf8b9`. The documentation
-commit stands alone. The experimental code and board images were left in
-the development worktree.
+The prototype builds on `c7bdf8b9`. See the [Linux pilot](../atrans/hybrid/README.md)
+for build and test instructions, the [globals benchmark](../tests/globals/README.md)
+for addressing costs and the [standalone supervisor](../tests/hybrid/README.md)
+for compaction and affinity tests. Generated board images stay out of Git.
 
 ## What we tried
 

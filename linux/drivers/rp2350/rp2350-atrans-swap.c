@@ -1144,6 +1144,9 @@ static bool mm_idle(struct mm_struct *mm, unsigned int *ntasks, unsigned long *s
 	int class = K_STOPPED;
 	u64 last = 0;
 
+	/* v4 uses a shifted private slot. The swap image still assumes offset zero. */
+	if (mm->context.atrans->slot)
+		return false;
 	*ntasks = 0;
 	*sp = 0;
 	for_each_process_thread(g, t) {
@@ -2168,6 +2171,11 @@ int rp2350_atrans_swap_self(int how)
 void rp2350_atrans_swap_user(void)
 {
 	struct mm_struct *mm = current->mm;
+
+	if (mm && mm->context.atrans && mm->context.atrans->slot) {
+		atrans_regroup(mm);
+		return;
+	}
 
 	if (!mm || !mm->context.atrans || !READ_ONCE(mm->context.atrans->swap))
 		return;

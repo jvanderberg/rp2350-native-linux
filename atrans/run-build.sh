@@ -1,11 +1,12 @@
 #!/usr/bin/env bash
 # Host wrapper: build the ATRANS toolchain and programs in Docker.
-# Usage: atrans/run-build.sh [all|toolchain|sysroot|extras|root|shell]
+# Usage: atrans/run-build.sh [all|toolchain|sysroot|extras|pic|root|shell]
 #   toolchain  gcc + musl (static, Thumb-2 ARMv7-M, soft-float, the ATRANS
 #              v3 layout) and the Buildroot packages (tmux, dropbear, ...)
 #   sysroot    out/atrans-sysroot.tar.gz, which the host's Rust builds link with
 #   extras     the ATRANS tests, busybox, claude-guest-mcp and crystalx (the
 #              last two built here, with host Rust)
+#   pic        v4 X clients and compiler in out/tcc-root after native-build.sh
 #   root       out/atrans-root/ and its tarballs
 #   shell      a shell in the container with the toolchain on PATH
 #   make ARGS  make in the Buildroot output, e.g. make dropbear-dirclean all
@@ -17,8 +18,8 @@ set -euo pipefail
 cd "$(dirname "$0")"
 . ../tools/preflight.sh
 stage=${1:-all}
-case "$stage" in all|toolchain|sysroot|extras|root|shell|make) ;; *)
-  echo "Usage: $0 [all|toolchain|sysroot|extras|root|shell|make ARGS...]" >&2; exit 2;;
+case "$stage" in all|toolchain|sysroot|extras|pic|root|shell|make) ;; *)
+  echo "Usage: $0 [all|toolchain|sysroot|extras|pic|root|shell|make ARGS...]" >&2; exit 2;;
 esac
 for tool in git docker; do need_tool "$tool" 'See README.md.'; done
 docker info >/dev/null || { echo 'Start Docker and retry.' >&2; exit 1; }

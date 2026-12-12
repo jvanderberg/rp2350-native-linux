@@ -2,8 +2,8 @@
 # build-extras.sh BR OUT: cross-compiles the ATRANS tests and busybox with
 # the ATRANS toolchain (atrans-gcc on PATH, BR = its Buildroot output) into
 # the tree OUT. The programs in extras/ are not in the image (they are
-# built on the board, extras/README.md), but for glassterm; and the X
-# server, crystalx, built on the host.
+# built on the board, extras/README.md), except for glassterm,
+# the hybrid samples and the host-built crystalx tools and config.
 # Runs in the container; the repository is at /native, read-only.
 set -euo pipefail
 BR=$1 OUT=$2
@@ -60,6 +60,9 @@ else
   echo "build-extras: no $CFG (extras/config/build.sh board)" >&2
   exit 1
 fi
+
+# Shared-text v4 pilot, including the two freestanding samples.
+/native/atrans/hybrid/build.sh "$OUT/usr/bin"
 
 # ATRANS tests (tests/README in this directory)
 for t in "$T"/*.c; do

@@ -1,0 +1,22 @@
+#!/bin/sh
+# Optional board regression run. Normal boots leave the samples idle.
+[ "$1" = start ] && grep -qw 'hybrid[.]smoke=1' /proc/cmdline || exit 0
+(
+    set -e
+    trap 'rc=$?; if [ "$rc" -ne 0 ]; then echo "smoke failed ($rc)"; fi' EXIT
+    echo 'hybrid smoke start'
+    /usr/bin/hybrid-test
+    /usr/bin/hybrid-mandel 30 >/run/hybrid-mandel.txt
+    test "$(wc -c </run/hybrid-mandel.txt)" -eq 2212
+    set -- $(cksum /run/hybrid-mandel.txt)
+    test "$1" = 1195226944
+    echo "mandel PASS checksum $1"
+    /usr/bin/hybrid-bogomips
+    grep '^hybrid ' /proc/atrans
+    /usr/bin/forktest3 startup
+    if grep -qw 'hybrid[.]heavy=1' /proc/cmdline; then
+        /usr/share/hybrid/heavy.sh
+    fi
+    sync
+    echo 'hybrid smoke complete'
+) 2>&1 | while IFS= read -r line; do echo "hybrid: $line" >/dev/kmsg; done

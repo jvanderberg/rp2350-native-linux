@@ -33,7 +33,11 @@
  *   untranslated alias.
  * - exit: write back (if loaded), unmap, free.
  *
- * Cache rules (the XIP cache is virtually tagged, write-back): lines tagged
+ * v4 pilot: each private slot has a stable VA. Compatible processes
+ * share both translations and switch only MPU ranges. Any active slot
+ * can have dirty lines until the next flush, including noncurrent slots.
+ *
+ * Legacy cache rules (the XIP cache is virtually tagged, write-back): lines tagged
  * with window addresses only ever belong to the loaded block (every ATRANS4
  * change is preceded by a full clean + invalidate), so an unloaded block can
  * be read and written through the uncached alias. A block newly taken from
@@ -94,6 +98,26 @@ static DEFINE_MUTEX(utext_mutex);
 
 unsigned long loaded;			/* kva of the block ATRANS4 maps, 0: none */
 static unsigned long loaded_text;	/* kva of the text block ATRANS7 maps */
+
+/* A v4 task keeps its virtual slot across fork and pool moves. Dirty
+ * lines can belong to ANY slot in the active translation. Drain them
+ * before moving, freeing or accessing a peer through the physical alias. */
+static unsigned long group_base;
+static unsigned long group_hits, group_misses, group_execs, group_moves;
+static unsigned long group_attempts, group_joins;
+#define GROUP_THRESHOLD 32
+
+static inline unsigned long slot_base(struct mm_struct *mm)
+{
+	struct rp2350_atrans_mm *a = mm ? mm->context.atrans : NULL;
+
+	return a && a->slot ? a->slot : ATRANS_WINDOW;
+}
+
+static inline unsigned long group_for(struct mm_struct *mm)
+{
+	return mm->context.atrans_kva - (slot_base(mm) - ATRANS_WINDOW);
+}
 
 static inline unsigned long mm_tsize(struct mm_struct *mm)
 {
@@ -174,6 +198,7 @@ void xip_flush_all(void)
 #define RLAR_EN		BIT(0)		/* AttrIndx 0 */
 #define MAIR_NORMAL_WT	0xaa		/* as the default map's Code region */
 
+static unsigned long mpu_base = ATRANS_WINDOW;
 static unsigned long mpu_size;		/* size of the window the MPU allows, 0: MPU off */
 static unsigned long mpu_tsize;		/* size of the text region allowed */
 static unsigned long mpu_hsize;		/* size of the SRAM text region allowed */
@@ -182,17 +207,21 @@ static unsigned long mpu_hsize;		/* size of the SRAM text region allowed */
 void mpu_confine(struct mm_struct *mm)
 {
 	unsigned long size = mm && mm->context.atrans_kva ? mm->context.atrans_size : 0;
+	unsigned long base = slot_base(mm);
 	unsigned long tsize = size ? mm_tsize(mm) : 0;
 	unsigned long hsize = size ? mm_hsize(mm) : 0;
 
 	rp2350_atrans_dev_mpu(size ? mm : NULL);	/* device ranges, regions 5-7 */
-	if (size == mpu_size && tsize == mpu_tsize && hsize == mpu_hsize)
+	if (base == mpu_base && size == mpu_size && tsize == mpu_tsize && hsize == mpu_hsize)
 		return;
 	writel_relaxed(0, M33_MPU_CTRL);
 	if (size) {
 		writel_relaxed(0, M33_MPU_RNR);
-		writel_relaxed((ATRANS_WINDOW + ATRANS_TPSIZE) | RBAR_AP_RW_ANY, M33_MPU_RBAR);
-		writel_relaxed(((ATRANS_WINDOW + size - 1) & ~0x1fUL) | RLAR_EN, M33_MPU_RLAR);
+		writel_relaxed((base + ATRANS_TPSIZE) | RBAR_AP_RW_ANY, M33_MPU_RBAR);
+		writel_relaxed(((base + size - 1) & ~0x1fUL) | RLAR_EN, M33_MPU_RLAR);
+		writel_relaxed(1, M33_MPU_RNR);
+		writel_relaxed(base | RBAR_AP_RO_ANY, M33_MPU_RBAR);
+		writel_relaxed(base | RLAR_EN, M33_MPU_RLAR);
 		writel_relaxed(2, M33_MPU_RNR);
 		writel_relaxed(ATRANS_TEXT | RBAR_AP_RO_ANY, M33_MPU_RBAR);
 		writel_relaxed(tsize ? ((ATRANS_TEXT + tsize - 1) & ~0x1fUL) | RLAR_EN : 0, M33_MPU_RLAR);
@@ -204,6 +233,7 @@ void mpu_confine(struct mm_struct *mm)
 	}
 	dsb(sy);
 	isb();
+	mpu_base = base;
 	mpu_size = size;
 	mpu_tsize = tsize;
 	mpu_hsize = hsize;
@@ -217,7 +247,26 @@ void atrans_map(unsigned long kva, unsigned long size)
 
 	writel_relaxed(v, QMI_ATRANS4);
 	readl_relaxed(QMI_ATRANS4);
+	group_base = 0;
 	loaded = kva;
+}
+
+static void map_mm(struct mm_struct *mm)
+{
+	unsigned long kva = mm->context.atrans_kva;
+
+	if (mm->context.atrans->slot) {
+		unsigned long base = group_for(mm);
+		u32 v = (ATRANS_PAGES << 16) |
+			(((base - CONFIG_DRAM_BASE) >> PAGE_SHIFT) & 0xfff);
+
+		writel_relaxed(v, QMI_ATRANS4);
+		readl_relaxed(QMI_ATRANS4);
+		group_base = base;
+		loaded = kva;
+	} else {
+		atrans_map(kva, mm->context.atrans_size);
+	}
 }
 
 /*
@@ -253,7 +302,7 @@ void tp_store(unsigned long tp)
 		dsb(sy);
 		isb();
 	}
-	*(volatile unsigned long *)ATRANS_TP = tp;
+	*(volatile unsigned long *)mpu_base = tp;
 	if (mpu_size) {
 		writel_relaxed(M33_MPU_PRIVDEFENA | M33_MPU_ENABLE, M33_MPU_CTRL);
 		dsb(sy);
@@ -283,7 +332,7 @@ void rp2350_atrans_set_tls(unsigned long tp)
  */
 unsigned long rp2350_atrans_stkerr_frame(void)
 {
-	volatile unsigned long *f = (volatile unsigned long *)ATRANS_TP;
+	volatile unsigned long *f = (volatile unsigned long *)mpu_base;
 	struct mm_struct *mm = current->mm;
 	int i;
 
@@ -298,7 +347,38 @@ unsigned long rp2350_atrans_stkerr_frame(void)
 	writel_relaxed(M33_MPU_PRIVDEFENA | M33_MPU_ENABLE, M33_MPU_CTRL);
 	dsb(sy);
 	isb();
-	return ATRANS_TP;
+	return mpu_base;
+}
+
+/* Count repeated transitions to the same translation, retaining no task
+ * pointers. Defer copies until after scheduler locks have been dropped. */
+static void group_observe(struct mm_struct *next)
+{
+	struct rp2350_atrans_mm *a = next->context.atrans;
+
+	if (!group_base || loaded_text != a->text->kva || group_for(next) == group_base ||
+	    loaded - group_base == a->slot - ATRANS_WINDOW) {
+		a->peer_switches = 0;
+		return;
+	}
+	if (a->peer_base != group_base) {
+		a->peer_base = group_base;
+		a->peer_switches = 0;
+	}
+	if (a->peer_switches < GROUP_THRESHOLD)
+		a->peer_switches++;
+}
+
+void atrans_regroup(struct mm_struct *mm)
+{
+	struct rp2350_atrans_mm *a = mm->context.atrans;
+
+	if (a->peer_switches < GROUP_THRESHOLD)
+		return;
+	a->peer_switches = 0;
+	group_attempts++;
+	if (atrans_pool_place(mm, a->peer_base + (a->slot - ATRANS_WINDOW)))
+		group_joins++;
 }
 
 static int atrans_thread_notify(struct notifier_block *nb, unsigned long cmd, void *t)
@@ -310,8 +390,11 @@ static int atrans_thread_notify(struct notifier_block *nb, unsigned long cmd, vo
 		return NOTIFY_DONE;
 	/* THREAD_INFO_IN_TASK; switch_mm has already loaded the block */
 	mm = container_of(ti, struct task_struct, thread_info)->mm;
-	if (mm && mm->context.atrans_kva && mm->context.atrans_kva == loaded)
+	if (mm && mm->context.atrans_kva && mm->context.atrans_kva == loaded) {
 		tp_store(ti->tp_value[0]);
+		if (mm->context.atrans->peer_switches >= GROUP_THRESHOLD)
+			set_ti_thread_flag(ti, TIF_NOTIFY_RESUME);
+	}
 	return NOTIFY_DONE;
 }
 
@@ -337,12 +420,20 @@ void rp2350_atrans_switch(struct mm_struct *next)
 		local_irq_restore(flags);
 		return;
 	}
-	if (kva != loaded) {
+	if (kva != loaded && next->context.atrans->slot)
+		group_observe(next);
+	if (kva != loaded && next->context.atrans->slot && group_base &&
+	    group_for(next) == group_base && next->context.atrans->text->kva == loaded_text) {
+		loaded = kva;
+		group_hits++;
+	} else if (kva != loaded) {
+		if (next->context.atrans->slot)
+			group_misses++;
 		/* one flush covers both windows; ATRANS7 is only rewritten
 		 * when the program differs */
 		c0 = cycles();
 		xip_flush_all();
-		atrans_map(kva, next->context.atrans_size);
+		map_mm(next);
 		text_map(next);
 		c = cycles() - c0;
 		st.switches++;
@@ -413,8 +504,8 @@ bool rp2350_atrans_access_ok(unsigned long addr, unsigned long size)
 	/* not the thread pointer word: user mode may not write it, and a
 	 * privileged write there faults (MPU region 1 is read-only) */
 	win = mm->context.atrans_size;
-	if (addr >= ATRANS_WINDOW + ATRANS_TPSIZE && size <= win &&
-	    addr - ATRANS_WINDOW <= win - size)
+	if (addr >= slot_base(mm) + ATRANS_TPSIZE && size <= win &&
+	    addr - slot_base(mm) <= win - size)
 		return true;
 	/* the shared text and SRAM text, for reading: the write paths (put_user,
 	 * copy_to_user, clear_user, futex ops) refuse them, patched in
@@ -455,7 +546,7 @@ bool rp2350_atrans_gone(unsigned long addr)
 		return !a || !a->text || !READ_ONCE(a->text->kva) ||
 		       addr - ATRANS_TEXT >= a->text->size;
 	}
-	return addr - ATRANS_WINDOW >= mm->context.atrans_size;
+	return addr - slot_base(mm) >= mm->context.atrans_size;
 }
 EXPORT_SYMBOL(rp2350_atrans_gone);
 
@@ -485,7 +576,7 @@ unsigned long rp2350_atrans_task_size_max(void)
 	if (!mm || !mm->context.atrans)
 		return TASK_SIZE;
 	atrans_self_in(mm, ATRANS_SWIN_UACCESS);	/* back from swap */
-	return ATRANS_WINDOW + mm->context.atrans_size;
+	return slot_base(mm) + mm->context.atrans_size;
 }
 EXPORT_SYMBOL(rp2350_atrans_task_size_max);
 
@@ -522,8 +613,8 @@ int rp2350_atrans_sp_ok(struct mm_struct *mm, unsigned long sp)
 		return 1;
 	if (mm == current->mm)
 		atrans_self_in(mm, ATRANS_SWIN_UACCESS);	/* clone: back from swap */
-	return sp >= ATRANS_WINDOW + ATRANS_TPSIZE + 40 &&
-	       sp <= ATRANS_WINDOW + mm->context.atrans_size;
+	return sp >= slot_base(mm) + ATRANS_TPSIZE + 40 &&
+	       sp <= slot_base(mm) + mm->context.atrans_size;
 }
 
 /*
@@ -1155,7 +1246,9 @@ bool atrans_block_move(struct mm_struct *mm, struct atrans_text *t, unsigned lon
 		self = cur && cur->context.atrans && cur->context.atrans->text == t;
 	}
 	local_irq_save(flags);
-	if (self || (mm && loaded == src) || (t && loaded_text == src))
+	if (mm && mm->context.atrans->slot)
+		group_moves++;
+	if (self || (mm && mm->context.atrans->slot) || (mm && loaded == src) || (t && loaded_text == src))
 		xip_flush_all();	/* its window lines to PSRAM */
 	if (mm && loaded == src)
 		atrans_map(0, 0);
@@ -1182,7 +1275,7 @@ bool atrans_block_move(struct mm_struct *mm, struct atrans_text *t, unsigned lon
 	 * (ensure_loaded).
 	 */
 	if (self && cur->context.atrans_kva) {
-		atrans_map(cur->context.atrans_kva, cur->context.atrans_size);
+		map_mm(cur);
 		text_map(cur);
 		mpu_confine(cur);
 		tp_store(current_thread_info()->tp_value[0]);
@@ -1214,7 +1307,9 @@ static void set_end_brk(struct mm_struct *mm)
 	struct rp2350_atrans_mm *a = mm->context.atrans;
 	unsigned long first = find_first_bit(a->map, ATRANS_PAGES);
 
-	mm->context.end_brk = ATRANS_WINDOW + (first << PAGE_SHIFT);
+	if (a->slot)
+		first = min(first, (ATRANS_WEND - a->slot) >> PAGE_SHIFT);
+	mm->context.end_brk = slot_base(mm) + (first << PAGE_SHIFT);
 }
 
 /*
@@ -1285,7 +1380,7 @@ void ensure_loaded(struct mm_struct *mm)
 	local_irq_save(flags);
 	if (loaded != mm->context.atrans_kva) {
 		xip_flush_all();
-		atrans_map(mm->context.atrans_kva, mm->context.atrans_size);
+		map_mm(mm);
 		text_map(mm);
 		mpu_confine(mm);
 		tp_store(current_thread_info()->tp_value[0]);
@@ -1333,9 +1428,9 @@ static int atrans_grow(struct mm_struct *mm, unsigned long need, unsigned long *
 	need = PAGE_ALIGN(need);
 	if (need <= old)
 		return 0;
-	if (need > ATRANS_MAX || mm != current->mm)
+	if (need > ATRANS_WEND - slot_base(mm) || mm != current->mm)
 		return -ENOMEM;
-	size = grow_target(old, need);
+	size = min(grow_target(old, need), ATRANS_WEND - slot_base(mm));
 	/* in place, when the pages after the block are free (in the pool: can
 	 * be made free, moving this block too): no copy, and no second block
 	 * while the first is still held */
@@ -1357,6 +1452,23 @@ static int atrans_grow(struct mm_struct *mm, unsigned long need, unsigned long *
 	okva = mm->context.atrans_kva;		/* the pool may have moved it */
 	if (n) {
 in_place:
+		if (mm->context.atrans->slot) {
+			/* An MPU expansion makes the entire new tail accessible.
+			 * Clear it before exposing the additional pages. */
+			local_irq_save(flags);
+			xip_flush_all();
+			local_irq_restore(flags);
+			memset(notrans(okva) + old, 0, size - old);
+			dsb(sy);
+			local_irq_save(flags);
+			set_block(mm, okva, size);
+			map_mm(mm);
+			text_map(mm);
+			mpu_confine(mm);
+			tp_store(current_thread_info()->tp_value[0]);
+			*clean = slot_base(mm) + old;
+			goto expanded;
+		}
 		local_irq_save(flags);
 		/*
 		 * Pages from the page allocator may have stale lines under
@@ -1383,6 +1495,7 @@ in_place:
 			set_block(mm, okva, size);
 			mpu_confine(mm);
 		}
+expanded:
 		local_irq_restore(flags);
 		if (atrans_pool_has(okva))
 			atrans_pool_own(okva, mm, NULL);
@@ -1390,7 +1503,7 @@ in_place:
 		st.grows_inplace++;
 		return 0;
 	}
-	size = grow_target(old, need);
+	size = min(grow_target(old, need), ATRANS_WEND - slot_base(mm));
 	prev = atrans_alloc_begin(true);		/* the pool may move this block meanwhile */
 	kva = block_alloc(size);
 	if (!kva && size > need)
@@ -1419,16 +1532,26 @@ in_place:
 	c0 = cycles();
 	/* nothing below sleeps: no other task can touch the window meanwhile;
 	 * copy_used() already flushed the window lines of the old block */
-	n = copy_used(mm, kva, current_pt_regs()->ARM_sp);
+	if (mm->context.atrans->slot) {
+		local_irq_save(flags);
+		xip_flush_all();
+		local_irq_restore(flags);
+		psram_move(notrans(kva), notrans(okva), old);
+		memset(notrans(kva) + old, 0, size - old);
+		dsb(sy);
+		n = old;
+	} else {
+		n = copy_used(mm, kva, current_pt_regs()->ARM_sp);
+	}
 	local_irq_save(flags);
-	atrans_map(kva, size);
 	set_block(mm, kva, size);
+	map_mm(mm);
 	mpu_confine(mm);
 	tp_store(current_thread_info()->tp_value[0]);	/* not copied */
 	local_irq_restore(flags);
 	if (atrans_pool_has(kva))
 		atrans_pool_own(kva, mm, NULL);
-	*clean = ATRANS_WINDOW + ATRANS_TPSIZE;		/* (tp_store's line) */
+	*clean = slot_base(mm) + ATRANS_TPSIZE;		/* (tp_store's line) */
 	block_free(okva, old);
 	c = cycles() - c0;
 	st.grows++;
@@ -1479,7 +1602,7 @@ static void atrans_maybe_shrink(struct mm_struct *mm)
 	unsigned long size = mm->context.atrans_size, kva = mm->context.atrans_kva;
 	unsigned long used, nsize, flags;
 
-	if (mm != current->mm)
+	if (mm != current->mm || mm->context.atrans->slot)
 		return;
 	used = max(used_top(mm), PAGE_ALIGN(sp_top(mm))) - ATRANS_WINDOW;
 	if (size - used < max(ATRANS_SHRINK, size / 4))
@@ -1991,7 +2114,7 @@ static void win_drop(unsigned long a, unsigned long b)
 /* the uncached alias of window address addr of mm's block */
 static inline void *win_nc(struct mm_struct *mm, unsigned long addr)
 {
-	return notrans(mm->context.atrans_kva) + (addr - ATRANS_WINDOW);
+	return notrans(mm->context.atrans_kva) + (addr - slot_base(mm));
 }
 
 /*
@@ -2067,8 +2190,8 @@ unsigned long rp2350_atrans_brk(struct mm_struct *mm, unsigned long brk)
 		goto out;		/* swapped out while waiting for the lock: no room */
 	if (brk < mm->start_brk || brk > mm->context.end_brk)
 		goto out;
-	if (brk > ATRANS_WINDOW + mm->context.atrans_size &&
-	    atrans_grow(mm, brk - ATRANS_WINDOW, &clean))
+	if (brk > slot_base(mm) + mm->context.atrans_size &&
+	    atrans_grow(mm, brk - slot_base(mm), &clean))
 		goto out;
 	if (brk > mm->brk)
 		win_zero(mm, mm->brk, brk - mm->brk, clean);	/* may reuse unmapped pages */
@@ -2141,12 +2264,14 @@ unsigned long rp2350_atrans_mmap(struct file *file, unsigned long addr, unsigned
 {
 	struct mm_struct *mm = current->mm;
 	struct rp2350_atrans_mm *a = mm->context.atrans;
-	unsigned long lo = (PAGE_ALIGN(mm->brk) - ATRANS_WINDOW) >> PAGE_SHIFT, n, t;
+	unsigned long lo = (PAGE_ALIGN(mm->brk) - slot_base(mm)) >> PAGE_SHIFT, n, t;
 	unsigned long clean = ATRANS_WEND;
 	long first;
 	ssize_t got = 0;
 	unsigned long dev;
 
+	if (a->slot && file && !S_ISREG(file_inode(file)->i_mode))
+		return -EOPNOTSUPP;
 	/* a device that maps directly (/dev/pioN): rp2350-atrans-dev.c */
 	dev = rp2350_atrans_dev_mmap(file, len, prot, flags, pgoff);
 	if (dev != (unsigned long)-ENOSYS)
@@ -2165,11 +2290,11 @@ unsigned long rp2350_atrans_mmap(struct file *file, unsigned long addr, unsigned
 	if (flags & MAP_FIXED) {
 		if (addr & ~PAGE_MASK)
 			return -EINVAL;
-		if (addr < ATRANS_WINDOW + (lo << PAGE_SHIFT) || addr - ATRANS_WINDOW > ATRANS_MAX - len)
+		if (addr < slot_base(mm) + (lo << PAGE_SHIFT) || addr - slot_base(mm) > ATRANS_MAX - len)
 			return -ENOMEM;
-		first = (addr - ATRANS_WINDOW) >> PAGE_SHIFT;
-		if (addr + len > ATRANS_WINDOW + mm->context.atrans_size &&
-		    atrans_grow(mm, addr + len - ATRANS_WINDOW, &clean))
+		first = (addr - slot_base(mm)) >> PAGE_SHIFT;
+		if (addr + len > slot_base(mm) + mm->context.atrans_size &&
+		    atrans_grow(mm, addr + len - slot_base(mm), &clean))
 			return -ENOMEM;
 	} else if (mmap_low) {
 		unsigned long lo2 = lo + (ATRANS_BRKROOM >> PAGE_SHIFT);
@@ -2200,7 +2325,7 @@ unsigned long rp2350_atrans_mmap(struct file *file, unsigned long addr, unsigned
 				return -ENOMEM;
 		}
 	}
-	addr = ATRANS_WINDOW + ((unsigned long)first << PAGE_SHIFT);
+	addr = slot_base(mm) + ((unsigned long)first << PAGE_SHIFT);
 	if (file) {
 		got = win_read(mm, file, addr, len, (loff_t)pgoff << PAGE_SHIFT, clean);
 		if (got < 0)
@@ -2236,12 +2361,14 @@ unsigned long rp2350_atrans_mremap(unsigned long addr, unsigned long old_len,
 {
 	struct mm_struct *mm = current->mm;
 	struct rp2350_atrans_mm *a = mm->context.atrans;
-	unsigned long lo = (PAGE_ALIGN(mm->brk) - ATRANS_WINDOW) >> PAGE_SHIFT;
+	unsigned long lo = (PAGE_ALIGN(mm->brk) - slot_base(mm)) >> PAGE_SHIFT;
 	unsigned long lo2 = lo + (ATRANS_BRKROOM >> PAGE_SHIFT);
 	unsigned long top = mm->context.atrans_size >> PAGE_SHIFT;
 	unsigned long first, on, nn, up, down, clean = ATRANS_WEND;
 	long to;
 
+	if (a->slot)
+		return -ENOMEM;
 	if (atrans_self_in(mm, ATRANS_SWIN_LOCKED))
 		return -ENOMEM;
 	if (flags & ~MREMAP_MAYMOVE)
@@ -2250,10 +2377,10 @@ unsigned long rp2350_atrans_mremap(unsigned long addr, unsigned long old_len,
 	new_len = PAGE_ALIGN(new_len);
 	if (!old_len || !new_len || offset_in_page(addr))
 		return -EINVAL;
-	if (addr < ATRANS_WINDOW + (lo << PAGE_SHIFT) || addr - ATRANS_WINDOW > ATRANS_MAX - old_len ||
+	if (addr < slot_base(mm) + (lo << PAGE_SHIFT) || addr - slot_base(mm) > ATRANS_MAX - old_len ||
 	    new_len > ATRANS_MAX)
 		return -EFAULT;
-	first = (addr - ATRANS_WINDOW) >> PAGE_SHIFT;
+	first = (addr - slot_base(mm)) >> PAGE_SHIFT;
 	on = old_len >> PAGE_SHIFT;
 	nn = new_len >> PAGE_SHIFT;
 	if (first + on > top || find_next_zero_bit(a->map, first + on, first) < first + on)
@@ -2298,7 +2425,7 @@ unsigned long rp2350_atrans_mremap(unsigned long addr, unsigned long old_len,
 	}
 	ensure_loaded(mm);
 	if (to != first) {
-		unsigned long dst = ATRANS_WINDOW + ((unsigned long)to << PAGE_SHIFT);
+		unsigned long dst = slot_base(mm) + ((unsigned long)to << PAGE_SHIFT);
 
 		/* through the window: its lines of either range stay right */
 		memmove((void *)dst, (void *)addr, old_len);
@@ -2329,10 +2456,10 @@ int rp2350_atrans_munmap(struct mm_struct *mm, unsigned long start, size_t len)
 	end = PAGE_ALIGN(start + len);
 	if (end <= start)
 		return -EINVAL;
-	if (start >= ATRANS_WEND || end <= ATRANS_WINDOW)
+	if (start >= ATRANS_WEND || end <= slot_base(mm))
 		return 0;			/* nothing of ours there: not an error */
-	first = start < ATRANS_WINDOW ? 0 : (start - ATRANS_WINDOW) >> PAGE_SHIFT;
-	last = min(ATRANS_PAGES, (end - ATRANS_WINDOW) >> PAGE_SHIFT);
+	first = start < slot_base(mm) ? 0 : (start - slot_base(mm)) >> PAGE_SHIFT;
+	last = min(ATRANS_PAGES, (end - slot_base(mm)) >> PAGE_SHIFT);
 	bitmap_clear(a->map, first, last - first);
 	set_end_brk(mm);
 	st.munmaps++;
@@ -2398,10 +2525,15 @@ int rp2350_atrans_dup(struct mm_struct *oldmm, struct mm_struct *mm)
 	a->keep = NULL;			/* (its swap slots are the parent's) */
 	a->text_out = false;
 	a->zkey = 0;
+	a->peer_switches = 0;
 	if (a->text)
 		text_hold(a->text);		/* shared, not copied */
 	rp2350_atrans_dev_dup(a);		/* the same device ranges */
 	mm->context.atrans = a;			/* exit_mmap frees it on failure */
+	if (a->slot) {
+		used = size = oldmm->context.atrans_size;
+		goto allocate;
+	}
 	used = used_top(oldmm);
 	{
 		unsigned long sp = current_pt_regs()->ARM_sp;
@@ -2411,6 +2543,7 @@ int rp2350_atrans_dup(struct mm_struct *oldmm, struct mm_struct *mm)
 	}
 	used -= ATRANS_WINDOW;
 	size = min(oldmm->context.atrans_size, PAGE_ALIGN(used + ATRANS_SLACK));
+allocate:
 	kva = block_alloc(size);
 	if (!kva && size > used)
 		kva = block_alloc(size = used);
@@ -2423,7 +2556,18 @@ int rp2350_atrans_dup(struct mm_struct *oldmm, struct mm_struct *mm)
 	}
 	ensure_loaded(oldmm);
 	c0 = cycles();
-	n = copy_used(oldmm, kva, current_pt_regs()->ARM_sp);
+	if (a->slot) {
+		unsigned long flags;
+
+		local_irq_save(flags);
+		xip_flush_all();
+		local_irq_restore(flags);
+		psram_move(notrans(kva), notrans(oldmm->context.atrans_kva), size);
+		dsb(sy);
+		n = size;
+	} else {
+		n = copy_used(oldmm, kva, current_pt_regs()->ARM_sp);
+	}
 	atrans_alloc_end(prev);
 	mmap_write_unlock(oldmm);
 	set_block(mm, kva, size);
@@ -2445,6 +2589,8 @@ void rp2350_atrans_exit(struct mm_struct *mm)
 
 	if (kva) {
 		local_irq_save(flags);
+		if (a && a->slot && loaded != kva && group_base)
+			xip_flush_all();
 		if (loaded == kva) {
 			/* write back before the block is freed: a dirty line
 			 * evicted later would land in whoever gets it next */
@@ -2504,13 +2650,20 @@ int rp2350_atrans_access(struct mm_struct *mm, unsigned long addr, void *buf, in
 			memcpy(buf, notrans(tkva) + (addr - ATRANS_TEXT), len);
 		else
 			len = 0;	/* evicted: all its users are swapped out */
-	} else if (!kva || len <= 0 || addr < ATRANS_WINDOW + (write ? ATRANS_TPSIZE : 0) ||
-	    addr >= ATRANS_WINDOW + size) {
+	} else if (!kva || len <= 0 || addr < slot_base(mm) + (write ? ATRANS_TPSIZE : 0) ||
+	    addr >= slot_base(mm) + size) {
 		len = 0;
 	} else {
-		len = min_t(unsigned long, len, ATRANS_WINDOW + size - addr);
+		len = min_t(unsigned long, len, slot_base(mm) + size - addr);
 		/* nothing below sleeps, so the window keeps showing what it shows */
-		p = kva == loaded ? (void *)addr : notrans(kva) + (addr - ATRANS_WINDOW);
+		if (mm->context.atrans->slot && kva != loaded && group_base) {
+			unsigned long flags;
+
+			local_irq_save(flags);
+			xip_flush_all();
+			local_irq_restore(flags);
+		}
+		p = kva == loaded ? (void *)addr : notrans(kva) + (addr - slot_base(mm));
 		if (write)
 			memcpy(p, buf, len);
 		else
@@ -2540,19 +2693,19 @@ static void map_line(struct seq_file *m, unsigned long s, unsigned long e, const
 int rp2350_atrans_show_maps(struct seq_file *m, struct mm_struct *mm)
 {
 	struct rp2350_atrans_mm *a = mm->context.atrans;
-	unsigned long top = ATRANS_WINDOW + mm->context.atrans_size;
+	unsigned long top = slot_base(mm) + mm->context.atrans_size;
 	struct file *exe;
 	unsigned int rs, re;
 
 	if (!a)
 		return 0;
 	exe = get_mm_exe_file(mm);
-	map_line(m, ATRANS_WINDOW, a->stack_top, "rw-p", NULL, "[stack]");
+	map_line(m, slot_base(mm), a->stack_top, "rw-p", NULL, "[stack]");
 	map_line(m, a->stack_top, mm->start_brk, a->text ? "rw-p" : "rwxp", exe, NULL);
 	map_line(m, mm->start_brk, PAGE_ALIGN(mm->brk), "rw-p", NULL, "[heap]");
 	for_each_set_bitrange(rs, re, a->map, ATRANS_PAGES)
-		map_line(m, ATRANS_WINDOW + ((unsigned long)rs << PAGE_SHIFT),
-			 ATRANS_WINDOW + ((unsigned long)re << PAGE_SHIFT), "rw-p", NULL, NULL);
+		map_line(m, slot_base(mm) + ((unsigned long)rs << PAGE_SHIFT),
+			 slot_base(mm) + ((unsigned long)re << PAGE_SHIFT), "rw-p", NULL, NULL);
 	seq_printf(m, "%08lx-%08lx ---p 00000000 00:00 0", top, ATRANS_WEND);
 	seq_pad(m, ' ');
 	if (mm->context.atrans_kva)
@@ -2682,7 +2835,7 @@ static int atrans_tables(struct linux_binprm *bprm, struct mm_struct *mm,
 
 	sp -= (1 + bprm->argc + 1 + bprm->envc + 1 + n) * sizeof(long);
 	sp &= ~7UL;
-	if (sp < ATRANS_WINDOW + ATRANS_TPSIZE + 1024)
+	if (sp < slot_base(mm) + ATRANS_TPSIZE + 1024)
 		return -E2BIG;
 	mm->start_stack = sp;
 	u = (unsigned long __user *)sp;
@@ -2717,8 +2870,14 @@ static int atrans_tables(struct linux_binprm *bprm, struct mm_struct *mm,
 	return 0;
 }
 
+/* The small ABI starts r9 at a zeroed page. PIC executables start
+ * r9 at their GOT and reserve a bounded arena for brk and mmap. */
+#define PF_RP2350_SLOT 0x10000000
+#define PF_RP2350_PIC  0x20000000
 static int load_atrans_binary(struct linux_binprm *bprm)
 {
+	struct elf32_phdr *slot = NULL;
+	int ndata = 0;
 	struct elf32_hdr *eh = (struct elf32_hdr *)bprm->buf;
 	struct elf32_phdr *ph = NULL;
 	unsigned long lo = ATRANS_WEND, hi = 0, tlo = ATRANS_TEND, thi = 0, hhi = 0, phdr_va = 0;
@@ -2756,6 +2915,9 @@ static int load_atrans_binary(struct linux_binprm *bprm)
 			continue;
 		if (ph[i].p_vaddr >= ATRANS_WINDOW && ph[i].p_vaddr < ATRANS_WEND &&
 		    ph[i].p_memsz <= ATRANS_WEND - ph[i].p_vaddr) {
+			ndata++;
+			if (ph[i].p_flags & PF_RP2350_SLOT)
+				slot = &ph[i];
 			lo = min_t(unsigned long, lo, ph[i].p_vaddr);
 			hi = max_t(unsigned long, hi, ph[i].p_vaddr + ph[i].p_memsz);
 		} else if (ph[i].p_vaddr >= ATRANS_TEXT && ph[i].p_vaddr < ATRANS_TEND &&
@@ -2804,6 +2966,24 @@ static int load_atrans_binary(struct linux_binprm *bprm)
 	}
 	size = min(PAGE_ALIGN(hi) - ATRANS_WINDOW + ATRANS_HEAP0, ATRANS_MAX);
 
+	if (slot) {
+		if (ndata != 1 || !thi || hhi || phdr_va || (eh->e_entry & ~1UL) < tlo ||
+		    (eh->e_entry & ~1UL) >= thi)
+			goto out;
+		if (slot->p_flags == (PF_RP2350_SLOT | PF_RP2350_PIC | PF_R | PF_W)) {
+			if (lo != ATRANS_WINDOW + SZ_64K || slot->p_filesz < 12 ||
+			    slot->p_memsz > SZ_512K)
+				goto out;
+			size = PAGE_ALIGN(hi) - ATRANS_WINDOW + SZ_256K;
+		} else {
+			if (slot->p_flags != (PF_RP2350_SLOT | PF_R | PF_W) ||
+			    lo != ATRANS_WINDOW + SZ_16K || slot->p_filesz ||
+			    slot->p_memsz != PAGE_SIZE)
+				goto out;
+			size = SZ_16K + PAGE_SIZE;
+		}
+	}
+
 	ret = -ENOMEM;
 	a = kzalloc(sizeof(*a), GFP_KERNEL);
 	if (!a)
@@ -2824,6 +3004,23 @@ static int load_atrans_binary(struct linux_binprm *bprm)
 	atrans_alloc_end(prev);
 	if (!kva)
 		goto out;
+	if (slot) {
+		unsigned long off = (kva - CONFIG_DRAM_BASE) & (ATRANS_MAX - 1);
+
+		/* Leave at least 3 MiB of VA for larger PIC programs. */
+		if (slot->p_flags & PF_RP2350_PIC)
+			off &= SZ_1M - 1;
+		if (off > ATRANS_MAX - size)
+			off = 0;
+		/* Fresh slot, not yet owned by the pool or visible to a task. */
+		memset(notrans(kva), 0, size);
+		dsb(sy);
+		a->slot = ATRANS_WINDOW + off;
+		lo += off;
+		hi += off;
+		slot->p_vaddr += off;
+		a->stack_top = lo;
+	}
 	set_block(bprm->mm, kva, size);
 	if (atrans_pool_has(kva))
 		atrans_pool_own(kva, bprm->mm, NULL);
@@ -2877,6 +3074,10 @@ static int load_atrans_binary(struct linux_binprm *bprm)
 	st.execs++;
 	finalize_exec(bprm);
 	start_thread(current_pt_regs(), (eh->e_entry | 1), mm->start_stack);	/* Thumb */
+	if (slot) {
+		current_pt_regs()->ARM_r9 = lo;
+		group_execs++;
+	}
 	ret = 0;
 out:
 	kfree(ph);
@@ -2894,6 +3095,8 @@ static int atrans_show(struct seq_file *m, void *v)
 
 	seq_printf(m, "window %#lx, up to %lu KiB per process, loaded %#lx\n", ATRANS_WINDOW,
 		   ATRANS_MAX >> 10, loaded);
+	seq_printf(m, "hybrid execs %lu hits %lu misses %lu moves %lu joins %lu/%lu\n",
+		   group_execs, group_hits, group_misses, group_moves, group_joins, group_attempts);
 	seq_printf(m, "mpu %s\n", mpu_size ? "on (window only for user mode)" : "off");
 	seq_printf(m, "execs %lu forks %lu exits %lu live %lu (%lu KiB) nomem %lu badsp %lu cache drops %lu\n",
 		   st.execs, st.forks, st.exits, st.live, st.live_bytes >> 10, st.nomem, st.badsp,
