@@ -10,7 +10,11 @@
 //!   pipe for each. Joysticks and gamepads: a HID interface without boot
 //!   protocol whose report descriptor has a Joystick, Gamepad or
 //!   Multi-axis Controller collection (`hid::parse_pad`: axes, hat or
-//!   D-pad, buttons). Other devices get an address and are left alone.
+//!   D-pad, buttons). One Ethernet adapter: one with a CDC-ECM
+//!   configuration (`desc::parse_ecm`), or an ASIX AX88772, AX88772A or
+//!   AX88772B (`asix`, with ASIX's own protocol); its frames streamed
+//!   packet by packet over its bulk endpoints, its link from its interrupt
+//!   endpoint. Other devices get an address and are left alone.
 //! - **Hubs.** Any number, nested: ports powered, connections and
 //!   disconnections from the hub's status-change endpoint and from reading
 //!   every port's status now and then (the RP2350's controller has been
@@ -32,6 +36,7 @@
 #[cfg(test)]
 extern crate std;
 
+pub mod asix;
 pub mod desc;
 pub mod hid;
 pub mod host;
@@ -118,4 +123,18 @@ pub trait Bus {
     /// A packet pipe `pipe` has received since the last call, into `buf`;
     /// polling goes on.
     fn pipe_take(&mut self, pipe: u8, buf: &mut [u8]) -> Option<usize>;
+    /// One IN token to bulk endpoint `ep` of `t`, expecting DATA1 if
+    /// `data1`: the packet's length (into `buf`), or None if the device
+    /// NAKed (it has nothing now; nothing is lost, and the toggle stays).
+    async fn bulk_in(
+        &mut self,
+        t: Target,
+        ep: u8,
+        data1: bool,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>, Error>;
+    /// One packet to bulk OUT endpoint `ep` of `t` (`data` at most the
+    /// endpoint's packet size; empty: a zero-length packet), DATA1 if
+    /// `data1`. A NAK is retried, for a while.
+    async fn bulk_out(&mut self, t: Target, ep: u8, data1: bool, data: &[u8]) -> Result<(), Error>;
 }

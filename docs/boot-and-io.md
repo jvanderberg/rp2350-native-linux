@@ -359,6 +359,71 @@ uses DMA.
   `/sys/class/net/eth0/core1_stats` count word reads that found the FIFO
   full (it should stay 0) and words read.
 
+### USB Ethernet adapter (keyboard mode)
+
+> **On a board: a Realtek RTL8152 (CDC-ECM), about 480 KB/s down.** The
+> ASIX side is transcribed from Linux's `asix` driver and runs only in
+> `cargo test -p usbhost`, against a fake of the adapter, as do the
+> CDC-ECM side and the Realtek switch. An AX88179B (USB 3) was never seen
+> by the board's hub.
+
+When the USB port takes keyboards, a USB Ethernet adapter can be plugged
+in with them (on the hub). One at a time is taken:
+
+- **CDC-ECM:** any adapter with a CDC-ECM configuration
+  (`usbhost::desc::parse_ecm`). Realtek's RTL8152/8153 and ASIX's
+  AX88179 have one besides their vendor configuration.
+- **Realtek RTL8152 in driver-CD mode:** an RTL8152 adapter first shows
+  itself as a CD of Windows drivers (0bda:8151, or 0bda:8152 with a
+  mass-storage interface). Core 1 sends it the mass-storage command that
+  ChromeOS's mist sends (`REALTEK_CD_SWITCH` in
+  `boot/usbhost/src/host/net.rs`), and it comes back as 0bda:8152, an
+  adapter with a CDC-ECM configuration.
+- **ASIX AX88772, AX88772A, AX88772B** (USB 2.0 10/100), which have only
+  ASIX's protocol (`usbhost::asix`, `boot/usbhost/src/host/net.rs`).
+  They are known by their USB IDs, the ones Linux's driver takes as
+  these chips. The bring-up follows Linux's driver: `ax88772_bind`, then
+  `ax88772_hw_reset` or `ax88772a_hw_reset` by chip code. The PHY is
+  told to autonegotiate 10 and 100 Mb/s with pause. The link comes on the
+  interrupt endpoint, and its speed and duplex (read over MDIO) set the
+  medium mode. Each frame has a 4-byte length header. Going out, a frame
+  that would fill its last packet gets 4 bytes of padding instead of a
+  zero-length packet. Coming in, frames are packed several to a 2 KiB
+  transfer, each padded to an even length, and are parsed as a stream
+  across packets. A header that doesn't check out skips the rest of its
+  transfer.
+
+USB 3 adapters must fall back to USB 2: the AX88179B behind a USB 3 hub
+never did. The port runs at full speed, so expect about 1 MB/s at best.
+
+- **While the adapter's cable has a link, it carries `eth0`** in place of
+  Wi-Fi (`io::WIRED`). Wi-Fi leaves its network meanwhile: eth0 keeps
+  Wi-Fi's MAC address, and an access point that still had the board
+  joined would send the board's unicast frames over the air. When the
+  link goes, or the adapter does, Wi-Fi joins again and has the rings.
+- **Each change of hands** shows Linux the link down for 2 s
+  (`HANDOVER_US` in `boot/src/usb_host.rs`). S41linkwatch then has
+  udhcpc ask for a lease again, so Linux gets an address on the new network.
+- **Linux keeps its MAC address** (Wi-Fi's). An ASIX adapter takes it
+  as its own once Wi-Fi has published it. A CDC-ECM adapter (or an
+  ASIX one that came first) is put in promiscuous mode, and core 1 drops
+  unicast frames to any other address. On a board without Wi-Fi, eth0 takes the adapter's own
+  address (`NET_RADIO` becomes `RADIO_USB`). `ifup eth0` is then needed
+  once the adapter is in, as eth0 found no network at boot.
+- **Frames are streamed packet by packet** between the adapter's bulk
+  endpoints and the ring slots. Bulk transfers run on EPX, which is
+  shared with control transfers, and core 1 waits for each packet
+  instead of yielding (`BULK_SPIN_US`). A bulk IN stops at the
+  adapter's first NAK (the RP2350's `NAK_POLL.STOP_EPX_ON_NAK`), so
+  polling an idle adapter costs one token, and nothing is lost. While
+  Linux's receive ring is full, the frames wait in the adapter (an ASIX
+  frame packed after another in its transfer is dropped instead). A
+  packet in that fails takes the rest of its frame with it; a packet
+  out that fails is sent again, up to 3 tries, before its frame is
+  dropped. Each pass of core 1's loop moves at most 32 packets each way.
+- `/sys/class/net/eth0/transport` reads `ethernet` while the adapter
+  carries eth0 (`NET_WIRED`).
+
 ### SD card
 
 `boot/src/sd.rs` runs the card on SPI1 at 43.5 MHz with the `sdcard` crate

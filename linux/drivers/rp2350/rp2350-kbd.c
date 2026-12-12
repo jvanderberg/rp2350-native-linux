@@ -294,6 +294,44 @@ static int rpkbd_event(struct input_dev *dev, unsigned int type, unsigned int co
 	return 0;
 }
 
+/* usb_devices: what core 1 enumerated on the USB port, a line each:
+ * "ADDR VID:PID CLASS/SUB/PROTO configs N ifaces N [CLASS ...] [low]" */
+static ssize_t usb_devices_show(struct device *dev, struct device_attribute *attr, char *buf)
+{
+	struct rpkbd *k = dev_get_drvdata(dev);
+	ssize_t n = 0;
+	u32 i, j, done;
+
+	for (i = 0; i < RPIO_USB_DEVS_N; i++) {
+		void __iomem *e = k->io + RPIO_USB_DEVS + i * RPIO_USB_DEV;
+		u32 id = readl(e), cls = readl(e + 4), cfg = readl(e + 8), ifc = readl(e + 12);
+		unsigned int nif = cfg >> 8 & 0xff;
+
+		if (!(cls & 0xff))
+			continue;
+		n += sysfs_emit_at(buf, n, "%u %04x:%04x %02x/%02x/%02x configs %u ifaces %u",
+				   cls & 0xff, id & 0xffff, id >> 16, cls >> 8 & 0xff,
+				   cls >> 16 & 0xff, cls >> 24, cfg & 0xff, nif);
+		for (j = 0; j < 4 && j < nif; j++)
+			n += sysfs_emit_at(buf, n, " %02x", ifc >> (8 * j) & 0xff);
+		n += sysfs_emit_at(buf, n, "%s\n", cfg >> 16 & 1 ? " low" : "");
+	}
+	/* the last devices plugged in on hubs' ports, oldest first */
+	done = readl(k->io + RPIO_USB_PORTS_DONE);
+	for (i = done > RPIO_USB_PORTS_N ? done - RPIO_USB_PORTS_N : 0; i < done; i++) {
+		void __iomem *e = k->io + RPIO_USB_PORTS + (i % RPIO_USB_PORTS_N) * 8;
+		u32 w = readl(e);
+
+		n += sysfs_emit_at(buf, n, "port hub %u port %u outcome %02x status %04x\n",
+				   w & 0xff, w >> 8 & 0xff, w >> 16 & 0xff, readl(e + 4) & 0xffff);
+	}
+	return n;
+}
+static DEVICE_ATTR_RO(usb_devices);
+
+static struct attribute *rpkbd_attrs[] = { &dev_attr_usb_devices.attr, NULL };
+ATTRIBUTE_GROUPS(rpkbd);
+
 static int rpkbd_probe(struct platform_device *pdev)
 {
 	struct resource *res = platform_get_resource(pdev, IORESOURCE_MEM, 0);
@@ -306,6 +344,7 @@ static int rpkbd_probe(struct platform_device *pdev)
 	if (!k)
 		return -ENOMEM;
 	k->dev = &pdev->dev;
+	platform_set_drvdata(pdev, k);
 	k->io = devm_ioremap(&pdev->dev, res->start, resource_size(res));
 	if (!k->io)
 		return -ENOMEM;
@@ -375,6 +414,7 @@ static struct platform_driver rpkbd_driver = {
 		.name = "rp2350-kbd",
 		.of_match_table = rpkbd_of_match,
 		.suppress_bind_attrs = true,
+		.dev_groups = rpkbd_groups,
 	},
 };
 builtin_platform_driver(rpkbd_driver);

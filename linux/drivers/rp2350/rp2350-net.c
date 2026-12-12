@@ -3,7 +3,9 @@
  * RP2350 Ethernet over core 1: eth0 over the frame rings in the I/O area
  * (rp2350-io.h). Core 1 runs either the CYW43439 Wi-Fi radio (boot/src/wifi.rs)
  * or composite USB CDC-ECM Ethernet (boot/src/usb_ecm.rs) and passes whole
- * Ethernet frames; this driver is a plain Ethernet device on top. Core 1 rings
+ * Ethernet frames; this driver is a plain Ethernet device on top. In
+ * keyboard mode a USB Ethernet adapter on the host port takes the rings
+ * from Wi-Fi while it has a link (boot/src/usb_host.rs, RPIO_NET_WIRED). Core 1 rings
  * the doorbell (RPIO_BELL_NET) when it received a frame, when the link changed
  * and when a full transmit ring got room; Linux rings core 1's when it queued
  * a frame or freed a receive slot.
@@ -266,6 +268,8 @@ static ssize_t transport_show(struct device *d, struct device_attribute *attr, c
 	struct rpnet *p = netdev_priv(to_net_dev(d));
 	const char *name;
 
+	if (readl(p->io + RPIO_NET_WIRED))
+		return sysfs_emit(buf, "ethernet\n");
 	switch (readl(p->io + RPIO_NET_RADIO)) {
 	case RPIO_RADIO_USB:
 		name = "usb";

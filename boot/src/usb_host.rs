@@ -21,6 +21,14 @@
 //!
 //! The keys, the mice's reports and the pads' go to Linux through the I/O
 //! area's keyboard ring (`io::KBD_*`, `BELL_KBD`).
+//!
+//! A USB Ethernet adapter (CDC-ECM) carries Linux's eth0 while its cable
+//! has a link: its frames go through the frame rings (`io::RX`, `io::TX`)
+//! that Wi-Fi's otherwise do (`io::WIRED`; Wi-Fi leaves its network
+//! meanwhile, wifi.rs). Linux keeps its MAC address (the adapter passes every frame,
+//! and those to other unicast addresses are dropped here), and sees its
+//! link go down for `HANDOVER_US` at each change of hands, which makes it
+//! ask for a lease again (S41linkwatch).
 
 use core::future::Future;
 use core::pin::Pin;
@@ -29,7 +37,7 @@ use core::task::{Context, Poll, Waker};
 
 use crate::io::{self, now_us, rd, wr};
 use usbhost::hid::{PAD_AXES, PadCaps, PadState};
-use usbhost::host::MAX_PADS;
+use usbhost::host::{DevInfo, MAX_PADS};
 use usbhost::{Bus, Error, Keys, Setup, Speed, Target};
 
 const RESETS: usize = 0x4002_0000;
@@ -49,6 +57,12 @@ const SIE_STATUS: usize = USB + 0x50;
 const INT_EP_CTRL: usize = USB + 0x54;
 const BUFF_STATUS: usize = USB + 0x58;
 const NAK_POLL: usize = USB + 0x6c;
+/// NAK_POLL's delays: a NAK is retried after 10 us (low and full speed alike).
+const NAK_DELAYS: u32 = 10 << 16 | 10;
+/// NAK_POLL: stop EPX's transaction on a NAK (RP2350 datasheet 12.7.2.2.2),
+/// and the write-1-to-clear flag that it did.
+const NAK_STOP_EPX: u32 = 1 << 26;
+const NAK_EPX_STOPPED: u32 = 1 << 27;
 const USB_MUXING: usize = USB + 0x74;
 const USB_PWR: usize = USB + 0x78;
 const INTE: usize = USB + 0x90;
@@ -114,6 +128,7 @@ const PIPES: u8 = 15;
 const EP_ENABLE: u32 = 1 << 31;
 const EP_INT_PER_BUFF: u32 = 1 << 29;
 const EP_TYPE_CONTROL: u32 = 0 << 26;
+const EP_TYPE_BULK: u32 = 2 << 26;
 const EP_TYPE_INTERRUPT: u32 = 3 << 26;
 const EP_INTERVAL_SHIFT: u32 = 16;
 
@@ -125,6 +140,10 @@ const BUF_LEN: u32 = 0x3ff;
 
 /// A transaction that hasn't finished in this long is stopped.
 const TRANSACTION_US: u64 = 500_000;
+/// How long a bulk transaction is waited for without giving the rest of
+/// core 1's loop a turn (a 64-byte packet at full speed, through a hub, is
+/// under 100 us; a NAK the controller stops at, a few).
+const BULK_SPIN_US: u64 = 300;
 
 /// The controller, out of reset, as a host.
 pub struct RpBus {
@@ -188,8 +207,7 @@ impl RpBus {
         // PHY_ISO (bit 2, set at reset on the RP2350) off with the rest
         wr(MAIN_CTRL, MAIN_CONTROLLER_EN | MAIN_HOST);
         wr(SIE_CTRL, SIE_BASE);
-        // retry a NAK after 10 us (low and full speed alike)
-        wr(NAK_POLL, 10 << 16 | 10);
+        wr(NAK_POLL, NAK_DELAYS);
         wr(INTE, 0);
         wr(SIE_STATUS, ST_CLEAR);
         RpBus {
@@ -216,11 +234,33 @@ impl RpBus {
         len: usize,
         data1: bool,
     ) -> Result<usize, Error> {
-        wr(ADDR_ENDP, u32::from(t.addr));
+        self.transaction_on(t, None, kind, len, data1)
+            .await
+            .map(|n| n.unwrap_or(0))
+    }
+
+    /// `transaction` on endpoint 0 (`bulk` None) or on bulk endpoint `bulk`,
+    /// where an IN stops at the first NAK (None: the device had nothing).
+    async fn transaction_on(
+        &mut self,
+        t: Target,
+        bulk: Option<u8>,
+        kind: u32,
+        len: usize,
+        data1: bool,
+    ) -> Result<Option<usize>, Error> {
+        let (ep, ty) = match bulk {
+            Some(ep) => (ep & 0x0f, EP_TYPE_BULK),
+            None => (0, EP_TYPE_CONTROL),
+        };
+        let stop_on_nak = bulk.is_some() && kind == SIE_RECEIVE_DATA;
+        wr(ADDR_ENDP, u32::from(t.addr) | u32::from(ep) << 16);
         wr(
             EPX_CTRL,
-            EP_ENABLE | EP_INT_PER_BUFF | EP_TYPE_CONTROL | (EPX_DATA - DPRAM) as u32,
+            EP_ENABLE | EP_INT_PER_BUFF | ty | (EPX_DATA - DPRAM) as u32,
         );
+        let stop = if stop_on_nak { NAK_STOP_EPX } else { 0 };
+        wr(NAK_POLL, NAK_DELAYS | NAK_EPX_STOPPED | stop);
         wr(SIE_STATUS, ST_CLEAR);
         wr(BUFF_STATUS, 1);
         let pid = if data1 { BUF_DATA1 } else { 0 };
@@ -253,7 +293,15 @@ impl RpBus {
                 wr(SIE_STATUS, ST_TRANS_COMPLETE);
                 wr(BUFF_STATUS, 1);
                 let n = (rd(EPX_BUF_CTRL) & BUF_LEN) as usize;
-                return Ok(if kind == SIE_RECEIVE_DATA { n } else { len });
+                return Ok(Some(if kind == SIE_RECEIVE_DATA { n } else { len }));
+            }
+            if stop_on_nak && rd(NAK_POLL) & NAK_EPX_STOPPED != 0 {
+                // the device had nothing, and the controller has stopped
+                wr(NAK_POLL, NAK_DELAYS | NAK_EPX_STOPPED);
+                wr(EPX_BUF_CTRL, 0);
+                wr(SIE_STATUS, ST_CLEAR);
+                wr(BUFF_STATUS, 1);
+                return Ok(None);
             }
             let err = if st & ST_STALL_REC != 0 {
                 Some(Error::Stall)
@@ -272,6 +320,11 @@ impl RpBus {
                 wr(SIE_STATUS, ST_CLEAR);
                 wr(BUFF_STATUS, 1);
                 return Err(e);
+            }
+            // a bulk packet takes tens of microseconds: waited for here, not
+            // a pass of core 1's loop (up to its millisecond tick) each
+            if bulk.is_some() && now_us() - t0 < BULK_SPIN_US {
+                continue;
             }
             yield_now().await;
         }
@@ -416,11 +469,77 @@ impl Bus for RpBus {
         );
         Some(n)
     }
+
+    async fn bulk_in(
+        &mut self,
+        t: Target,
+        ep: u8,
+        data1: bool,
+        buf: &mut [u8],
+    ) -> Result<Option<usize>, Error> {
+        let len = buf.len().min(64);
+        let Some(n) = self
+            .transaction_on(t, Some(ep), SIE_RECEIVE_DATA, len, data1)
+            .await?
+        else {
+            return Ok(None);
+        };
+        let n = n.min(len);
+        for (i, b) in buf[..n].iter_mut().enumerate() {
+            // SAFETY: DPRAM, read a byte at a time
+            *b = unsafe { core::ptr::read_volatile((EPX_DATA + i) as *const u8) };
+        }
+        Ok(Some(n))
+    }
+
+    async fn bulk_out(&mut self, t: Target, ep: u8, data1: bool, data: &[u8]) -> Result<(), Error> {
+        let data = &data[..data.len().min(64)];
+        for (i, &b) in data.iter().enumerate() {
+            // SAFETY: DPRAM, written a byte at a time
+            unsafe { core::ptr::write_volatile((EPX_DATA + i) as *mut u8, b) };
+        }
+        self.transaction_on(t, Some(ep), SIE_SEND_DATA, data.len(), data1)
+            .await
+            .map(|_| ())
+    }
 }
 
-/// The keys to Linux: the I/O area's keyboard ring.
+/// How long Linux sees eth0's link down when it changes hands between Wi-Fi
+/// and USB Ethernet (long enough for its link watcher to see).
+const HANDOVER_US: u64 = 2_000_000;
+
+/// Who has eth0 (`io::WIRED`).
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wired {
+    /// Wi-Fi (or nobody).
+    Off,
+    /// The adapter, since then: the link down until `HANDOVER_US` is up.
+    Taking(u64),
+    On,
+    /// Wi-Fi's again from `HANDOVER_US` after then.
+    Leaving(u64),
+}
+
+/// The USB Ethernet adapter, as Linux sees it.
+struct NetOut {
+    /// Whether there is one, and its link.
+    present: bool,
+    link: bool,
+    mac: [u8; 6],
+    wired: Wired,
+    /// The receive ring's slot being filled, and the transmit ring's slot
+    /// being sent.
+    rx_tail: Option<u32>,
+    tx_head: Option<u32>,
+    /// A frame went to Linux, or its transmit ring got room.
+    bell: bool,
+}
+
+/// The keys to Linux: the I/O area's keyboard ring. And the frames of a
+/// USB Ethernet adapter: its frame rings.
 pub struct IoKeys {
     attached: u32,
+    net: NetOut,
     /// A mouse's motion not sent yet (the ring was busy): it is summed, so
     /// a mouse can't fill the ring and push keys out.
     held: Option<Held>,
@@ -457,9 +576,73 @@ struct Held {
 const MOUSE_ROOM: u32 = 2;
 
 impl IoKeys {
+    /// The MAC address Linux's eth0 has (Wi-Fi's, or the adapter's when
+    /// there is no Wi-Fi).
+    fn linux_mac(&self) -> [u8; 6] {
+        let (lo, hi) = (rd(io::NET_MAC_LO).to_le_bytes(), rd(io::NET_MAC_HI));
+        [lo[0], lo[1], lo[2], lo[3], hi as u8, (hi >> 8) as u8]
+    }
+
+    /// eth0 to the adapter while it has a link, and back to Wi-Fi when it
+    /// hasn't, with the link down for `HANDOVER_US` in between.
+    fn hand_over(&mut self) {
+        let want = self.net.present && self.net.link;
+        let now = now_us();
+        let next = match self.net.wired {
+            Wired::Off if want => {
+                io::WIRED.store(true, Ordering::Relaxed);
+                wr(io::NET_LINK, 0);
+                Wired::Taking(now)
+            }
+            Wired::Taking(_) if !want => Wired::Leaving(now),
+            Wired::Taking(t) if now - t >= HANDOVER_US => {
+                wr(io::NET_WIRED, 1);
+                wr(io::NET_LINK, 1);
+                Wired::On
+            }
+            Wired::On if !want => {
+                // a frame half received is dropped with the slot unpublished
+                self.net.rx_tail = None;
+                self.net.tx_head = None;
+                wr(io::NET_WIRED, 0);
+                wr(io::NET_LINK, 0);
+                Wired::Leaving(now)
+            }
+            Wired::Leaving(_) if want => Wired::Taking(now),
+            Wired::Leaving(t) if now - t >= HANDOVER_US => {
+                io::WIRED.store(false, Ordering::Relaxed);
+                Wired::Off
+            }
+            w => w,
+        };
+        if want && next != Wired::Off && rd(io::NET_RADIO) == io::RADIO_ABSENT {
+            // no Wi-Fi (none fitted, or it failed to start, maybe after the
+            // adapter took eth0): eth0 takes the adapter's address (Linux
+            // reads it when eth0 comes up)
+            let m = self.net.mac;
+            wr(io::NET_MAC_LO, u32::from_le_bytes([m[0], m[1], m[2], m[3]]));
+            wr(io::NET_MAC_HI, u32::from_le_bytes([m[4], m[5], 0, 0]));
+            fence(Ordering::SeqCst);
+            wr(io::NET_RADIO, io::RADIO_USB);
+        }
+        if next != self.net.wired {
+            self.net.wired = next;
+            self.net.bell = true;
+        }
+    }
+
     pub const fn new() -> IoKeys {
         IoKeys {
             attached: 0,
+            net: NetOut {
+                present: false,
+                link: false,
+                mac: [0; 6],
+                wired: Wired::Off,
+                rx_tail: None,
+                tx_head: None,
+                bell: false,
+            },
             held: None,
             pads: [None; MAX_PADS],
             gone: 0,
@@ -678,6 +861,95 @@ impl Keys for IoKeys {
     fn idle(&mut self) {
         self.flush();
         self.flush_pads();
+        self.hand_over();
+        if core::mem::take(&mut self.net.bell) {
+            io::ring_other(io::BELL_NET);
+        }
+    }
+    fn net_up(&mut self, mac: [u8; 6]) {
+        self.net.present = true;
+        self.net.link = false;
+        self.net.mac = mac;
+    }
+    fn net_link(&mut self, up: bool) {
+        self.net.link = up;
+    }
+    fn net_mac(&mut self) -> Option<[u8; 6]> {
+        // published once Wi-Fi is up (or an adapter gave eth0 its own)
+        matches!(rd(io::NET_RADIO), io::RADIO_UP | io::RADIO_USB).then(|| self.linux_mac())
+    }
+    fn net_gone(&mut self) {
+        self.net.present = false;
+        self.net.link = false;
+        self.net.rx_tail = None;
+        self.net.tx_head = None;
+    }
+    fn net_rx_room(&mut self) -> bool {
+        self.net.wired == Wired::On && io::RX.has_room()
+    }
+    fn net_rx(&mut self, off: usize, data: &[u8]) -> bool {
+        if self.net.wired != Wired::On {
+            return false;
+        }
+        // the adapter passes everything: unicast to anyone else stops here
+        if off == 0 && data.len() >= 6 && data[0] & 1 == 0 && data[..6] != self.linux_mac() {
+            return false;
+        }
+        self.net.rx_tail = io::RX.write_tail(off, data);
+        self.net.rx_tail.is_some()
+    }
+    fn net_rx_done(&mut self, len: usize) {
+        if let Some(t) = self.net.rx_tail.take() {
+            io::RX.commit_tail(t, len);
+            self.net.bell = true;
+        }
+    }
+    fn net_tx(&mut self, off: usize, buf: &mut [u8]) -> Option<(usize, usize)> {
+        if self.net.wired != Wired::On {
+            return None;
+        }
+        let (len, copied, head) = io::TX.read_head_chunk(off, buf)?;
+        self.net.tx_head = Some(head);
+        Some((len, copied))
+    }
+    fn net_tx_done(&mut self) {
+        if let Some(h) = self.net.tx_head.take() {
+            io::TX.release_head(h);
+            if rd(io::NET_TX_WAKE) != 0 {
+                wr(io::NET_TX_WAKE, 0);
+                self.net.bell = true;
+            }
+        }
+    }
+    fn port(&mut self, hub: u8, port: u8, status: u16, outcome: u8) {
+        let n = rd(io::USB_PORTS_DONE);
+        let e = io::USB_PORTS + (n as usize % io::USB_PORTS_N) * 8;
+        wr(
+            e,
+            u32::from(hub) | u32::from(port) << 8 | u32::from(outcome) << 16,
+        );
+        wr(e + 4, u32::from(status));
+        wr(io::USB_PORTS_DONE, n.wrapping_add(1));
+    }
+    fn device(&mut self, slot: usize, info: Option<&DevInfo>) {
+        if slot >= io::USB_DEVS_N {
+            return;
+        }
+        let w = match info {
+            Some(d) => [
+                u32::from(d.vendor) | u32::from(d.product) << 16,
+                u32::from(d.addr)
+                    | u32::from(d.class[0]) << 8
+                    | u32::from(d.class[1]) << 16
+                    | u32::from(d.class[2]) << 24,
+                u32::from(d.configs) | u32::from(d.ifaces) << 8 | u32::from(d.low_speed) << 16,
+                u32::from_le_bytes([d.iface[0][0], d.iface[1][0], d.iface[2][0], d.iface[3][0]]),
+            ],
+            None => [0; 4],
+        };
+        for (i, w) in w.into_iter().enumerate() {
+            wr(io::USB_DEVS + slot * io::USB_DEV + i * 4, w);
+        }
     }
     fn gone(&mut self, kbd: u8) {
         if self.held.is_some_and(|h| h.id == kbd) {

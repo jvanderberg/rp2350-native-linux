@@ -27,7 +27,7 @@
 //! core 1 from `wfi`.
 
 use core::ptr::{read_volatile, write_volatile};
-use core::sync::atomic::{AtomicU32, Ordering, fence};
+use core::sync::atomic::{AtomicBool, AtomicU32, Ordering, fence};
 
 pub const IO: usize = 0x2006_8000;
 pub const IO_SIZE: usize = 0x4000;
@@ -54,6 +54,9 @@ pub const NET_JOINS: usize = NET + 0x28; // successful joins
 pub const NET_JOIN_FAILS: usize = NET + 0x2c; // failed attempts
 pub const NET_CMD: usize = NET + 0x30; // Linux sets, core 1 clears
 pub const NET_CMD_REJOIN: u32 = 1; // leave and join again now
+/// core 1: 1 while a USB Ethernet adapter on the host port carries eth0
+/// (in place of Wi-Fi, which leaves its network meanwhile; `WIRED`)
+pub const NET_WIRED: usize = NET + 0x34;
 pub const NET_SLOTS: u32 = 4;
 pub const NET_SLOT: usize = 0x600;
 /// Slot: u32 length, then the frame.
@@ -174,6 +177,22 @@ pub const DBG_NET_RX_FRAMES: usize = DBG + 0x4c; // data frames read from the ch
 pub const DBG_NET_RX_HELD: usize = DBG + 0x50; // polls of the driver that left a frame in the chip
 pub const DBG_NET_RX_DISCARDED: usize = DBG + 0x54; // frames thrown away: Linux took none
 
+// The USB port's devices in keyboard mode (usb_host.rs; rp2350-kbd.c's
+// usb_devices), one entry for each of the host's device slots, all zero
+// while empty: vendor | product << 16; address | class << 8 | subclass <<
+// 16 | protocol << 24; configurations | interfaces << 8 | low speed << 16;
+// the first four interfaces' classes, a byte each.
+// And the last USB_PORTS_N devices plugged in on a hub's port (a ring, by
+// USB_PORTS_DONE): hub address | port << 8 | outcome << 16 (usbhost's
+// host::outcome: 0 attached); the port's status after.
+pub const USB_PORTS: usize = DBG + 0x58;
+pub const USB_PORTS_N: usize = 4;
+pub const USB_PORTS_DONE: usize = DBG + 0x78;
+pub const USB_DEVS: usize = IO + 0x3880;
+pub const USB_DEV: usize = 16;
+pub const USB_DEVS_N: usize = 8;
+const _: () = assert!(USB_DEVS + USB_DEVS_N * USB_DEV <= BLK_RD);
+
 // SD read slots (sd.rs recv_block): core 1 fills them, Linux copies them out
 pub const BLK_RD: usize = IO + 0x3900;
 pub const BLK_RD_FILLED: usize = BLK_RD; // core 1: blocks handed over
@@ -279,6 +298,11 @@ fn parked(req: u32) {
 }
 
 // ---- frame rings ------------------------------------------------------------------
+
+/// The frame rings (and `NET_LINK`) are the USB Ethernet adapter's
+/// (usb_host.rs), not Wi-Fi's (wifi.rs), which keeps off them while this is
+/// set and publishes its own link again when it is cleared. Core 1 only.
+pub static WIRED: AtomicBool = AtomicBool::new(false);
 
 /// One side of a frame ring in the I/O area.
 pub struct Ring {

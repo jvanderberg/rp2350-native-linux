@@ -1,10 +1,12 @@
-//! Enumeration, hubs, keyboards, mice and pads (see the crate docs).
+//! Enumeration, hubs, keyboards, mice, pads and a USB Ethernet adapter (see
+//! the crate docs).
 //!
 //! Devices are enumerated one at a time, so only one is ever at address 0:
 //! the root port's, or a hub port's right after its reset. A device that
 //! fails part way keeps its place (and its hub port is disabled if it never
 //! got an address), so a broken device doesn't stop the others.
 
+use crate::asix;
 use crate::desc::{self, Function, Iface, IntIn};
 use crate::hid;
 use crate::{Bus, Error, Speed, Target};
@@ -22,6 +24,13 @@ const TRIES: usize = 3;
 /// of a hub's change reports, so without this a device plugged in after
 /// boot was never seen.
 const PORT_POLL_PASSES: u16 = 250;
+/// At most this many bulk packets each way per pass of `serve` for the
+/// Ethernet adapter (a full frame is 24): core 1 has other work.
+const NET_PACKETS: usize = 32;
+/// The longest frame taken from the adapter (no FCS, a VLAN tag allowed).
+const NET_FRAME_MAX: usize = 1518;
+/// The shortest (a header).
+const NET_FRAME_MIN: usize = 14;
 
 /// `$e` (a future of a Result) up to `TRIES` times while it times out.
 macro_rules! retry {
@@ -35,6 +44,23 @@ macro_rules! retry {
         }
         r
     }};
+}
+
+/// What a device is, for a list of them (`Keys::device`): from its device
+/// descriptor and its first configuration.
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub struct DevInfo {
+    pub addr: u8,
+    pub vendor: u16,
+    pub product: u16,
+    /// The device's class, subclass and protocol (0: each interface says).
+    pub class: [u8; 3],
+    pub configs: u8,
+    pub low_speed: bool,
+    /// Its first configuration's interfaces (alternate setting 0): how
+    /// many, and the first `IFACES`' class, subclass and protocol.
+    pub ifaces: u8,
+    pub iface: [[u8; 3]; desc::IFACES],
 }
 
 /// Where the keys (and the mice's reports) go.
@@ -54,9 +80,71 @@ pub trait Keys {
     fn gone(&mut self, id: u8);
     /// Called on every pass over the pipes (what was held back can go).
     fn idle(&mut self) {}
+    /// Device slot `slot` (0..MAX_DEVICES) holds this device now, or (None)
+    /// nothing: every device enumerated, whatever it is, for a list of them.
+    fn device(&mut self, _slot: usize, _info: Option<&DevInfo>) {}
+    /// Something was plugged in on port `port` of the hub at `hub`: its
+    /// port status after the reset, and how far it got (`Outcome`).
+    fn port(&mut self, _hub: u8, _port: u8, _status: u16, _outcome: u8) {}
     /// The LEDs as Linux wants them: bit 0 Num Lock, 1 Caps Lock, 2 Scroll
     /// Lock, 3 Compose, 4 Kana (the boot output report).
     fn leds(&mut self) -> u8;
+    /// A USB Ethernet adapter is up: its MAC address. Its link is down
+    /// until `net_link` says otherwise.
+    fn net_up(&mut self, _mac: [u8; 6]) {}
+    /// The adapter's link (its cable) went up or down.
+    fn net_link(&mut self, _up: bool) {}
+    /// The adapter went away.
+    fn net_gone(&mut self) {}
+    /// The MAC address Linux's eth0 has, if it is known: an adapter that
+    /// can take it does (else it passes every frame).
+    fn net_mac(&mut self) -> Option<[u8; 6]> {
+        None
+    }
+    /// Whether a frame can be taken now (asked before each; no: the adapter
+    /// keeps it).
+    fn net_rx_room(&mut self) -> bool {
+        false
+    }
+    /// Bytes of the frame coming in, at byte `off` of it; false: the frame
+    /// is not wanted (the rest of it is thrown away).
+    fn net_rx(&mut self, _off: usize, _data: &[u8]) -> bool {
+        false
+    }
+    /// The frame coming in is whole: `len` bytes.
+    fn net_rx_done(&mut self, _len: usize) {}
+    /// The frame to send: its length, and its bytes from `off` copied into
+    /// `buf` (how many); None: nothing to send.
+    fn net_tx(&mut self, _off: usize, _buf: &mut [u8]) -> Option<(usize, usize)> {
+        None
+    }
+    /// The frame being sent is done with (sent, or dropped).
+    fn net_tx_done(&mut self) {}
+}
+
+/// `Keys::port`'s outcome: 0 attached; `NOT_ENABLED` the hub didn't enable
+/// the port after its reset; else the step of `attach` it failed at (low
+/// nibble: 1 the first 8 bytes of its device descriptor, 2 its address, 3
+/// its device descriptor, 4 its configuration's first 9 bytes, 5 its
+/// configuration, 6 parsing that, 7 setting it, 8 setting up what it is, 9
+/// reading its other configurations for a CDC-ECM one, 10 telling a Realtek
+/// adapter in its driver-CD mode to be an adapter)
+/// and the error (high nibble: 1 stall, 2 timeout, 3 gone, 4 protocol).
+pub mod outcome {
+    pub const NOT_ENABLED: u8 = 0xff;
+    /// Nothing there (looked at on a change, or on a new hub's first look).
+    pub const EMPTY: u8 = 0xfe;
+    /// A new hub (port 0), its number of ports in place of the status.
+    pub const HUB: u8 = 0xfd;
+}
+
+fn error_code(e: Error) -> u8 {
+    match e {
+        Error::Stall => 1,
+        Error::Timeout => 2,
+        Error::Gone => 3,
+        Error::Protocol => 4,
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -75,6 +163,8 @@ enum Kind {
         mouse: Option<(u8, Option<hid::Mouse>)>,
         pad: Option<u8>,
     },
+    /// The Ethernet adapter (`Host::net`).
+    Net,
     Other,
 }
 
@@ -93,6 +183,9 @@ pub struct Host {
     /// Each pad's report layout, with its slot in `devs` (apart: it is
     /// big, and `Device`s are copied about).
     pads: [Option<(usize, hid::Pad)>; MAX_PADS],
+    net: Option<net::Net>,
+    /// How far the last `attach` got (`outcome`).
+    step: u8,
     root: Speed,
     /// Passes of `serve` since the hub ports were last read.
     passes: u16,
@@ -109,6 +202,8 @@ impl Host {
         Host {
             devs: [None; MAX_DEVICES],
             pads: [None; MAX_PADS],
+            net: None,
+            step: 0,
             root: Speed::Full,
             passes: 0,
         }
@@ -147,6 +242,8 @@ impl Host {
     pub async fn run<B: Bus, K: Keys>(&mut self, bus: &mut B, keys: &mut K) -> ! {
         loop {
             while bus.root().is_none() {
+                // what waits on a device's going (eth0's handover) goes on
+                keys.idle();
                 bus.delay_ms(10).await;
             }
             // the connection settles (USB 2.0 7.1.7.3: 100 ms), then a reset
@@ -183,6 +280,9 @@ impl Host {
                 continue;
             };
             self.set_kind(i, Kind::Hub { ports, scan: false });
+            if let Some(h) = self.devs[i] {
+                keys.port(h.t.addr, 0, u16::from(ports), outcome::HUB);
+            }
             for port in 1..=ports {
                 self.port_changed(bus, keys, i, port, true).await;
             }
@@ -252,9 +352,10 @@ impl Host {
                         }
                     }
                 }
-                Kind::Other => {}
+                Kind::Net | Kind::Other => {}
             }
         }
+        self.serve_net(bus, keys).await;
         keys.idle();
         let want = keys.leds();
         for i in 0..MAX_DEVICES {
@@ -299,6 +400,7 @@ impl Host {
             preamble,
         };
         // the first 8 bytes tell endpoint 0's packet size
+        self.step = 1;
         let mut dd = [0u8; 18];
         retry!(bus_in(
             bus,
@@ -311,6 +413,7 @@ impl Host {
             _ => return Err(Error::Protocol),
         };
         let addr = self.free_address();
+        self.step = 2;
         retry!(bus_out(bus, t, desc::set_address(addr), &[]))?;
         // the device takes the address (USB 2.0 9.2.6.3: 2 ms)
         bus.delay_ms(10).await;
@@ -323,6 +426,7 @@ impl Host {
             kind: Kind::Other,
             pipe: None,
         });
+        self.step = 3;
         let n = retry!(bus_in(
             bus,
             t,
@@ -332,9 +436,22 @@ impl Host {
         if n < 18 {
             return Err(Error::Protocol);
         }
+        // in the list already, with its interfaces once they are read: a
+        // device that fails from here shows what it is
+        let mut info = DevInfo {
+            addr,
+            vendor: u16::from_le_bytes([dd[8], dd[9]]),
+            product: u16::from_le_bytes([dd[10], dd[11]]),
+            class: [dd[4], dd[5], dd[6]],
+            configs: dd[17],
+            low_speed: speed == Speed::Low,
+            ..DevInfo::default()
+        };
+        keys.device(slot, Some(&info));
         // also a report descriptor's, as much as fits (what is cut off is
         // lost, `hid::walk`: a pad's report is the first in most)
         let mut cfg = [0u8; 256];
+        self.step = 4;
         retry!(bus_in(
             bus,
             t,
@@ -342,19 +459,62 @@ impl Host {
             &mut cfg[..9]
         ))?;
         let total = usize::from(u16::from_le_bytes([cfg[2], cfg[3]])).clamp(9, cfg.len());
+        self.step = 5;
         let n = retry!(bus_in(
             bus,
             t,
             desc::get_descriptor(desc::DT_CONFIG, 0, total as u16),
             &mut cfg[..total]
         ))?;
+        (info.ifaces, info.iface) = desc::interfaces(&cfg[..n]);
+        keys.device(slot, Some(&info));
+        self.step = 6;
         let Some((value, function)) = desc::parse_config(&cfg[..n]) else {
             return Err(Error::Protocol);
         };
         if function == Function::None {
+            // an Ethernet adapter: a Realtek one still a CD of drivers, an
+            // ASIX one with its own protocol, or one with a CDC-ECM
+            // configuration
+            if net::realtek_cd(info.vendor, info.product, info.iface[0])
+                && let Some(b) = desc::parse_bulk(&cfg[..n])
+            {
+                return self.realtek_switch(bus, slot, value, b).await;
+            }
+            if let Some(eeprom_mac) = asix::known(info.vendor, info.product)
+                && let Some(b) = desc::parse_bulk(&cfg[..n])
+            {
+                return self.asix_up(bus, keys, slot, value, b, eeprom_mac).await;
+            }
+            self.step = 9;
+            for index in 0..info.configs {
+                let n = if index == 0 {
+                    n
+                } else {
+                    retry!(bus_in(
+                        bus,
+                        t,
+                        desc::get_descriptor(desc::DT_CONFIG, index, 9),
+                        &mut cfg[..9]
+                    ))?;
+                    let total =
+                        usize::from(u16::from_le_bytes([cfg[2], cfg[3]])).clamp(9, cfg.len());
+                    retry!(bus_in(
+                        bus,
+                        t,
+                        desc::get_descriptor(desc::DT_CONFIG, index, total as u16),
+                        &mut cfg[..total]
+                    ))?
+                };
+                if let Some((value, e)) = desc::parse_ecm(&cfg[..n]) {
+                    return self.ecm_up(bus, keys, slot, value, e).await;
+                }
+            }
             return Ok(());
         }
+        self.step = 7;
         retry!(bus_out(bus, t, desc::set_configuration(value), &[]))?;
+        self.step = 8;
         match function {
             Function::Hub(ep) => self.hub_up(bus, slot, ep).await,
             Function::Hid { kbd, mouse, others } => {
@@ -523,18 +683,24 @@ impl Host {
             self.remove(bus, keys, i);
         }
         if status & desc::PS_CONNECTION == 0 {
+            keys.port(h.t.addr, port, status, outcome::EMPTY);
             return;
         }
         bus.delay_ms(100).await;
         let Some(speed) = self.reset_port(bus, h.t, port).await else {
+            let status = port_status(bus, h.t, port).await.map_or(0, |s| s.0);
+            keys.port(h.t.addr, port, status, outcome::NOT_ENABLED);
             return;
         };
-        if self
-            .attach(bus, keys, Some((hub, port)), speed)
-            .await
-            .is_err()
-            && self.on_port(hub, port).is_none()
-        {
+        let r = self.attach(bus, keys, Some((hub, port)), speed).await;
+        let status = port_status(bus, h.t, port).await.map_or(0, |s| s.0);
+        keys.port(
+            h.t.addr,
+            port,
+            status,
+            r.map_or_else(|e| self.step | error_code(e) << 4, |_| 0),
+        );
+        if r.is_err() && self.on_port(hub, port).is_none() {
             // never got an address: off, so it isn't at address 0 with the next one
             let _ = bus
                 .control_out(h.t, desc::clear_port_feature(port, desc::PORT_ENABLE), &[])
@@ -590,11 +756,12 @@ impl Host {
     /// The caller records it in the device before opening another.
     fn open<B: Bus>(&self, bus: &mut B, t: Target, ep: IntIn) -> Option<u8> {
         let used = |p: u8| {
-            self.devs.iter().flatten().any(|d| {
-                d.pipe == Some(p)
-                    || matches!(d.kind, Kind::Hid { mouse: Some((m, _)), .. } if m == p)
-                    || matches!(d.kind, Kind::Hid { pad: Some(m), .. } if m == p)
-            })
+            self.net.is_some_and(|n| n.pipe == Some(p))
+                || self.devs.iter().flatten().any(|d| {
+                    d.pipe == Some(p)
+                        || matches!(d.kind, Kind::Hid { mouse: Some((m, _)), .. } if m == p)
+                        || matches!(d.kind, Kind::Hid { pad: Some(m), .. } if m == p)
+                })
         };
         let pipe = (1..=bus.pipes()).find(|&p| !used(p))?;
         // full speed: bInterval in frames (ms); low speed: at least 10 ms
@@ -636,6 +803,7 @@ impl Host {
             let Some(d) = self.devs[j].take() else {
                 continue;
             };
+            keys.device(j, None);
             if let Some(p) = d.pipe {
                 bus.pipe_close(p);
             }
@@ -643,6 +811,15 @@ impl Host {
                 if p.is_some_and(|p| p.0 == j) {
                     *p = None;
                 }
+            }
+            if let Some(n) = self.net
+                && n.slot == j
+            {
+                if let Some(p) = n.pipe {
+                    bus.pipe_close(p);
+                }
+                self.net = None;
+                keys.net_gone();
             }
             if let Kind::Hid { mouse, pad, .. } = d.kind {
                 if let Some((p, _)) = mouse {
@@ -697,6 +874,8 @@ async fn port_status<B: Bus>(bus: &mut B, hub: Target, port: u8) -> Result<(u16,
         u16::from_le_bytes([b[2], b[3]]),
     ))
 }
+
+mod net;
 
 #[cfg(test)]
 mod tests;
