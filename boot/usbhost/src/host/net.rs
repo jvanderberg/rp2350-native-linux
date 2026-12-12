@@ -49,6 +49,9 @@ pub(super) struct Net {
     /// counted); whether a zero-length packet ends it still (ECM).
     tx_off: u16,
     tx_zlp: bool,
+    /// Failed tries at the packet going out (`TRIES`, then the frame is
+    /// dropped).
+    tx_tries: u8,
 }
 
 impl Net {
@@ -73,6 +76,7 @@ impl Net {
             rx_lost: false,
             tx_off: 0,
             tx_zlp: false,
+            tx_tries: 0,
         }
     }
 
@@ -412,9 +416,19 @@ impl Host {
                     }
                 }
                 Err(e) => {
-                    // what was coming in is lost
-                    (n.rx_len, n.rx_off, n.rx_drop) = (0, 0, false);
-                    (n.rx_hdr_n, n.rx_pad, n.rx_lost) = (0, false, false);
+                    // The packet is sent again (or, after a stall, its
+                    // transfer is gone), so a frame it was in the middle of
+                    // is thrown away to the end of its transfer, not taken
+                    // up again as the start of one.
+                    if !n.rx_between() {
+                        match n.framing {
+                            Framing::Ecm => n.rx_drop = true,
+                            Framing::Asix { .. } => {
+                                (n.rx_len, n.rx_off, n.rx_drop) = (0, 0, false);
+                                (n.rx_hdr_n, n.rx_pad, n.rx_lost) = (0, false, true);
+                            }
+                        }
+                    }
                     if e == Error::Stall {
                         let _ = bus
                             .control_out(n.t, desc::clear_halt(0x80 | n.bulk_in), &[])
@@ -427,6 +441,7 @@ impl Host {
         }
         // Linux -> adapter
         for _ in 0..NET_PACKETS {
+            let zlp = n.tx_zlp;
             let packet = match n.framing {
                 Framing::Ecm => ecm_tx(&mut n, keys, &mut buf[..mps]),
                 Framing::Asix { .. } => asix_tx(&mut n, keys, &mut buf[..mps]),
@@ -441,6 +456,7 @@ impl Host {
             match bus.bulk_out(n.t, n.bulk_out, n.out1, &buf[..k]).await {
                 Ok(()) => {
                     n.out1 = !n.out1;
+                    n.tx_tries = 0;
                     if last {
                         n.tx_off = 0;
                         n.tx_zlp = false;
@@ -450,8 +466,19 @@ impl Host {
                     }
                 }
                 Err(e) => {
-                    // the frame is dropped (an adapter that won't take it
-                    // mustn't hold up the ones after it)
+                    // The same packet, with the same DATA PID, on the next
+                    // pass (USB 2.0 8.6.4: one the adapter took but whose ACK
+                    // was lost, it takes as a repeat); dropping it instead
+                    // would leave its transfer open, and the next frame
+                    // would run on into it. After `TRIES`, or a stall, the
+                    // frame is dropped: an adapter that won't take it
+                    // mustn't hold up the ones after it.
+                    n.tx_zlp = zlp;
+                    n.tx_tries += 1;
+                    if e != Error::Stall && usize::from(n.tx_tries) < TRIES {
+                        break;
+                    }
+                    n.tx_tries = 0;
                     n.tx_off = 0;
                     n.tx_zlp = false;
                     keys.net_tx_done();

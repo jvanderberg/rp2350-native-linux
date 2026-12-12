@@ -590,15 +590,6 @@ impl IoKeys {
         let now = now_us();
         let next = match self.net.wired {
             Wired::Off if want => {
-                if rd(io::NET_RADIO) == io::RADIO_ABSENT {
-                    // no Wi-Fi: eth0 takes the adapter's address (Linux reads
-                    // it when eth0 comes up)
-                    let m = self.net.mac;
-                    wr(io::NET_MAC_LO, u32::from_le_bytes([m[0], m[1], m[2], m[3]]));
-                    wr(io::NET_MAC_HI, u32::from_le_bytes([m[4], m[5], 0, 0]));
-                    fence(Ordering::SeqCst);
-                    wr(io::NET_RADIO, io::RADIO_USB);
-                }
                 io::WIRED.store(true, Ordering::Relaxed);
                 wr(io::NET_LINK, 0);
                 Wired::Taking(now)
@@ -624,6 +615,16 @@ impl IoKeys {
             }
             w => w,
         };
+        if want && next != Wired::Off && rd(io::NET_RADIO) == io::RADIO_ABSENT {
+            // no Wi-Fi (none fitted, or it failed to start, maybe after the
+            // adapter took eth0): eth0 takes the adapter's address (Linux
+            // reads it when eth0 comes up)
+            let m = self.net.mac;
+            wr(io::NET_MAC_LO, u32::from_le_bytes([m[0], m[1], m[2], m[3]]));
+            wr(io::NET_MAC_HI, u32::from_le_bytes([m[4], m[5], 0, 0]));
+            fence(Ordering::SeqCst);
+            wr(io::NET_RADIO, io::RADIO_USB);
+        }
         if next != self.net.wired {
             self.net.wired = next;
             self.net.bell = true;

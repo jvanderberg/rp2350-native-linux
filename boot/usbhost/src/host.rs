@@ -242,6 +242,8 @@ impl Host {
     pub async fn run<B: Bus, K: Keys>(&mut self, bus: &mut B, keys: &mut K) -> ! {
         loop {
             while bus.root().is_none() {
+                // what waits on a device's going (eth0's handover) goes on
+                keys.idle();
                 bus.delay_ms(10).await;
             }
             // the connection settles (USB 2.0 7.1.7.3: 100 ms), then a reset

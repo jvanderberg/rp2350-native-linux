@@ -704,7 +704,11 @@ async fn run(pwr: Pwr, spi: PioSpi, creds: Option<Creds>) {
                 // are thrown away. So off the network until eth0 comes back.
                 rprintln!("[wifi] USB Ethernet has eth0; leaving until it gives it back");
                 REJOINING.store(true, Ordering::Relaxed);
-                control.leave().await;
+                // bounded, as the failed join's: a chip that doesn't answer
+                // mustn't keep Wi-Fi away once eth0 comes back
+                let leave = control.leave();
+                let _ =
+                    embassy_time::with_timeout(embassy_time::Duration::from_secs(2), leave).await;
                 while io::WIRED.load(Ordering::Relaxed) {
                     embassy_time::Timer::after_secs(1).await;
                 }

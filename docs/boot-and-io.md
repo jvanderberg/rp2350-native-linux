@@ -416,8 +416,11 @@ never did. The port runs at full speed, so expect about 1 MB/s at best.
   instead of yielding (`BULK_SPIN_US`). A bulk IN stops at the
   adapter's first NAK (the RP2350's `NAK_POLL.STOP_EPX_ON_NAK`), so
   polling an idle adapter costs one token, and nothing is lost. While
-  Linux's receive ring is full, the frames wait in the adapter. Each
-  pass of core 1's loop moves at most 32 packets each way.
+  Linux's receive ring is full, the frames wait in the adapter (an ASIX
+  frame packed after another in its transfer is dropped instead). A
+  packet in that fails takes the rest of its frame with it; a packet
+  out that fails is sent again, up to 3 tries, before its frame is
+  dropped. Each pass of core 1's loop moves at most 32 packets each way.
 - `/sys/class/net/eth0/transport` reads `ethernet` while the adapter
   carries eth0 (`NET_WIRED`).
 

@@ -60,6 +60,13 @@ struct FakeEcm {
     out1: bool,
     /// Notifications to send on its interrupt endpoint.
     notify: Vec<[u8; 8]>,
+    /// Packets in so far, and the one to fail once (a transaction error:
+    /// not taken, so sent again).
+    ins: usize,
+    fail_in: Option<usize>,
+    /// Packets out taken so far, and the one to fail, how many times.
+    outs: usize,
+    fail_out: (usize, u32),
 }
 
 impl FakeEcm {
@@ -654,9 +661,15 @@ impl Bus for FakeBus {
             return Err(Error::Stall);
         };
         assert_eq!((e.config, e.alt, ep), (3, 1, 2), "bulk IN");
-        let Some(p) = e.rx.pop_front() else {
+        if e.rx.is_empty() {
             return Ok(None);
-        };
+        }
+        if e.fail_in == Some(e.ins) {
+            e.fail_in = None;
+            return Err(Error::Timeout);
+        }
+        e.ins += 1;
+        let p = e.rx.pop_front().unwrap();
         assert_eq!(data1, e.in1, "bulk IN toggle");
         e.in1 = !e.in1;
         assert!(buf.len() >= p.len());
@@ -684,6 +697,11 @@ impl Bus for FakeBus {
         };
         assert_eq!((e.config, e.alt, ep), (3, 1, 3), "bulk OUT");
         assert!(data.len() <= 64);
+        if e.fail_out.0 == e.outs && e.fail_out.1 > 0 {
+            e.fail_out.1 -= 1;
+            return Err(Error::Timeout);
+        }
+        e.outs += 1;
         assert_eq!(data1, e.out1, "bulk OUT toggle");
         e.out1 = !e.out1;
         e.tx.extend_from_slice(data);
@@ -721,6 +739,7 @@ struct Sink {
     leds: u8,
     devices: [Option<super::DevInfo>; super::MAX_DEVICES],
     net: NetSink,
+    idles: usize,
 }
 impl Keys for Rc<RefCell<Sink>> {
     fn report(&mut self, kbd: u8, r: &[u8; 8]) {
@@ -744,6 +763,9 @@ impl Keys for Rc<RefCell<Sink>> {
     fn leds(&mut self) -> u8 {
         self.borrow().leds
     }
+    fn idle(&mut self) {
+        self.borrow_mut().idles += 1;
+    }
     fn net_up(&mut self, mac: [u8; 6]) {
         self.borrow_mut().net.mac = Some(mac);
     }
@@ -761,6 +783,10 @@ impl Keys for Rc<RefCell<Sink>> {
     }
     fn net_rx(&mut self, off: usize, data: &[u8]) -> bool {
         let n = &mut self.borrow_mut().net;
+        // a frame dropped part way is overwritten by the next, as in the ring
+        if off == 0 {
+            n.rx.clear();
+        }
         assert_eq!(off, n.rx.len());
         n.rx.extend_from_slice(data);
         true
@@ -1226,6 +1252,65 @@ fn realtek_adapter_in_cd_mode() {
     rig.step(3000);
     assert!(rig.net());
     assert_eq!(rig.keyboards(), 1);
+}
+
+/// Transaction errors on the bulk endpoints. One coming in, part way
+/// through a frame: that frame is dropped (the packet comes again, and is
+/// not taken as the start of one), the next comes whole. Going out: the
+/// packet is sent again with the same DATA PID, the last of a frame that
+/// fills its packets among them (its zero-length packet still follows).
+#[test]
+fn ethernet_adapter_errors() {
+    let mut st = State::default();
+    let hub = st.add(Speed::Full, State::hub());
+    let eth = st.add(Speed::Full, FakeKind::Ecm(Box::default()));
+    st.plug(hub, 3, eth);
+    st.root = Some(hub);
+    let mut rig = Rig::new(st);
+    rig.step(3000);
+    assert!(rig.net());
+    rig.ecm(eth, |e| e.link(true));
+    rig.step(10);
+
+    let (a, b) = (frame(200, 1), frame(100, 2));
+    rig.ecm(eth, |e| {
+        e.fail_in = Some(e.ins + 1);
+        e.frame(&a);
+        e.frame(&b);
+    });
+    rig.step(20);
+    assert_eq!(rig.sink.borrow().net.frames, [b]);
+
+    let outs = [frame(200, 9), frame(128, 8), frame(60, 7)];
+    rig.ecm(eth, |e| e.fail_out = (e.outs + 1, 2));
+    rig.sink.borrow_mut().net.tx.extend(outs.iter().cloned());
+    rig.step(50);
+    assert!(rig.sink.borrow().net.tx.is_empty());
+    assert_eq!(rig.ecm(eth, |e| e.sent.clone()), outs);
+    // the 128-byte frame's last full packet fails once, then its ZLP
+    rig.ecm(eth, |e| e.fail_out = (e.outs + 1, 1));
+    rig.sink.borrow_mut().net.tx.push_back(frame(128, 6));
+    rig.step(20);
+    assert_eq!(rig.ecm(eth, |e| e.sent.len()), 4);
+    assert_eq!(rig.ecm(eth, |e| e.sent[3].clone()), frame(128, 6));
+}
+
+/// The root port's device unplugged: what waits on its going (eth0's
+/// handover, in `Keys::idle`) still runs while the port is empty.
+#[test]
+fn idle_while_root_port_empty() {
+    let mut st = State::default();
+    let eth = st.add(Speed::Full, FakeKind::Ecm(Box::default()));
+    st.root = Some(eth);
+    let mut rig = Rig::new(st);
+    rig.step(3000);
+    assert!(rig.net());
+    rig.st.borrow_mut().root = None;
+    rig.step(10);
+    assert!(!rig.net());
+    let before = rig.sink.borrow().idles;
+    rig.step(10);
+    assert!(rig.sink.borrow().idles > before);
 }
 
 /// An AX88772B (its MAC address in its EEPROM) on a hub, with Linux's
