@@ -14,5 +14,5 @@ mkdir -p "$dir"
 docker run --rm -v "$PWD:/native:ro" -v "$dir:/out" -v "$WORK_VOLUME:/work:ro" \
     -e GLASS_UTEXT="${GLASS_UTEXT:-}" --user "$(id -u):$(id -g)" "$BUILD_IMAGE" \
     /native/extras/consoles/build-gcc.sh /out
-cp extras/consoles/play "$dir/"
-echo "Built $dir/nes, $dir/snes and $dir/snes-4m"
+cp extras/consoles/play extras/consoles/CoralRush.sfc "$dir/"
+echo "Built $dir/nes, $dir/snes and $dir/snes-4m and copied the Coral Rush demo"

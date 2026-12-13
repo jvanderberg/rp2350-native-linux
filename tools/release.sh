@@ -126,8 +126,9 @@ cat >> "$R/NOTICE.txt" <<EOF
    (MIT or Apache-2.0).
    extras/consoles includes FCEUmm and Snes9x 2005 with their source
    archives, patches and licenses. See nes-license.txt and snes-license.txt
-   for terms, including the Snes9x noncommercial restriction. No game
-   cartridges are supplied.
+   for terms, including the Snes9x noncommercial restriction. The only
+   cartridge supplied is Coral Rush, an original MIT-licensed racing demo
+   with source in extras/consoles/coral-rush/.
 EOF
 if command -v sha256sum >/dev/null; then sum="sha256sum"; else sum="shasum -a 256"; fi
 (cd $R && $sum -- *.uf2 *.zip NOTICE.txt > SHA256SUMS)

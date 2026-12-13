@@ -28,7 +28,8 @@ an idle process to SD and restore it to a different spot in RAM.
 - **Applications with source.** The optional SD card bundle includes a file
   manager, an X terminal, a web server, a small X11 web browser (`xweb`),
   `zip` and `unzip`, Wolfenstein 3D, Doom, [NES and SNES emulators](extras/consoles/README.md)
-  for your own cartridges, and MMBasic, the PicoMite's BASIC, with graphics
+  with the [Coral Rush racing demo](extras/consoles/coral-rush/README.md),
+  and MMBasic, the PicoMite's BASIC, with graphics
   on the HDMI display or in an X window.
   [Extras catalogue](extras/README.md)
 
