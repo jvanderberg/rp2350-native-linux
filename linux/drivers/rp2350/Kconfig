@@ -138,6 +138,15 @@ config RP2350_SRAM_UTEXT
 	  rest. Off while the HDMI display has that SRAM: such a program
 	  then fails to exec (ENOEXEC), and overlay-init doesn't use it.
 
+config RP2350_GLASS_UTEXT
+	bool "Reserve the ATRANS code window below the Glass framebuffer"
+	depends on RP2350_SRAM_UTEXT && RP2350_HOT_TEXT && RP2350_GLASS
+	help
+	  Build with GLASS_UTEXT=1 to move the single ATRANS SRAM code
+	  window to 0x20029000-0x2003cfff and shorten the kernel hot list.
+	  The display can stay on. Programs linked for the ordinary SRAM
+	  window (including busybox-atrans-sram) cannot use this layout.
+
 config RP2350_PCSAMPLE
 	bool "/proc/pcsample: a sampling profiler (NMI)"
 	depends on ARCH_RP2350

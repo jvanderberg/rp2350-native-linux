@@ -53,6 +53,12 @@ kernel() {
   make ARCH=arm CROSS_COMPILE=$CROSS tinyconfig
   scripts/kconfig/merge_config.sh -m .config /native/linux.fragment /native/linux-devices.fragment /native/linux-pins.fragment \
     ${SRAM_DATA:+/native/linux-sram-data.fragment}
+  if [[ -n ${GLASS_UTEXT:-} ]]; then
+    # Keep the highest-ranked kernel functions and all section markers.
+    # apply.sh refreshes the full list on every build.
+    scripts/config --enable RP2350_GLASS_UTEXT
+    sed -i '1101,$ { /^__sram__/!d; }' arch/arm/mach-rp2350/sram-text.lds.inc
+  fi
   make ARCH=arm CROSS_COMPILE=$CROSS olddefconfig
   make ARCH=arm CROSS_COMPILE=$CROSS -j"$JOBS" xipImage
   # SRAM below 0x20068000 (the I/O area shared with core 1, then the boot
@@ -72,6 +78,13 @@ kernel() {
   # the display off. With SRAM_DATA that is expected (a warning); with the
   # hot code alone it is a hot list (linux/mach-rp2350/sram-text.lds.inc)
   # that, with the linker's veneers, outgrew its room: an error
+  if [[ -n ${GLASS_UTEXT:-} ]]; then
+    # The MTD keeps 4 KiB, followed by alignment to an 8 KiB stack slot.
+    if ! grep -qx CONFIG_RP2350_GLASS_UTEXT=y .config || (( sram > 0x20027000 )); then
+      echo "build.sh: kernel configuration or SRAM footprint incompatible with GLASS_UTEXT" >&2
+      exit 1
+    fi
+  fi
   if (( sram > 0x2003c000 )); then
     echo "build.sh: the kernel's SRAM ends at $sram, past 0x2003c000: no room for the HDMI display" >&2
     if ! grep -q '^CONFIG_RP2350_SRAM_DATA=y' .config; then

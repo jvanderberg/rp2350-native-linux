@@ -7,7 +7,8 @@
     read-only with p_filesz == p_memsz, writable ones are in the data window
   - (v3) optionally an SRAM text in [0x20058000, 0x20068000)
     (RP2350_SRAM_UTEXT, rp2350-atrans.c), read-only, no bss, only with a
-    text window
+    text window. GLASS_UTEXT=1 checks the alternate 0x20029000-0x2003d000
+    layout for CONFIG_RP2350_GLASS_UTEXT instead.
   - the stack, [0x11000020, lowest data-window segment), is at least 8 KiB
   - code is Thumb only (no $a mapping symbols), and the disassembly for
     ARMv7E-M holds no VFP/NEON or coprocessor instruction (cp15 included), no
@@ -26,6 +27,8 @@ import sys
 LO, HI = 0x11000000, 0x11400000        # data window (ATRANS4)
 TLO, THI = 0x11C00000, 0x12000000      # text window (ATRANS7), v3
 HLO, HHI = 0x20058000, 0x20068000      # SRAM text (linux/include/asm/rp2350-sram.h)
+if os.environ.get("GLASS_UTEXT") == "1":
+    HLO, HHI = 0x20029000, 0x2003D000
 MIN_STACK = 8192
 OBJDUMP = os.environ.get("OBJDUMP", "atrans-objdump")
 READELF = os.environ.get("READELF", "atrans-readelf")

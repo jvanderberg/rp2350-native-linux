@@ -13,8 +13,13 @@
  * read-only PT_LOAD of its own (docs/atrans.md). Fixed addresses, an ABI:
  * atrans/busybox-atrans.sh links busybox-atrans-sram's at the same place.
  */
+#ifdef CONFIG_RP2350_GLASS_UTEXT
+#define RP2350_SRAM_UTEXT	0x20029000UL
+#define RP2350_SRAM_UTEXT_END	0x2003d000UL	/* the Glass area */
+#else
 #define RP2350_SRAM_UTEXT	0x20058000UL
 #define RP2350_SRAM_UTEXT_END	0x20068000UL	/* the I/O area */
+#endif
 
 bool rp2350_sram_stack(const void *p);
 void *rp2350_sram_stack_alloc(void);
