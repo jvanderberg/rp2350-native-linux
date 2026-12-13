@@ -197,6 +197,17 @@ does the same. Setup is always on the USB console, even when the USB port
 takes keyboards under Linux. `reboot bootsel` (or `"bootsel"`) asks the
 stub to go straight to the bootrom's USB BOOTSEL mode instead.
 
+**Saving from Linux.** `config` stages a 1024-byte image in the kernel
+through `/proc/rp2350/config`. On `reboot` or `reboot config`, Linux holds
+core 1 in reset while copying the image over the first network transmit
+slot at `0x2006a000`, then releases it into the boot ROM's launch wait.
+If either reset check times out, Linux requests setup and skips the flash
+update. Otherwise the stub validates the image before clearing the I/O
+area, writes and verifies the config at 150 MHz, then resets again to
+boot Linux or open setup. To check that a save took effect, change the
+countdown and read it back after reboot. Before reboot, the proc file
+returns the staged copy.
+
 **What Linux is told.** The stub copies the device tree from flash into
 the top 16 KiB of the PSRAM, which the memory node then leaves out
 (`boot/src/fdt.rs`), and changes in it: every `clock-frequency` to the CPU
