@@ -16,3 +16,32 @@ __pycache__/
 
 /extras/xedit/xedit
 /extras/xedit/xedit.new
+
+# Private cartridges, game libraries, archives and battery saves
+[rR][oO][mM][sS]/
+*.[nN][eE][sS]
+*.[sS][fF][cC]
+*.[sS][mM][cC]
+*.[sS][wW][cC]
+*.[fF][iI][gG]
+*.[uU][nN][fF]
+*.[uU][nN][iI][fF]
+*.[fF][dD][sS]
+*.[rR][oO][mM]
+*.[rR][oO][mM].*
+*.[sS][rR][mM]
+*.[sS][rR][mM].*
+*.[sS][aA][vV]
+*.[nN][eE][sS].*
+*.[sS][fF][cC].*
+*.[sS][mM][cC].*
+*.[zZ][iI][pP]
+*.7[zZ]
+*.[rR][aA][rR]
+glass-games.tar.xz
+/extras/**/*.tar.*
+/extras/**/*.[bB][iI][nN]
+/extras/consoles/nes
+/extras/consoles/snes
+/extras/consoles/snes-4m
+/extras/consoles/source/

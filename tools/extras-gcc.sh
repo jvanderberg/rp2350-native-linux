@@ -3,6 +3,7 @@
 # extras-gcc.sh ZIP [TINYRUST_TAR [RUST_OBJ [XWEB_BIN [UNARC_BIN]]]]: in the build container
 # (tools/release.sh), after build-all.sh: build the extras/ programs with
 # ATRANS gcc and bundle their sources, data files and binaries.
+# stdin: git ls-files -z -- extras, from the host.
 # TINYRUST_TAR, tinyrust's board tree (tinyrust-board/pack-board.sh), goes in
 # as extras/tinyrust/, where extras/rust's build.sh scripts look for the
 # compiler. RUST_OBJ: a directory of PORT.o, extras/rust/PORT compiled by the
@@ -30,16 +31,18 @@ PIO=/out/pins-root/usr/lib/atrans
 W=/work/extras-gcc
 rm -rf $W
 mkdir -p $W/tmp
-# the games' data (fetch-shareware.sh) isn't ours to ship
-tar -C /native --exclude=extras/xweb/target --exclude=extras/xweb/shots \
-	--exclude=extras/unarc/target --exclude=extras/config/target \
-	--exclude=extras/wolf3d/data --exclude=extras/doom/data \
-	--exclude='extras/doom/*.wad' --exclude=extras/doom/README.TXT \
-	--exclude='extras/wolf3d/*.wl1' --exclude=extras/wolf3d/READ1ST.TXT -cf - extras |
-	tar -C $W -xf -
+# Only tracked paths, never whole directories. Private libraries and
+# generated data must stay out even when their names look like sources.
+tar -C /native --no-recursion --null -cf - -T - | tar -C $W -xf -
+test -f $W/extras/consoles/build-gcc.sh || {
+    echo "extras-gcc: expected git ls-files -z -- extras on stdin" >&2
+    exit 1
+}
 chmod -R u+w $W/extras
 export PATH=$A:/work/pins-host:$PATH TMPDIR=$W/tmp
 cd $W/extras
+# Build standard players and an empty streaming template from scratch.
+GLASS_UTEXT='' consoles/build-gcc.sh consoles --unstripped
 for d in games maze pulse samples httpd tm xterm mc xedit; do
 	CC=atrans-gcc CFLAGS="-O2 -Wall" sh $d/build.sh
 done
@@ -119,19 +122,4 @@ OBJDUMP=$A/arm-atrans-linux-musleabi-objdump READELF=$A/arm-atrans-linux-musleab
 $A/arm-atrans-linux-musleabi-strip "${bins[@]}"
 printf '%s\n' "${bins[@]}"
 
-mkdir -p "$(dirname "$ZIP")"
-python3 - "$ZIP" <<'EOF'
-import os, sys, zipfile
-out = sys.argv[1]
-with zipfile.ZipFile(out + ".new", "w", zipfile.ZIP_DEFLATED, compresslevel=9) as z:
-    for root, dirs, files in os.walk("."):
-        dirs.sort()
-        for f in sorted(files):
-            p = os.path.join(root, f)
-            info = zipfile.ZipInfo.from_file(p, "extras/" + os.path.relpath(p, "."))
-            info.compress_type = zipfile.ZIP_DEFLATED
-            with open(p, "rb") as h:
-                z.writestr(info, h.read())
-os.replace(out + ".new", out)
-print("extras-gcc:", out, os.path.getsize(out), "bytes")
-EOF
+python3 /native/tools/extras-zip.py "$ZIP"

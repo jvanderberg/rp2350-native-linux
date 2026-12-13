@@ -69,7 +69,9 @@ CARGO_PROFILE_RELEASE_STRIP=false ATRANS_SYSROOT="$PWD/out/atrans-sysroot.tar.gz
   extras/unarc/build.sh 2>&1 | tee out/unarc.log
 mkdir -p out/unarc
 cp extras/unarc/target/$TT/release/unarc out/unarc/unarc
-docker run --rm -v "$PWD/out:/out" -v "$PWD:/native:ro" -v $WORK_VOLUME:/work --user 0 $BUILD_IMAGE bash -c '
+# Resolve the index on the host. The read-only Docker mount need not
+# contain Git metadata (in particular, in a linked worktree).
+git ls-files -z -- extras | docker run -i --rm -v "$PWD/out:/out" -v "$PWD:/native:ro" -v $WORK_VOLUME:/work --user 0 $BUILD_IMAGE bash -c '
     set -e
     trap "chown -R $1 /out" EXIT
     chown builder /work; chown -R builder /out
@@ -122,6 +124,10 @@ cat >> "$R/NOTICE.txt" <<EOF
    tag/commit $V) under MIT / Apache-2.0 / ISC / BSD-3-Clause /
    Unicode-3.0; unarc's archive decoders are unarj-rs (MIT) and delharc
    (MIT or Apache-2.0).
+   extras/consoles includes FCEUmm and Snes9x 2005 with their source
+   archives, patches and licenses. See nes-license.txt and snes-license.txt
+   for terms, including the Snes9x noncommercial restriction. No game
+   cartridges are supplied.
 EOF
 if command -v sha256sum >/dev/null; then sum="sha256sum"; else sum="shasum -a 256"; fi
 (cd $R && $sum -- *.uf2 *.zip NOTICE.txt > SHA256SUMS)

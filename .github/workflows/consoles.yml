@@ -1,0 +1,20 @@
+name: consoles
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  host-tests:
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v4
+      - name: Test the extras ZIP exclusions
+        run: python3 tools/test-extras-zip.py
+      - name: Apply both core patches and run cartridge-free tests
+        run: extras/consoles/build-gcc.sh out/consoles --test

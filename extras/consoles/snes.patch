@@ -1,0 +1,1398 @@
+--- a/source/memmap.h
++++ b/source/memmap.h
+@@ -84,8 +84,6 @@
+ };
+ 
+-enum
+-{
+-   MAX_ROM_SIZE = 0x800000
+-};
++extern uint32_t glass_rom_capacity;
++#define MAX_ROM_SIZE glass_rom_capacity
+ 
+ enum
+--- a/source/memmap.c
++++ b/source/memmap.c
+@@ -165,5 +165,5 @@
+    if (Memory.CalculatedSize > 1024 * 1024 * 3)
+       score += 4;
+-   if ((1 << (Memory.ROM [o + 0xd7] - 7)) > 48)
++   if (Memory.ROM [o + 0xd7] > 12)
+       score -= 1;
+    if (!AllASCII(&Memory.ROM [o + 0xb0], 6))
+@@ -206,5 +206,5 @@
+    if ((Memory.ROM [o + 0xfc] | (Memory.ROM [o + 0xfd] << 8)) > 0xFFB0)
+       score -= 2; /* reduced per Cowering suggestion */
+-   if ((1 << (Memory.ROM [o + 0xd7] - 7)) > 48)
++   if (Memory.ROM [o + 0xd7] > 12)
+       score -= 1;
+    if (!AllASCII(&Memory.ROM [o + 0xb0], 6))
+@@ -262,18 +262,18 @@
+       so they can be 32-byte aligned. [Neb] */
+    Memory.RAM   = (uint8_t*) calloc(0x20000, 1);
+-   Memory.SRAM  = (uint8_t*) calloc(0x20000, 1);
++   Memory.SRAM  = (uint8_t*) calloc(MAX_ROM_SIZE > 0x200000 ? 0x8000 : 0x20000, 1);
+    Memory.VRAM  = (uint8_t*) calloc(0x10000, 1);
+-   Memory.BSRAM = (uint8_t*) calloc(0x80000, 1);
++   /* This core never accesses BSRAM. */
+    /* Don't bother initializing ROM, we will load a game anyway. */
+ #ifdef DS2_DMA
+    Memory.ROM   = (uint8_t*) AlignedMalloc(MAX_ROM_SIZE + 0x200 + 0x8000, 32, &PtrAdj.ROM);
+ #else
+-   Memory.ROM   = (uint8_t*) malloc(MAX_ROM_SIZE + 0x200 + 0x8000);
++   Memory.ROM   = (uint8_t*) calloc(1, MAX_ROM_SIZE + 0x200 + 0x8000);
+ #endif
+    Memory.FillRAM = NULL;
+ 
+-   IPPU.TileCache [TILE_2BIT] = (uint8_t*) calloc(MAX_2BIT_TILES, 128);
+-   IPPU.TileCache [TILE_4BIT] = (uint8_t*) calloc(MAX_4BIT_TILES, 128);
+-   IPPU.TileCache [TILE_8BIT] = (uint8_t*) calloc(MAX_8BIT_TILES, 128);
++   IPPU.TileCache [TILE_2BIT] = (uint8_t*) calloc(256, 64);
++   IPPU.TileCache [TILE_4BIT] = (uint8_t*) calloc(512, 64);
++   IPPU.TileCache [TILE_8BIT] = (uint8_t*) calloc(256, 64);
+ 
+    IPPU.TileCached [TILE_2BIT] = (uint8_t*) calloc(MAX_2BIT_TILES, 1);
+@@ -281,7 +281,6 @@
+    IPPU.TileCached [TILE_8BIT] = (uint8_t*) calloc(MAX_8BIT_TILES, 1);
+ 
+-   if (!Memory.RAM || !Memory.SRAM || !Memory.VRAM || !Memory.ROM || !Memory.BSRAM || !IPPU.TileCache [TILE_2BIT] || !IPPU.TileCache [TILE_4BIT] || !IPPU.TileCache [TILE_8BIT] || !IPPU.TileCached [TILE_2BIT] || !IPPU.TileCached [TILE_4BIT] ||  !IPPU.TileCached [TILE_8BIT])
+-   {
+-      S9xDeinitMemory();
++   if (!Memory.RAM || !Memory.SRAM || !Memory.VRAM || !Memory.ROM || !IPPU.TileCache [TILE_2BIT] || !IPPU.TileCache [TILE_4BIT] || !IPPU.TileCache [TILE_8BIT] || !IPPU.TileCached [TILE_2BIT] || !IPPU.TileCached [TILE_4BIT] ||  !IPPU.TileCached [TILE_8BIT])
++   {
+       return false;
+    }
+@@ -617,4 +616,7 @@
+ /**********************************************************************************************/
+ 
++/* Only the host-filled snes-4m binary has a second ROM segment. */
++extern const uint8_t glass_banks[0x100000] __attribute__((weak));
++
+ bool LoadROM(
+ #ifdef LOAD_FROM_MEMORY
+@@ -629,5 +631,5 @@
+    bool Interleaved = false;
+    bool Tales = false;
+-   const uint8_t* src;
++   FILE *rom;
+ 
+    uint8_t* RomHeader = Memory.ROM;
+@@ -646,20 +648,53 @@
+    Memory.HeaderCount = 0;
+    TotalFileSize = game->size;
+-   src = game->data;
+-   Memory.HeaderCount = 0;
+ 
+    if ((((game->size & 0x1FFF) == 0x200) && !Settings.ForceNoHeader) || Settings.ForceHeader)
+    {
+       TotalFileSize -= 0x200;
+-      src += 0x200;
+       Memory.HeaderCount = 1;
+-
+-   }
+-
+-   if (TotalFileSize > MAX_ROM_SIZE)
++   }
++
++   if (TotalFileSize < 0x8000 || TotalFileSize > MAX_ROM_SIZE || (TotalFileSize & 0x1fff))
+       return false;
+ 
+-   memcpy(Memory.ROM, src, TotalFileSize);
+-
++   /* Read directly into the only ROM buffer. */
++   extern bool glass_stdin;
++   if (glass_stdin && Memory.HeaderCount)
++      return false;
++   rom = glass_stdin ? stdin : fopen(game->path, "rb");
++   if (!rom)
++      return false;
++   if ((!glass_stdin && fseek(rom, game->size - TotalFileSize, SEEK_SET)) ||
++       fread(Memory.ROM, 1, TotalFileSize, rom) != (size_t)TotalFileSize)
++   {
++      if (!glass_stdin) fclose(rom);
++      return false;
++   }
++   if (!glass_stdin) fclose(rom);
++
++   /* The Glass allocation holds one linear image with padding for both
++    * header probes. Decide the map before speed hacks or any shuffling.
++    * Never enter the upstream extended/interleaved image converters. */
++   extern bool glass_snes_header(const uint8_t *, bool, size_t, bool);
++   Memory.CalculatedSize = TotalFileSize;
++   Memory.HiROM = glass_banks || (TotalFileSize >= 0x10000 &&
++                  ScoreHiROM(false, 0) > ScoreLoROM(false, 0));
++   Memory.LoROM = !Memory.HiROM;
++   RomHeader = Memory.ROM + (Memory.HiROM ? 0xffc0 : 0x7fc0);
++   if (!glass_snes_header(RomHeader, Memory.HiROM, TotalFileSize, glass_banks != NULL) ||
++       is_bsx(Memory.ROM + 0x7fc0) || is_bsx(Memory.ROM + 0xffc0) ||
++       !memcmp(Memory.ROM + 0x7fc0, "ADD-ON BASE CASSETE", 19))
++      return false;
++   /* These nonstandard maps address extra SRAM regardless of the header. */
++   if (MAX_ROM_SIZE > 0x200000 &&
++       (!memcmp(Memory.ROM + 0x7fc0, "THOROUGHBRED BREEDER3", 21) ||
++        !memcmp(Memory.ROM + 0x7fc0, "RPG-TCOOL 2", 11) ||
++        !memcmp(Memory.ROM + 0x7fc0, "DEZAEMON  ", 10)))
++      return false;
++   if (glass_banks)
++   {
++      if (!glass_stdin) return false;
++      Memory.CalculatedSize = 0x400000;
++   }
+ #else
+    TotalFileSize = FileLoader(Memory.ROM, filename, MAX_ROM_SIZE);
+@@ -668,5 +703,4 @@
+       return false; /* it ends here */
+    CheckForIPSPatch(filename, Memory.HeaderCount != 0, &TotalFileSize);
+-#endif
+    /* fix hacked games here. */
+    if ((strncmp("HONKAKUHA IGO GOSEI", (char*)&Memory.ROM[0x7FC0], 19) == 0) && (Memory.ROM[0x7FD5] != 0x31))
+@@ -676,4 +710,5 @@
+    }
+ 
++#endif
+ #ifndef NO_SPEEDHACKS
+    /* SNESAdvance speed hacks (from the speed-hacks branch of CatSFC) */
+@@ -687,5 +722,5 @@
+       Memory.ROM[0x00006D] = 0x42;
+    }
+-   else if (strncmp("ALL_STARS + WORLD", (char *) &Memory.ROM[0x7FC0], 17) == 0)
++   else if (TotalFileSize > 0x18041E && strncmp("ALL_STARS + WORLD", (char *) &Memory.ROM[0x7FC0], 17) == 0)
+    {
+       Memory.ROM[0x0003D0] = 0x42;
+@@ -726,4 +761,5 @@
+ #endif
+ 
++#ifndef LOAD_FROM_MEMORY
+    hi_score = ScoreHiROM(true, 0);
+    lo_score = ScoreLoROM(true, 0);
+@@ -900,5 +936,5 @@
+       }
+       /* Mario Early Years: Fun with Numbers */
+-      else if ((strncmp ((char *) &Memory.ROM [0x7fc0], "MEY Fun with Numbers", 20) == 0))
++      else if (strncmp ((char *) &Memory.ROM [0x7fc0], "MEY Fun with Numbers", 20) == 0)
+       {
+          int32_t i;
+@@ -979,4 +1015,5 @@
+       Tales = true;
+ 
++#endif
+    InitROM(Tales);
+    S9xInitCheatData();
+@@ -1357,6 +1394,9 @@
+       remainder = Memory.CalculatedSize - size;
+ 
+-      for (i = 0; i < size; i++)
++      for (i = 0; i < (glass_banks ? 0x300000 : size); i++)
+          sum1 += Memory.ROM [i];
++      if (glass_banks)
++         for (i = 0; i < 0x100000; i++)
++            sum1 += glass_banks[i];
+ 
+       for (i = 0; i < (int32_t) remainder; i++)
+@@ -1762,4 +1802,11 @@
+ }
+ 
++static uint8_t *hirom_bank(unsigned offset)
++{
++   if (glass_banks && offset >= 0x300000)
++      return (uint8_t *)(glass_banks + (offset - 0x300000));
++   return Memory.ROM + offset;
++}
++
+ void HiROMMap(void)
+ {
+@@ -1784,5 +1831,5 @@
+       for (i = c + 8; i < c + 16; i++)
+       {
+-         Memory.Map [i] = Memory.Map [i + 0x800] = &Memory.ROM [(c << 12) % Memory.CalculatedSize];
++         Memory.Map [i] = Memory.Map [i + 0x800] = hirom_bank((c << 12) % Memory.CalculatedSize);
+          Memory.BlockIsROM [i] = Memory.BlockIsROM [i + 0x800] = true;
+       }
+@@ -1807,5 +1854,5 @@
+       for (i = c; i < c + 16; i++)
+       {
+-         Memory.Map [i + 0x400] = Memory.Map [i + 0xc00] = &Memory.ROM [(c << 12) % Memory.CalculatedSize];
++         Memory.Map [i + 0x400] = Memory.Map [i + 0xc00] = hirom_bank((c << 12) % Memory.CalculatedSize);
+          Memory.BlockIsROM [i + 0x400] = Memory.BlockIsROM [i + 0xc00] = true;
+       }
+--- a/libretro.c
++++ b/libretro.c
+@@ -247,4 +247,42 @@
+ }
+ 
++/* Bind the renderer to the unused half of Glass SRAM. Keep the
++ * original small allocations for headless tests and core teardown. */
++static uint8_t *saved_tiles;
++void snes_scratch(uint8_t *base, size_t size)
++{
++   size_t plane = IMAGE_WIDTH * IMAGE_HEIGHT;
++   if (!base && saved_tiles)
++   {
++      IPPU.TileCache[TILE_4BIT] = saved_tiles;
++      saved_tiles = NULL;
++   }
++   if (!base || 6 * plane + 4 * 32 > size)
++      return;
++   GFX.Screen = base + 32;
++   GFX.SubScreen = GFX.Screen + 2 * plane + 32;
++   GFX.ZBuffer = GFX.SubScreen + 2 * plane + 32;
++   GFX.SubZBuffer = GFX.ZBuffer + plane + 32;
++   extern int32_t *MixBuffer, *EchoBuffer;
++   /* Audio is mixed after the last band has been converted. */
++   if (2 * SOUND_BUFFER_SIZE * sizeof(int32_t) <= 6 * plane)
++   {
++      MixBuffer = (int32_t *)base;
++      EchoBuffer = MixBuffer + SOUND_BUFFER_SIZE;
++      for (int i = 0; i < NUM_CHANNELS; ++i)
++         if (SoundData.channels[i].echo_buf_ptr)
++            SoundData.channels[i].echo_buf_ptr = EchoBuffer;
++   }
++
++   if (6 * plane + 4 * 32 + 512 * 64 <= size)
++   {
++      if (!saved_tiles) saved_tiles = IPPU.TileCache[TILE_4BIT];
++      IPPU.TileCache[TILE_4BIT] = GFX.SubZBuffer + plane;
++      memset(IPPU.TileCached[TILE_4BIT], 0, MAX_4BIT_TILES);
++   }
++   GFX.Delta = (GFX.SubScreen - GFX.Screen) >> 1;
++   GFX.DepthDelta = GFX.SubZBuffer - GFX.ZBuffer;
++}
++
+ void S9xInitDisplay(void)
+ {
+@@ -265,4 +303,7 @@
+    GFX.SubZBuffer_buffer = (uint8_t *) malloc((GFX.Pitch >> 1) * h + safety);
+ 
++   if (!GFX.Screen_buffer || !GFX.SubScreen_buffer ||
++       !GFX.ZBuffer_buffer || !GFX.SubZBuffer_buffer)
++      exit(EXIT_FAILURE);
+    GFX.Screen = GFX.Screen_buffer + safety;
+    GFX.SubScreen = GFX.SubScreen_buffer + safety;
+@@ -447,8 +488,9 @@
+ 
+    init_sfc_setting();
+-   S9xInitMemory();
+-   S9xInitAPU();
++   if (!S9xInitMemory() || !S9xInitAPU())
++      exit(EXIT_FAILURE);
+    S9xInitDisplay();
+-   S9xInitGFX();
++   if (!S9xInitGFX())
++      exit(EXIT_FAILURE);
+ #ifdef USE_BLARGG_APU
+    S9xInitSound(0, 0); /* Use default values */
+@@ -1107,4 +1149,6 @@
+    retro_set_audio_buff_status_cb();
+    audio_out_buffer_init();
++   if (!audio_out_buffer)
++      return false;
+ #ifndef USE_BLARGG_APU
+    S9xSetPlaybackRate(Settings.SoundPlaybackRate);
+--- a/source/snes9x.h
++++ b/source/snes9x.h
+@@ -19,5 +19,5 @@
+ #define SNES_HEIGHT_EXTENDED  239
+ #define IMAGE_WIDTH           SNES_WIDTH * 2
+-#define IMAGE_HEIGHT          SNES_HEIGHT_EXTENDED * 2
++#define IMAGE_HEIGHT          12 /* rows per 512-wide pass, doubled at 256 pixels */
+ 
+ #define SNES_MAX_NTSC_VCOUNTER  262
+@@ -46,7 +46,7 @@
+ #define SNES_CYCLES_PER_SCANLINE ((uint32_t) ((SNES_SCANLINE_TIME / SNES_CLOCK_LEN) * 6 + 0.5))
+ 
+-#define ONE_CYCLE        (overclock_cycles ? one_c : 6u)
+-#define SLOW_ONE_CYCLE   (overclock_cycles ? slow_one_c : 8u)
+-#define TWO_CYCLES       (overclock_cycles ? two_c : 12u)
++#define ONE_CYCLE        6u
++#define SLOW_ONE_CYCLE   8u
++#define TWO_CYCLES       12u
+ 
+ #define SNES_TR_MASK     (1u << 4)
+--- a/source/gfx.c
++++ b/source/gfx.c
+@@ -303,39 +303,5 @@
+       }
+    }
+-#else
+-   if (!(GFX.ZERO = (uint16_t*) malloc(sizeof(uint16_t) * 0x10000)))
+-      return false;
+ #endif
+-
+-   /* Build a lookup table that if the top bit of the color value is zero
+-    * then the value is zero, otherwise its just the value. */
+-   for (r = 0; r <= MAX_RED; r++)
+-   {
+-      uint32_t r2 = r;
+-      if ((r2 & 0x10) == 0)
+-         r2 = 0;
+-      else
+-         r2 &= ~0x10;
+-
+-      for (g = 0; g <= MAX_GREEN; g++)
+-      {
+-         uint32_t g2 = g;
+-         if ((g2 & GREEN_HI_BIT) == 0)
+-            g2 = 0;
+-         else
+-            g2 &= ~GREEN_HI_BIT;
+-         for (b = 0; b <= MAX_BLUE; b++)
+-         {
+-            uint32_t b2 = b;
+-            if ((b2 & 0x10) == 0)
+-               b2 = 0;
+-            else
+-               b2 &= ~0x10;
+-
+-            GFX.ZERO [BUILD_PIXEL2(r, g, b)] = BUILD_PIXEL2(r2, g2, b2);
+-            GFX.ZERO [BUILD_PIXEL2(r, g, b) & ~ALPHA_BITS_MASK] = BUILD_PIXEL2(r2, g2, b2);
+-         }
+-      }
+-   }
+    return true;
+ }
+@@ -380,5 +346,5 @@
+ 
+       if (PPU.BGMode == 5 || PPU.BGMode == 6)
+-         IPPU.Interlace = (Memory.FillRAM[0x2133] & 1);
++         IPPU.Interlace = false;
+       if (PPU.BGMode == 5 || PPU.BGMode == 6 || IPPU.Interlace)
+       {
+@@ -871,5 +837,5 @@
+    GFX.Z1 = D + 2;
+ 
+-   for (Y = GFX.StartY, Offset = Y * GFX.PPL; Y <= GFX.EndY; Y++, Offset += GFX.PPL)
++   for (Y = GFX.StartY, Offset = 0; Y <= GFX.EndY; Y++, Offset += GFX.PPL)
+    {
+       int32_t I = 0;
+@@ -1074,5 +1040,5 @@
+             PixWidth = (PPU.Mosaic << m5) - r;
+          }
+-         s = Y * GFX.PPL + Left * GFX.PixSize;
++         s = (Y - GFX.StartY) * GFX.PPL + Left * GFX.PixSize;
+          for (x = Left; x < Right; x += PixWidth, s += (IPPU.HalfWidthPixels ? PixWidth >> 1 : PixWidth) * GFX.PixSize, HPos += PixWidth, PixWidth = (PPU.Mosaic << m5))
+          {
+@@ -1308,5 +1274,5 @@
+ 
+          LineHOffset    = LineData [Y].BG[bg].HOffset;
+-         s              = Left * GFX.PixSize + Y * GFX.PPL;
++         s              = Left * GFX.PixSize + (Y - GFX.StartY) * GFX.PPL;
+          left_hand_edge = (Left == 0);
+          Width          = Right - Left;
+@@ -1577,5 +1543,5 @@
+          }
+ 
+-         s = (IPPU.HalfWidthPixels ? Left >> 1 : Left) * GFX.PixSize + Y * GFX.PPL;
++         s = (IPPU.HalfWidthPixels ? Left >> 1 : Left) * GFX.PixSize + (Y - GFX.StartY) * GFX.PPL;
+          HPos = (HOffset + Left * GFX.PixSize) & 0x3ff;
+          Quot = HPos >> 3;
+@@ -1858,5 +1824,5 @@
+          }
+ 
+-         s = Left * GFX.PixSize + Y * GFX.PPL;
++         s = Left * GFX.PixSize + (Y - GFX.StartY) * GFX.PPL;
+          HPos = (HOffset + Left) & OffsetMask;
+          Quot = HPos >> 3;
+@@ -2022,6 +1988,5 @@
+    ClipCount = 1; \
+ \
+-    Screen += GFX.StartY * GFX.Pitch; \
+-    Depth = GFX.DB + GFX.StartY * GFX.PPL; \
++    Depth = GFX.DB; \
+     l = &LineMatrixData [GFX.StartY]; \
+ \
+@@ -2199,6 +2164,5 @@
+         ClipCount = 1; \
+     \
+-    Screen += GFX.StartY * GFX.Pitch; \
+-    Depth = GFX.DB + GFX.StartY * GFX.PPL; \
++    Depth = GFX.DB; \
+     l = &LineMatrixData [GFX.StartY]; \
+     if (!l->MatrixB && !l->MatrixC && (l->MatrixA == 0x0100) && (l->MatrixD == 0x0100) \
+@@ -2592,4 +2556,111 @@
+ }
+ 
++/* Without rotation or horizontal scaling, Mode 7 walks consecutive
++ * texels. Fetch the map once per tile row and apply fixed colour math
++ * once per palette entry. Leave other transforms to the full renderer. */
++static __attribute__((noinline)) bool flat_mode7(void)
++{
++   if (PPU.Mode7HFlip || PPU.Mode7VFlip || !ON_MAIN(0) ||
++       ((Memory.FillRAM[0x2133] & 0x40) && ON_MAIN(1)) ||
++       IPPU.Clip[0].Count[0] || IPPU.Clip[0].Count[5] || IPPU.Clip[1].Count[5] ||
++       ANYTHING_ON_SUB || (GFX.r2130 & 0x31) || (GFX.r2131 & 0xc0))
++      return false;
++
++   uint16_t x[2*IMAGE_HEIGHT], y[2*IMAGE_HEIGHT];
++   unsigned lines = GFX.EndY - GFX.StartY + 1;
++   for (unsigned i = 0; i < lines; ++i)
++   {
++      unsigned line = GFX.StartY + i;
++      SLineMatrixData *m = &LineMatrixData[line];
++      if (m->MatrixA != 256 || m->MatrixB || m->MatrixC || m->MatrixD != 256)
++         return false;
++      int cx = (int32_t)((uint32_t)m->CentreX << M7) >> M7;
++      int cy = (int32_t)((uint32_t)m->CentreY << M7) >> M7;
++      int h = (int32_t)((uint32_t)LineData[line].BG[0].HOffset << M7) >> M7;
++      int v = (int32_t)((uint32_t)LineData[line].BG[0].VOffset << M7) >> M7;
++      x[i] = cx + CLIP_10_BIT_SIGNED(h - cx);
++      y[i] = line + cy + CLIP_10_BIT_SIGNED(v - cy);
++      if (PPU.Mode7Repeat && (x[i] > 768 || y[i] >= 1024))
++         return false;
++   }
++
++   extern uint8_t *snes_output(unsigned y, unsigned h);
++   uint8_t *out = snes_output(GFX.StartY, IPPU.RenderedScreenHeight);
++   if (!out || GFX.EndY >= IPPU.RenderedScreenHeight) return false;
++
++   /* Only sprites and a single background. Draw the sprites first and
++    * resolve the backdrop, layer priority and RGB332 in one pass. */
++   GFX.DB = GFX.ZBuffer;
++   GFX.pCurrentClip = &IPPU.Clip[0];
++   for (unsigned i = 0; i < lines; ++i)
++   {
++      memset(GFX.ZBuffer + i * GFX.ZPitch, 0, 256);
++      memset(GFX.SubZBuffer + i * GFX.ZPitch, 1, 256);
++   }
++   if (ON_MAIN(4))
++   {
++      SelectTileRenderer(!SUB_OR_ADD(4));
++      DrawOBJS(true, MAIN_SCREEN_DEPTH);
++   }
++
++   uint8_t colours[256];
++   for (int i = 0; i < 256; ++i)
++   {
++      uint16_t c = IPPU.ScreenColors[i];
++      if (i ? SUB_OR_ADD(0) : SUB_OR_ADD(5))
++         c = COLOR_ADD(c, GFX.FixedColour);
++      colours[i] = ((c >> 8) & 224) | ((c >> 6) & 28) | ((c >> 3) & 3);
++   }
++   const uint8_t z = MAIN_SCREEN_DEPTH + 5;
++   for (unsigned i = 0; i < lines; ++i)
++   {
++      uint8_t *dst = out + 320 * i;
++      uint16_t *obj = (uint16_t *)(GFX.Screen + i * GFX.Pitch);
++      uint8_t *depth = GFX.DB + i * GFX.PPL;
++      const uint8_t *map = Memory.VRAM + ((y[i] & 0x3f8) << 5);
++      const uint8_t *tiles = Memory.VRAM + 1 + ((y[i] & 7) << 4);
++      unsigned px = x[i];
++      for (unsigned left = 256; left; )
++      {
++         const uint8_t *src = tiles + (map[(px >> 2) & 254] << 7);
++         unsigned offset = px & 7;
++         unsigned n = 8 - offset;
++         if (n > left) n = left;
++         if (n == 8)
++         {
++            uint32_t a, b;
++            memcpy(&a, depth, 4);
++            memcpy(&b, depth + 4, 4);
++            if (!(a | b))
++            {
++               #pragma GCC unroll 8
++               for (unsigned k = 0; k < 8; ++k)
++                  dst[k] = colours[src[2 * k]];
++               goto next_tile;
++            }
++         }
++         for (unsigned k = 0; k < n; ++k)
++         {
++            uint8_t c = src[2 * (offset + k)];
++            if (!depth[k] || (c && depth[k] < z))
++               dst[k] = colours[c];
++            else
++            {
++               uint16_t v = obj[k];
++               dst[k] = ((v >> 8) & 224) | ((v >> 6) & 28) | ((v >> 3) & 3);
++            }
++         }
++next_tile:
++         obj += n;
++         dst += n;
++         depth += n;
++         px += n;
++         left -= n;
++      }
++   }
++   GFX.Z1 = z;
++   return true;
++}
++
+ static void RenderScreen(uint8_t* Screen, bool sub, bool force_no_add, uint8_t D)
+ {
+@@ -2726,6 +2797,55 @@
+ }
+ 
+-void S9xUpdateScreen(void)
++/* Mode 1 can put exactly the same sprites on both screens. Draw them
++ * once, then do the subtraction only where BG1 covers a sprite. All
++ * depths are relative so the main screen's constant bias cancels out.
++ * Subtracting black affects only the discarded low green bit in RGB332. */
++static __attribute__((noinline)) bool shared_objects(void)
+ {
++   if (GFX.r2131 != 0xa1 || GFX.r2130 != 2 || GFX.FixedColour ||
++       GFX.r212d != 0x10 || !ON_MAIN(4) || GFX.Pseudo ||
++       IPPU.HalfWidthPixels || IPPU.Clip[0].Count[4] ||
++       IPPU.Clip[1].Count[4] || IPPU.Clip[0].Count[5] || IPPU.Clip[1].Count[5])
++      return false;
++   unsigned count = (GFX.EndY - GFX.StartY + 1) * 256;
++   uint32_t back = IPPU.ScreenColors[0] * 0x10001u;
++   uint16_t *screen = (uint16_t *)GFX.Screen;
++   uint16_t *objects = (uint16_t *)GFX.SubScreen;
++   uint8_t *z = GFX.ZBuffer;
++   memset(z, 0, count);
++   for (unsigned i = 0; i < count; i += 2)
++      memcpy(screen+i, &back, 4);
++
++   GFX.DB = z;
++   GFX.pCurrentClip = &IPPU.Clip[0];
++   SelectTileRenderer(true);
++   DrawOBJS(false, 0);
++   if (ON_MAIN(0))
++   {
++      memcpy(objects, screen, 2 * count);
++      memcpy(GFX.SubZBuffer, z, count);
++      DrawBackground(1, 0, 10, 14);
++      for (unsigned i = 0; i < count; i += 4)
++      {
++         uint32_t present;
++         memcpy(&present, GFX.SubZBuffer+i, 4);
++         if (present)
++            for (unsigned k = i; k < i+4; ++k)
++               if (GFX.SubZBuffer[k] && (z[k] == 10 || z[k] == 14))
++                  screen[k] = COLOR_SUB(screen[k], objects[k]);
++      }
++   }
++   if (ON_MAIN(1))
++      DrawBackground(1, 1, 9, 13);
++   if (ON_MAIN(2))
++      DrawBackground(1, 2, 3, PPU.BG3Priority ? 17 : 6);
++   return true;
++}
++
++/* The PPU, sprite lists and scroll tables use absolute line numbers.
++ * Only pixel and depth offsets are relative to the current band. */
++static void RenderBand(void)
++{
++   extern void snes_rows(const uint16_t*, unsigned, unsigned, unsigned, unsigned);
+    int32_t x2 = 1;
+    uint32_t starty, endy, black;
+@@ -2754,64 +2874,9 @@
+    PPU.RangeTimeOver |= GFX.OBJLines[GFX.EndY].RTOFlags;
+ 
+-   starty = GFX.StartY;
+-   endy   = GFX.EndY;
+-
+-   if (PPU.BGMode == 5 || PPU.BGMode == 6 || IPPU.Interlace || IPPU.DoubleHeightPixels)
+-   {
+-      if (PPU.BGMode == 5 || PPU.BGMode == 6 || IPPU.Interlace)
+-      {
+-         IPPU.RenderedScreenWidth = 512;
+-         x2 = 2;
+-      }
+-
+-      if (IPPU.DoubleHeightPixels)
+-      {
+-         starty = GFX.StartY * 2;
+-         endy = GFX.EndY * 2 + 1;
+-      }
+-
+-      if ((PPU.BGMode == 5 || PPU.BGMode == 6) && !IPPU.DoubleWidthPixels)
+-      {
+-         /* The game has switched from lo-res to hi-res mode part way down
+-          * the screen. Scale any existing lo-res pixels on screen */
+-         uint32_t y;
+-         for (y = 0; y < starty; y++)
+-         {
+-            int32_t x;
+-            uint16_t* p = (uint16_t*) (GFX.Screen + y * GFX.Pitch2) + 255;
+-            uint16_t* q = (uint16_t*) p + 255;
+-            for (x = 255; x >= 0; x--, p--, q -= 2)
+-               q[0] = q[1] = p[0];
+-         }
+-         IPPU.DoubleWidthPixels = true;
+-         IPPU.HalfWidthPixels = false;
+-      }
+-      /* BJ: And we have to change the height if Interlace gets set,
+-       *     too. */
+-      if (IPPU.Interlace && !IPPU.DoubleHeightPixels)
+-      {
+-         int32_t y;
+-
+-         starty                    = GFX.StartY * 2;
+-         endy                      = GFX.EndY * 2 + 1;
+-         IPPU.RenderedScreenHeight = PPU.ScreenHeight << 1;
+-         IPPU.DoubleHeightPixels   = true;
+-         GFX.Pitch2                = GFX.RealPitch;
+-         GFX.Pitch                 = GFX.RealPitch * 2;
+-         GFX.PPL                   = GFX.RealPitch;
+-         GFX.PPLx2                 = GFX.RealPitch;
+-
+-         /* The game has switched from non-interlaced to interlaced mode
+-          * part way down the screen. Scale everything. */
+-         for (y = (int32_t) GFX.StartY - 1; y >= 0; y--)
+-         {
+-            /* memmove converted: Same malloc, different addresses, and identical addresses at line 0 [Neb]
+-             * DS2 DMA notes: This code path is unused [Neb] */
+-            memcpy(GFX.Screen + y * 2 * GFX.Pitch2, GFX.Screen + y * GFX.Pitch2, GFX.Pitch2);
+-            /* memmove converted: Same malloc, different addresses [Neb] */
+-            memcpy(GFX.Screen + (y * 2 + 1) * GFX.Pitch2, GFX.Screen + y * GFX.Pitch2, GFX.Pitch2);
+-         }
+-      }
+-   }
++   starty = 0;
++   endy = GFX.EndY - GFX.StartY;
++   IPPU.DoubleWidthPixels = PPU.BGMode == 5 || PPU.BGMode == 6;
++   x2 = IPPU.DoubleWidthPixels ? 2 : 1;
++   IPPU.RenderedScreenWidth = 256 * x2;
+ 
+    black = BLACK | (BLACK << 16);
+@@ -2830,4 +2895,13 @@
+ 
+       GFX.FixedColour = BUILD_PIXEL(IPPU.XB [PPU.FixedColourRed], IPPU.XB [PPU.FixedColourGreen], IPPU.XB [PPU.FixedColourBlue]);
++
++      if (PPU.BGMode == 1 && shared_objects())
++      {
++         snes_rows((const uint16_t*)GFX.Screen, GFX.StartY, endy + 1,
++                   IPPU.RenderedScreenHeight, 1);
++         return;
++      }
++      if (PPU.BGMode == 7 && flat_mode7())
++         return;
+ 
+       /* Clear the z-buffer, marking areas 'covered' by the fixed
+@@ -3221,22 +3295,25 @@
+    }
+ 
+-   if (PPU.BGMode != 5 && PPU.BGMode != 6 && IPPU.DoubleWidthPixels)
+-   {
+-      /* Mixture of background modes used on screen - scale width
+-       * of all non-mode 5 and 6 pixels. */
+-      uint32_t y;
+-      for (y = starty; y <= endy; y++)
+-      {
+-         int32_t x;
+-         uint16_t* p = (uint16_t*)(GFX.Screen + y * GFX.Pitch2) + 255;
+-         uint16_t* q = p + 255;
+-         for (x = 255; x >= 0; x--, p--, q -= 2)
+-            q[0] = q[1] = p[0];
+-      }
+-   }
+-
+-   /* Double the height of the pixels just drawn */
+-   FIX_INTERLACE(GFX.Screen, false, GFX.ZBuffer);
+-
+-   IPPU.PreviousLine = IPPU.CurrentLine;
++   snes_rows((const uint16_t*)GFX.Screen, GFX.StartY, endy + 1,
++             IPPU.RenderedScreenHeight, x2);
+ }
++
++void S9xUpdateScreen(void)
++{
++   int32_t end = IPPU.CurrentLine;
++   if (end > PPU.ScreenHeight)
++      end = PPU.ScreenHeight;
++   while (IPPU.PreviousLine < end)
++   {
++      /* Fit twice as many rows in the same planes at standard width. */
++      bool wide = PPU.BGMode == 5 || PPU.BGMode == 6;
++      GFX.PPL = GFX.ZPitch = wide ? 512 : 256;
++      GFX.PPLx2 = GFX.Pitch = GFX.Pitch2 = GFX.RealPitch = 2 * GFX.PPL;
++      IPPU.CurrentLine = IPPU.PreviousLine + (wide ? IMAGE_HEIGHT : 2 * IMAGE_HEIGHT);
++      if (IPPU.CurrentLine > end)
++         IPPU.CurrentLine = end;
++      RenderBand();
++      IPPU.PreviousLine = IPPU.CurrentLine;
++   }
++   IPPU.PreviousLine = IPPU.CurrentLine = end;
++}
+--- a/source/ppu.c
++++ b/source/ppu.c
+@@ -226,5 +226,5 @@
+             PPU.BG3Priority  = ((Byte & 0x0f) == 0x09);
+             if (PPU.BGMode == 5 || PPU.BGMode == 6)
+-               IPPU.Interlace = (bool) (Memory.FillRAM[0x2133] & 1);
++               IPPU.Interlace = false;
+          }
+          break;
+@@ -548,5 +548,5 @@
+                   IPPU.OBJChanged = true;
+                if (PPU.BGMode == 5 || PPU.BGMode == 6)
+-                  IPPU.Interlace = (bool) (Byte & 1);
++                  IPPU.Interlace = false;
+             }
+          }
+--- a/source/cheats.h
++++ b/source/cheats.h
+@@ -5,5 +5,5 @@
+ 
+ #define MAX_SFCCHEAT_NAME 48
+-#define MAX_CHEATS 800
++#define MAX_CHEATS 1
+ 
+ typedef struct
+@@ -21,13 +21,7 @@
+    SCheat   c [MAX_CHEATS];
+    uint32_t num_cheats;
+-   uint8_t  CWRAM [0x20000];
+-   uint8_t  CSRAM [0x10000];
+-   uint8_t  CIRAM [0x2000];
+    uint8_t* RAM;
+    uint8_t* FillRAM;
+    uint8_t* SRAM;
+-   uint32_t WRAM_BITS [0x20000 >> 3];
+-   uint32_t SRAM_BITS [0x10000 >> 3];
+-   uint32_t IRAM_BITS [0x2000  >> 3];
+ } SCheatData;
+ 
+--- a/source/dma.c
++++ b/source/dma.c
+@@ -12,5 +12,6 @@
+ #include "spc7110dec.h"
+ 
+-static uint8_t sdd1_decode_buffer[0x10000];
++/* These two cartridge chips are mutually exclusive. */
++#define sdd1_decode_buffer s7r.bank50
+ 
+ extern int32_t HDMA_ModeByteCounts [8];
+@@ -339,4 +340,23 @@
+             if (!PPU.VMA.FullGraphicCount)
+             {
++               /* Consecutive low/high pairs advance one word per pair.
++                * Preserve the byte path for remaps, wraps and odd lengths.
++                * The transfer's cycle charge is already accounted for. */
++               unsigned dst = (PPU.VMA.Address << 1) & 0xffff;
++               if (inc == 1 && PPU.VMA.High && PPU.VMA.Increment == 1 &&
++                   !(count & 1) && count >= 16 && dst + count <= 0x10000 &&
++                   p + count <= 0x10000)
++               {
++                  unsigned shift;
++                  memcpy(Memory.VRAM + dst, base + p, count);
++                  for (shift = 4; shift <= 6; shift++)
++                  {
++                     unsigned first = dst >> shift;
++                     unsigned last = (dst + count - 1) >> shift;
++                     memset(IPPU.TileCached[shift - 4] + first, 0, last - first + 1);
++                  }
++                  PPU.VMA.Address += count >> 1;
++                  count = 0;
++               }
+                while (count > 1)
+                {
+--- a/source/gfx.h
++++ b/source/gfx.h
+@@ -210,7 +210,12 @@
+ #endif
+ 
+-#define COLOR_SUB1_2(C1, C2) \
+-GFX.ZERO [(((C1) | RGB_HI_BITS_MASKx2) - \
+-           ((C2) & RGB_REMOVE_LOW_BITS_MASK)) >> 1]
++/* Saturate each half-difference independently, replacing the
++ * 128 KiB ZERO table. RGB565 carries are at bits 15, 10 and 4. */
++static INLINE uint16_t COLOR_SUB1_2(uint16_t a, uint16_t b)
++{
++   uint32_t v = ((a | RGB_HI_BITS_MASKx2) - (b & RGB_REMOVE_LOW_BITS_MASK)) >> 1;
++   uint32_t high = v & RGB_HI_BITS_MASK;
++   return v & (high - (high >> 4 & 0x0801) - (high >> 5 & 0x0020));
++}
+ 
+ typedef void (*NormalTileRenderer)(uint32_t Tile, int32_t Offset, uint32_t StartLine, uint32_t LineCount);
+--- a/source/tile.h
++++ b/source/tile.h
+@@ -3,4 +3,8 @@
+ #ifndef _TILE_H_
+ #define _TILE_H_
++
++/* The tile validity arrays retain full VRAM indexing. Tags distinguish
++ * decoded tiles that share a slot in the smaller per-depth caches. */
++static uint16_t tile_tags[3][512];
+ 
+ #define TILE_PREAMBLE_VARS() \
+@@ -16,7 +20,13 @@
+        TileAddr += BG.NameSelect; \
+     TileAddr &= 0xffff; \
+-    pCache = &BG.Buffer[(TileNumber = (TileAddr >> BG.TileShift)) << 6]; \
+-    if (!BG.Buffered [TileNumber]) \
+-       BG.Buffered[TileNumber] = ConvertTile (pCache, TileAddr); \
++    if (BG.TileShift < 4 || BG.TileShift > 6) return; \
++    TileNumber = TileAddr >> BG.TileShift; \
++    uint32_t slot = TileNumber & (BG.TileShift == 5 ? 511 : 255); \
++    uint16_t *tag = &tile_tags[BG.TileShift - 4][slot]; \
++    pCache = &BG.Buffer[slot << 6]; \
++    if (*tag != TileNumber || !BG.Buffered[TileNumber]) { \
++       *tag = TileNumber; \
++       BG.Buffered[TileNumber] = ConvertTile(pCache, TileAddr); \
++    } \
+     if (BG.Buffered [TileNumber] == BLANK_TILE) \
+        return; \
+--- a/source/getset.c
++++ b/source/getset.c
+@@ -11,6 +11,15 @@
+ extern uint8_t OpenBus;
+ 
++/* Bank zero's low WRAM contains the stack and direct page. Keep
++ * mapped accesses and cross-page words on the normal path. The
++ * cartridge loader rejects SA-1, so no SA-1 wakeup is needed. */
+ uint8_t S9xGetByte(uint32_t Address)
+ {
++   if (Address < 0x2000 && Memory.Map[Address >> MEMMAP_SHIFT] == Memory.RAM)
++   {
++      CPU.Cycles += Memory.MemorySpeed[Address >> MEMMAP_SHIFT];
++      CPU.WaitAddress = CPU.PCAtOpcodeStart;
++      return Memory.RAM[Address];
++   }
+    int32_t block;
+    uint8_t* GetAddress = Memory.Map [block = (Address >> MEMMAP_SHIFT) & MEMMAP_MASK];
+@@ -65,4 +74,12 @@
+ uint16_t S9xGetWord(uint32_t Address)
+ {
++   if (Address < 0x1fff && Memory.Map[Address >> MEMMAP_SHIFT] == Memory.RAM && (Address & 0xfff) != 0xfff)
++   {
++      CPU.Cycles += Memory.MemorySpeed[Address >> MEMMAP_SHIFT] * 2;
++      CPU.WaitAddress = CPU.PCAtOpcodeStart;
++      uint16_t v;
++      memcpy(&v, Memory.RAM + Address, 2);
++      return v;
++   }
+    int32_t block;
+    uint8_t* GetAddress;
+@@ -136,4 +153,11 @@
+ void S9xSetByte(uint8_t Byte, uint32_t Address)
+ {
++   if (Address < 0x2000 && Memory.WriteMap[Address >> MEMMAP_SHIFT] == Memory.RAM)
++   {
++      CPU.Cycles += Memory.MemorySpeed[Address >> MEMMAP_SHIFT];
++      CPU.WaitAddress = NULL;
++      Memory.RAM[Address] = Byte;
++      return;
++   }
+    int32_t block;
+    uint8_t* SetAddress = Memory.WriteMap [block = ((Address >> MEMMAP_SHIFT) & MEMMAP_MASK)];
+@@ -207,4 +231,11 @@
+ void S9xSetWord(uint16_t Word, uint32_t Address)
+ {
++   if (Address < 0x1fff && Memory.WriteMap[Address >> MEMMAP_SHIFT] == Memory.RAM && (Address & 0xfff) != 0xfff)
++   {
++      CPU.Cycles += Memory.MemorySpeed[Address >> MEMMAP_SHIFT] * 2;
++      CPU.WaitAddress = NULL;
++      memcpy(Memory.RAM + Address, &Word, 2);
++      return;
++   }
+    int32_t block;
+    uint8_t* SetAddress;
+--- a/source/globals.c
++++ b/source/globals.c
+@@ -34,6 +34,4 @@
+ SnesModel* Model = &M1SNES;
+ 
+-int32_t OpAddress = 0;
+-
+ CMemory Memory;
+ 
+@@ -78,6 +76,8 @@
+ 
+ int32_t Echo [24000];
+-int32_t MixBuffer [SOUND_BUFFER_SIZE];
+-int32_t EchoBuffer [SOUND_BUFFER_SIZE];
++static int32_t cold_MixBuffer[SOUND_BUFFER_SIZE];
++int32_t *MixBuffer = cold_MixBuffer;
++static int32_t cold_EchoBuffer[SOUND_BUFFER_SIZE];
++int32_t *EchoBuffer = cold_EchoBuffer;
+ int32_t FilterTaps [8];
+ uint32_t Z = 0;
+--- a/source/spc700.c
++++ b/source/spc700.c
+@@ -11,12 +11,13 @@
+ #include "apumem.h"
+ 
+-int8_t   Int8 = 0;
+-int16_t  Int16 = 0;
+-int32_t  Int32 = 0;
+-uint8_t  W1;
+-uint8_t  W2;
+-uint8_t  Work8 = 0;
+-uint16_t Work16 = 0;
+-uint32_t Work32 = 0;
++/* Instruction temporaries never escape the interpreter. */
++static int8_t   Int8 = 0;
++static int16_t  Int16 = 0;
++static int32_t  Int32 = 0;
++static uint8_t  W1;
++static uint8_t  W2;
++static uint8_t  Work8 = 0;
++static uint16_t Work16 = 0;
++static uint32_t Work32 = 0;
+ 
+ #define OP1 IAPU.PC[1]
+@@ -881,4 +882,5 @@
+ void ApuD0(void)
+ {
++   int8_t Int8; int16_t Int16;
+    /* BNE */
+    Relative();
+@@ -895,4 +897,5 @@
+ void ApuF0(void)
+ {
++   int8_t Int8; int16_t Int16;
+    /* BEQ */
+    Relative();
+@@ -1152,4 +1155,5 @@
+ void Apu1E(void)
+ {
++   int16_t Int16; uint8_t Work8;
+    /* CMP X,abs */
+    Absolute();
+@@ -1161,4 +1165,5 @@
+ void Apu3E(void)
+ {
++   int16_t Int16; uint8_t Work8;
+    /* CMP X,dp */
+    Work8 = S9xAPUGetByteZ(OP1);
+--- a/source/soundux.c
++++ b/source/soundux.c
+@@ -22,6 +22,6 @@
+ 
+ extern int32_t Echo [24000];
+-extern int32_t MixBuffer [SOUND_BUFFER_SIZE];
+-extern int32_t EchoBuffer [SOUND_BUFFER_SIZE];
++extern int32_t *MixBuffer;
++extern int32_t *EchoBuffer;
+ extern int32_t FilterTaps [8];
+ static uint8_t FilterTapDefinitionBitfield;
+--- a/source/tile.c
++++ b/source/tile.c
+@@ -397,10 +397,54 @@
+ }
+ 
++/* Compare four depths in parallel. Each byte with old depth >= Z1
++ * becomes transparent. Do not overwrite the pixels behind colour zero. */
++static inline __attribute__((always_inline)) void plot4(uint32_t pix,
++      uint16_t *screen, uint8_t *depth, uint16_t *palette, uint32_t compare, uint32_t z)
++{
++   uint32_t prev, tmp;
++   if (!pix)
++      return;
++   memcpy(&prev, depth, 4);
++   __asm__("usub8 %0, %2, %3\n\tsel %1, %4, %1"
++         : "=&r"(tmp), "+r"(pix) : "r"(prev), "r"(compare), "r"(0) : "cc");
++   if (!pix)
++      return;
++   __asm__("usub8 %0, %2, %3\n\tsel %1, %4, %1"
++         : "=&r"(tmp), "+r"(prev) : "r"(pix), "r"(0x01010101), "r"(z) : "cc");
++   memcpy(depth, &prev, 4);
++   #pragma GCC unroll 4
++   for (int k = 0; k < 4; ++k)
++   {
++      uint8_t c = pix >> (8 * k);
++      if (c)
++         screen[k] = palette[c];
++   }
++}
++
+ void DrawTile16(uint32_t Tile, int32_t Offset, uint32_t StartLine, uint32_t LineCount)
+ {
+-   uint8_t* bp;
+-   TILE_PREAMBLE_VARS();
+-   TILE_PREAMBLE_CODE();
+-   RENDER_TILE(WRITE_4PIXELS16, WRITE_4PIXELS16_FLIPPED, 4);
++   TILE_PREAMBLE_VARS();
++   TILE_PREAMBLE_CODE();
++   const uint32_t compare = GFX.Z1 * 0x01010101u;
++   const uint32_t z = GFX.Z2 * 0x01010101u;
++   const int pitch = GFX.PPL;
++   const int delta = (Tile & V_FLIP) ? -8 : 8;
++   int row = (Tile & V_FLIP) ? 56 - StartLine : StartLine;
++   for (l = 0; l < LineCount; ++l, row += delta, Offset += pitch)
++   {
++      uint16_t *screen = (uint16_t *)GFX.S + Offset;
++      uint8_t *depth = GFX.DB + Offset;
++      uint32_t a, b;
++      memcpy(&a, pCache + row, 4);
++      memcpy(&b, pCache + row + 4, 4);
++      if (Tile & H_FLIP)
++      {
++         uint32_t tmp = __builtin_bswap32(a);
++         a = __builtin_bswap32(b);
++         b = tmp;
++      }
++      plot4(a, screen, depth, ScreenColors, compare, z);
++      plot4(b, screen + 4, depth + 4, ScreenColors, compare, z);
++   }
+ }
+ 
+--- a/source/cpuaddr.h
++++ b/source/cpuaddr.h
+@@ -6,7 +6,7 @@
+ #include <retro_inline.h>
+ 
+-extern int32_t OpAddress;
+-
+-static INLINE void Immediate8(void)
++static int32_t OpAddress;
++
++static INLINE __attribute__((always_inline)) void Immediate8(void)
+ {
+    OpAddress = ICPU.ShiftedPB + CPU.PC - CPU.PCBase;
+@@ -14,5 +14,5 @@
+ }
+ 
+-static INLINE void Immediate16(void)
++static INLINE __attribute__((always_inline)) void Immediate16(void)
+ {
+    OpAddress = ICPU.ShiftedPB + CPU.PC - CPU.PCBase;
+@@ -20,5 +20,5 @@
+ }
+ 
+-static INLINE void Relative(void)
++static INLINE __attribute__((always_inline)) void Relative(void)
+ {
+    int8_t Int8 = *CPU.PC++;
+@@ -112,5 +112,5 @@
+ }
+ 
+-static INLINE void AbsoluteLong(bool read)
++static INLINE __attribute__((always_inline)) void AbsoluteLong(bool read)
+ {
+ #ifdef FAST_LSB_WORD_ACCESS
+@@ -132,5 +132,5 @@
+ }
+ 
+-static INLINE void Direct(bool read)
++static INLINE __attribute__((always_inline)) void Direct(bool read)
+ {
+    if (read)
+--- a/source/cpumacro.h
++++ b/source/cpumacro.h
+@@ -5,6 +5,4 @@
+ 
+ #include <retro_inline.h>
+-
+-extern int32_t OpAddress;
+ 
+ static INLINE void SetZN16(uint16_t Work)
+--- a/source/cpuops.c
++++ b/source/cpuops.c
+@@ -403,7 +403,25 @@
+ }
+ 
++/* The direct-page ASL, LDA and STA handlers below bypass the
++ * general bus helpers only for plain WRAM. A word at the last byte
++ * of a map block still goes through the two original bus accesses. */
+ static void Op06M1(void)
+ {
+    Direct(true);
++#ifndef SA1_OPCODES
++   unsigned block = OpAddress >> MEMMAP_SHIFT;
++   if (block < 2 && Memory.Map[block] == Memory.RAM && Memory.WriteMap[block] == Memory.RAM)
++   {
++      CPU.Cycles += 2 * Memory.MemorySpeed[block] + ONE_CYCLE;
++      CPU.WaitAddress = NULL;
++      uint8_t v;
++      memcpy(&v, Memory.RAM + OpAddress, sizeof v);
++      ICPU._Carry = v >> 7;
++      v <<= 1;
++      memcpy(Memory.RAM + OpAddress, &v, sizeof v);
++      SetZN8(v);
++      return;
++   }
++#endif
+    ASL8();
+ }
+@@ -412,4 +430,19 @@
+ {
+    Direct(true);
++#ifndef SA1_OPCODES
++   unsigned block = OpAddress >> MEMMAP_SHIFT;
++   if (block < 2 && Memory.Map[block] == Memory.RAM && Memory.WriteMap[block] == Memory.RAM && (OpAddress & 0xfff) != 0xfff)
++   {
++      CPU.Cycles += 4 * Memory.MemorySpeed[block] + ONE_CYCLE;
++      CPU.WaitAddress = NULL;
++      uint16_t v;
++      memcpy(&v, Memory.RAM + OpAddress, sizeof v);
++      ICPU._Carry = v >> 15;
++      v <<= 1;
++      memcpy(Memory.RAM + OpAddress, &v, sizeof v);
++      SetZN16(v);
++      return;
++   }
++#endif
+    ASL16();
+ }
+@@ -1153,4 +1186,15 @@
+ {
+    Direct(true);
++#ifndef SA1_OPCODES
++   unsigned block = OpAddress >> MEMMAP_SHIFT;
++   if (block < 2 && Memory.Map[block] == Memory.RAM)
++   {
++      CPU.Cycles += 1 * Memory.MemorySpeed[block];
++      CPU.WaitAddress = CPU.PCAtOpcodeStart;
++      memcpy(&ICPU.Registers.AL, Memory.RAM + OpAddress, 1);
++      SetZN8(ICPU.Registers.AL);
++      return;
++   }
++#endif
+    LDA8();
+ }
+@@ -1159,4 +1203,15 @@
+ {
+    Direct(true);
++#ifndef SA1_OPCODES
++   unsigned block = OpAddress >> MEMMAP_SHIFT;
++   if (block < 2 && Memory.Map[block] == Memory.RAM && (OpAddress & 0xfff) != 0xfff)
++   {
++      CPU.Cycles += 2 * Memory.MemorySpeed[block];
++      CPU.WaitAddress = CPU.PCAtOpcodeStart;
++      memcpy(&ICPU.Registers.A.W, Memory.RAM + OpAddress, 2);
++      SetZN16(ICPU.Registers.A.W);
++      return;
++   }
++#endif
+    LDA16();
+ }
+@@ -1234,38 +1289,94 @@
+ }
+ 
++#ifndef SA1_OPCODES
++/* Combine operand fetch, indexed addressing and the common memory read.
++ * Device registers and words crossing a mapping boundary still use the
++ * normal bus functions, including their timing and open-bus effects. */
++static inline __attribute__((always_inline)) void load_absolute(unsigned index, bool wide)
++{
++   uint16_t operand;
++   memcpy(&operand, CPU.PC, sizeof operand);
++   OpenBus = operand >> 8;
++   CPU.PC += 2;
++   CPU.Cycles += CPU.MemSpeedx2;
++   uint32_t address = ICPU.ShiftedDB + operand + index;
++   unsigned block = (address >> MEMMAP_SHIFT) & MEMMAP_MASK;
++   uint8_t *base = Memory.Map[block];
++   if (base >= (uint8_t *)MAP_LAST && (!wide || (address & 0xfff) != 0xfff))
++   {
++      CPU.Cycles += Memory.MemorySpeed[block] * (wide ? 2 : 1);
++      if (Memory.BlockIsRAM[block])
++         CPU.WaitAddress = CPU.PCAtOpcodeStart;
++      memcpy(&ICPU.Registers.A.W, base + (address & 0xffff), wide ? 2 : 1);
++   }
++   else if (wide)
++      ICPU.Registers.A.W = S9xGetWord(address);
++   else
++      ICPU.Registers.AL = S9xGetByte(address);
++   if (wide)
++      SetZN16(ICPU.Registers.A.W);
++   else
++      SetZN8(ICPU.Registers.AL);
++}
++#endif
++
+ static void OpADM1(void)
+ {
++#ifndef SA1_OPCODES
++   load_absolute(0, false);
++#else
+    Absolute(true);
+    LDA8();
++#endif
+ }
+ 
+ static void OpADM0(void)
+ {
++#ifndef SA1_OPCODES
++   load_absolute(0, true);
++#else
+    Absolute(true);
+    LDA16();
++#endif
+ }
+ 
+ static void OpBDM1(void)
+ {
++#ifndef SA1_OPCODES
++   load_absolute(ICPU.Registers.X.W, false);
++#else
+    AbsoluteIndexedX(true);
+    LDA8();
++#endif
+ }
+ 
+ static void OpBDM0(void)
+ {
++#ifndef SA1_OPCODES
++   load_absolute(ICPU.Registers.X.W, true);
++#else
+    AbsoluteIndexedX(true);
+    LDA16();
++#endif
+ }
+ 
+ static void OpB9M1(void)
+ {
++#ifndef SA1_OPCODES
++   load_absolute(ICPU.Registers.Y.W, false);
++#else
+    AbsoluteIndexedY(true);
+    LDA8();
++#endif
+ }
+ 
+ static void OpB9M0(void)
+ {
++#ifndef SA1_OPCODES
++   load_absolute(ICPU.Registers.Y.W, true);
++#else
+    AbsoluteIndexedY(true);
+    LDA16();
++#endif
+ }
+ 
+@@ -2017,4 +2128,14 @@
+ {
+    Direct(false);
++#ifndef SA1_OPCODES
++   unsigned block = OpAddress >> MEMMAP_SHIFT;
++   if (block < 2 && Memory.WriteMap[block] == Memory.RAM)
++   {
++      CPU.Cycles += 1 * Memory.MemorySpeed[block];
++      CPU.WaitAddress = NULL;
++      memcpy(Memory.RAM + OpAddress, &ICPU.Registers.AL, 1);
++      return;
++   }
++#endif
+    STA8();
+ }
+@@ -2023,4 +2144,14 @@
+ {
+    Direct(false);
++#ifndef SA1_OPCODES
++   unsigned block = OpAddress >> MEMMAP_SHIFT;
++   if (block < 2 && Memory.WriteMap[block] == Memory.RAM && (OpAddress & 0xfff) != 0xfff)
++   {
++      CPU.Cycles += 2 * Memory.MemorySpeed[block];
++      CPU.WaitAddress = NULL;
++      memcpy(Memory.RAM + OpAddress, &ICPU.Registers.A.W, 2);
++      return;
++   }
++#endif
+    STA16();
+ }
+@@ -2704,4 +2835,44 @@
+ }
+ 
++/* Access a stack word in one operation when both bytes are in the
++ * same WRAM block. Other mappings retain the exact bus order. */
++#ifndef SA1_OPCODES
++static void push_word(uint16_t value)
++{
++   uint16_t s = ICPU.Registers.S.W;
++   if (s < 0x2000 && (s & 0xfff) && Memory.WriteMap[s >> 12] == Memory.RAM)
++   {
++      CPU.Cycles += Memory.MemorySpeed[s >> 12] * 2;
++      CPU.WaitAddress = NULL;
++      memcpy(Memory.RAM + s - 1, &value, 2);
++   }
++   else
++   {
++      S9xSetByte(value >> 8, s);
++      S9xSetByte(value, (uint16_t)(s - 1));
++   }
++   ICPU.Registers.S.W -= 2;
++}
++
++static uint16_t pull_word(void)
++{
++   uint16_t s = ICPU.Registers.S.W + 1;
++   uint16_t value;
++   if (s < 0x2000 && (s & 0xfff) != 0xfff && Memory.Map[s >> 12] == Memory.RAM)
++   {
++      CPU.Cycles += Memory.MemorySpeed[s >> 12] * 2;
++      CPU.WaitAddress = CPU.PCAtOpcodeStart;
++      memcpy(&value, Memory.RAM + s, 2);
++      ICPU.Registers.S.W += 2;
++   }
++   else
++   {
++      value = S9xGetByte(++ICPU.Registers.S.W);
++      value |= S9xGetByte(++ICPU.Registers.S.W) << 8;
++   }
++   return value;
++}
++#endif
++
+ /* PUSH Instructions */
+ #define PushB(b)\
+@@ -2712,4 +2883,7 @@
+    ICPU.Registers.SH = 0x01
+ 
++#ifndef SA1_OPCODES
++#define PushW(w) push_word(w)
++#else
+ #define PushW(w)\
+    S9xSetByte((w) >> 8, ICPU.Registers.S.W);\
+@@ -2717,4 +2891,5 @@
+    ICPU.Registers.S.W -= 2
+ 
++#endif
+ #define PushWE(w)\
+    PushW(w); \
+@@ -2913,8 +3088,12 @@
+    ICPU.Registers.SH = 0x01
+ 
++#ifndef SA1_OPCODES
++#define PullW(w) w = pull_word()
++#else
+ #define PullW(w)\
+    w = S9xGetByte(++ICPU.Registers.S.W);\
+    w |= (S9xGetByte(++ICPU.Registers.S.W) << 8)
+ 
++#endif
+ #define PullWE(w)\
+    PullW(w);\
+@@ -3545,6 +3724,23 @@
+ {
+    AbsoluteLong(false);
+-   PushB(ICPU.Registers.PB);
+-   PushW(CPU.PC - CPU.PCBase - 1);
++#ifndef SA1_OPCODES
++   /* A native JSL pushes three bytes. Only coalesce accesses within
++    * a single writable WRAM block, with no register side effects. */
++   uint16_t sp = ICPU.Registers.S.W;
++   if (sp < 0x2000 && (sp & 0xfff) >= 2 && Memory.WriteMap[sp >> 12] == Memory.RAM)
++   {
++      uint16_t ret = CPU.PC - CPU.PCBase - 1;
++      Memory.RAM[sp] = ICPU.Registers.PB;
++      memcpy(Memory.RAM + sp - 2, &ret, 2);
++      CPU.Cycles += 3 * Memory.MemorySpeed[sp >> 12];
++      CPU.WaitAddress = NULL;
++      ICPU.Registers.S.W -= 3;
++   }
++   else
++#endif
++   {
++      PushB(ICPU.Registers.PB);
++      PushW(CPU.PC - CPU.PCBase - 1);
++   }
+    ICPU.Registers.PB = (uint8_t)(OpAddress >> 16);
+    ICPU.ShiftedPB = OpAddress & 0xff0000;
+@@ -3565,6 +3761,20 @@
+ static void Op6B(void)
+ {
+-   PullW(ICPU.Registers.PC);
+-   PullB(ICPU.Registers.PB);
++#ifndef SA1_OPCODES
++   uint16_t sp = ICPU.Registers.S.W + 1;
++   if (sp < 0x2000 && (sp & 0xfff) <= 0xffd && Memory.Map[sp >> 12] == Memory.RAM)
++   {
++      memcpy(&ICPU.Registers.PC, Memory.RAM + sp, 2);
++      ICPU.Registers.PB = Memory.RAM[sp+2];
++      CPU.Cycles += 3 * Memory.MemorySpeed[sp >> 12];
++      CPU.WaitAddress = CPU.PCAtOpcodeStart;
++      ICPU.Registers.S.W += 3;
++   }
++   else
++#endif
++   {
++      PullW(ICPU.Registers.PC);
++      PullB(ICPU.Registers.PB);
++   }
+    ICPU.ShiftedPB = ICPU.Registers.PB << 16;
+    S9xSetPCBase(ICPU.ShiftedPB + ((ICPU.Registers.PC + 1) & 0xffff));

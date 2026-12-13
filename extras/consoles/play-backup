@@ -1,0 +1,27 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+set -eu
+sd=/mnt/sd
+ram=/mnt/glass
+if [ -x "$sd/extras/consoles/play" ]; then
+    if [ "${1:-}" != --stream ]; then
+        exec "$sd/extras/consoles/play" "${1:-$sd}"
+    fi
+    ram="$sd/extras/consoles"
+elif [ ! -f "$ram/.ready" ]; then
+    echo 'Loading the backup library into RAM...'
+    mkdir -p "$ram"
+    if ! grep -q ' /mnt/glass tmpfs ' /proc/mounts; then
+        mount -t tmpfs -o size=3m tmpfs "$ram"
+    fi
+    xz -dc /root/glass-games.tar.xz | tar -xf - -C "$ram"
+    test -x "$ram/nes" && test -x "$ram/snes" && test -x "$ram/play"
+    touch "$ram/.ready"
+fi
+if [ "${1:-}" = --stream ]; then
+    size=$2
+    save=$3
+    shift 3
+    exec "$ram/snes" --stdin-size "$size" "$@" "$save"
+fi
+exec "$ram/play" "${1:-$ram}"

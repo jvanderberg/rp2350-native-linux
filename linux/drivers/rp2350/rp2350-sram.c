@@ -10,7 +10,8 @@
  * unused: the FDPIC busybox no longer fits there. With the display on,
  * the boot stub has already cut the node down to what is below the
  * display's area (boot/src/fdt.rs), so whatever is taken here never
- * overlaps it, and both uses are off.
+ * overlaps it. CONFIG_RP2350_GLASS_UTEXT reserves space below the
+ * framebuffer for both uses, with a different ATRANS link address.
  *
  * Before the platform devices are made from the tree, this takes that
  * SRAM past the node's first 4 KiB and leaves the node (the sram-text
@@ -125,7 +126,10 @@ bool rp2350_sram_utext_ok(void)
 static int sram_show(struct seq_file *m, void *v)
 {
 	if (utext_ok)
-		seq_printf(m, "text ok %08lx-%08lx\n", RP2350_SRAM_UTEXT, RP2350_SRAM_UTEXT_END);
+		/* "text ok" selects busybox-atrans-sram in overlay-init. */
+		seq_printf(m, "text %s %08lx-%08lx\n",
+			   IS_ENABLED(CONFIG_RP2350_GLASS_UTEXT) ? "glass" : "ok",
+			   RP2350_SRAM_UTEXT, RP2350_SRAM_UTEXT_END);
 	else
 		seq_puts(m, "text off\n");
 	seq_printf(m, "stacks %u at %08lx-%08lx, %s, in use %u, most %u\n", nslots, pool_base,
