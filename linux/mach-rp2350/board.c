@@ -6,6 +6,7 @@
 #include <linux/delay.h>
 #include <linux/init.h>
 #include <linux/io.h>
+#include <linux/iopoll.h>
 #include <linux/mutex.h>
 #include <linux/of.h>
 #include <linux/printk.h>
@@ -21,6 +22,8 @@
 
 #define RP_PSM_FRCE_OFF		((void __iomem *)0x40018004)
 #define RP_PSM_WDSEL		((void __iomem *)0x40018008)
+#define RP_ALIAS_SET		0x2000
+#define RP_ALIAS_CLR		0x3000
 #define PSM_PROC1		BIT(24)
 #define RP_WATCHDOG_CTRL	((void __iomem *)0x400d8000)
 #define RP_WATCHDOG_LOAD	((void __iomem *)0x400d8004)
@@ -83,6 +86,40 @@ static bool rp2350_config_header_ok(const u8 *buf)
 }
 
 /*
+ * The handoff overlaps the first NET_TX_RING slot. Keep core 1 in reset
+ * while copying so it cannot transmit any part of the config.
+ */
+static bool rp2350_handoff_config(void)
+{
+	u32 off;
+	bool held;
+	size_t i;
+
+	writel(PSM_PROC1, RP_PSM_FRCE_OFF + RP_ALIAS_SET);
+	held = !readl_poll_timeout_atomic(RP_PSM_FRCE_OFF, off, off & PSM_PROC1, 1, 100);
+	if (held) {
+		dsb(sy);
+		for (i = 0; i < RP_CONFIG_LEN; i += 4) {
+			u32 w = (u32)staged_cfg[i] |
+				((u32)staged_cfg[i + 1] << 8) |
+				((u32)staged_cfg[i + 2] << 16) |
+				((u32)staged_cfg[i + 3] << 24);
+			writel(w, RP_STAGED_CONFIG_SRAM + i);
+		}
+		dsb(sy);
+	}
+
+	/*
+	 * Release into the ROM's FIFO wait even if assertion timed out.
+	 * The A2 ROM checks the entire FRCE_OFF register on reboot.
+	 */
+	writel(PSM_PROC1, RP_PSM_FRCE_OFF + RP_ALIAS_CLR);
+	if (readl_poll_timeout_atomic(RP_PSM_FRCE_OFF, off, !(off & PSM_PROC1), 1, 100))
+		return false;
+	return held;
+}
+
+/*
  * Restart: a whole-chip reset through the watchdog, as the Pico SDK's
  * watchdog_reboot does: both cores and every peripheral but the
  * oscillators, then the bootrom and the boot stub as at power-on.
@@ -104,26 +141,18 @@ static void rp2350_restart(enum reboot_mode mode, const char *cmd)
 	for (ms = 0; ms < 100 && readl(RP_RCON_OUT_HEAD) != readl(RP_RCON_OUT_TAIL); ms++)
 		mdelay(1);
 
-	/* reboot(2) with RESTART2 "config": the boot stub's setup screen next;
-	 * "bootsel": the bootrom's USB BOOTSEL mode (picotool, mass storage);
-	 * staged config: halt core 1 first so it cannot read NET_TX_RING while
-	 * we write the validated 1024-byte RPCF image to SRAM for the stub. */
+	/*
+	 * RESTART2 "config" opens the stub's setup screen on the next boot.
+	 * "bootsel" goes straight to USB BOOTSEL, skipping any staged config.
+	 */
 	if (want_bootsel) {
 		writel(REQ_BOOTSEL, RP_POWMAN_SCRATCH1);
 	} else if (READ_ONCE(staged_cfg_valid)) {
-		size_t i;
+		u32 req = want_setup ? REQ_APPLY_SETUP : REQ_APPLY_CONFIG;
 
-		writel(readl(RP_PSM_FRCE_OFF) | PSM_PROC1, RP_PSM_FRCE_OFF);
-		dsb(sy);
-		for (i = 0; i < RP_CONFIG_LEN; i += 4) {
-			u32 w = (u32)staged_cfg[i] |
-				((u32)staged_cfg[i + 1] << 8) |
-				((u32)staged_cfg[i + 2] << 16) |
-				((u32)staged_cfg[i + 3] << 24);
-			writel(w, RP_STAGED_CONFIG_SRAM + i);
-		}
-		dsb(sy);
-		writel(want_setup ? REQ_APPLY_SETUP : REQ_APPLY_CONFIG, RP_POWMAN_SCRATCH1);
+		if (!rp2350_handoff_config())
+			req = REQ_SETUP;
+		writel(req, RP_POWMAN_SCRATCH1);
 	} else if (want_setup) {
 		writel(REQ_SETUP, RP_POWMAN_SCRATCH1);
 	}
