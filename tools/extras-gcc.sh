@@ -35,11 +35,22 @@ tar -C /native --exclude=extras/xweb/target --exclude=extras/xweb/shots \
 	--exclude=extras/unarc/target --exclude=extras/config/target \
 	--exclude=extras/wolf3d/data --exclude=extras/doom/data \
 	--exclude='extras/doom/*.wad' --exclude=extras/doom/README.TXT \
-	--exclude='extras/wolf3d/*.wl1' --exclude=extras/wolf3d/READ1ST.TXT -cf - extras |
+	--exclude='extras/wolf3d/*.wl1' --exclude=extras/wolf3d/READ1ST.TXT \
+	--exclude=extras/consoles --ignore-case --exclude=roms \
+	--exclude='*.nes' --exclude='*.sfc' --exclude='*.smc' --exclude='*.rom' \
+	--exclude='*.nes.*' --exclude='*.sfc.*' --exclude='*.smc.*' \
+	--exclude='*.swc' --exclude='*.fig' --exclude='*.unf' --exclude='*.unif' --exclude='*.fds' \
+	--exclude='*.srm' --exclude='*.srm.new' --exclude='*.sav' --exclude=glass-games.tar.xz \
+	--exclude='*.zip' --exclude='*.7z' --exclude='*.rar' -cf - extras |
 	tar -C $W -xf -
 chmod -R u+w $W/extras
 export PATH=$A:/work/pins-host:$PATH TMPDIR=$W/tmp
 cd $W/extras
+# Never pick up local cartridges, saves, archives or a populated snes-4m.
+# Build the standard players and the empty streaming template from scratch.
+mkdir consoles
+cp /native/extras/consoles/{Makefile,README.md,banks.c,build.sh,build-gcc.sh,glass-ld.sh,glass-ram.ld,nes.patch,snes.patch,play,play-backup,play-snes,player.c,test-input.c} consoles/
+GLASS_UTEXT='' consoles/build-gcc.sh consoles --unstripped
 for d in games maze pulse samples httpd tm xterm mc xedit; do
 	CC=atrans-gcc CFLAGS="-O2 -Wall" sh $d/build.sh
 done

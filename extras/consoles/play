@@ -1,0 +1,25 @@
+#!/bin/sh
+# SPDX-License-Identifier: MIT
+# Keep spaces and shell metacharacters in cartridge names.
+set -eu
+bin=$(dirname "$0")
+dir=$(cd "${1:-/mnt/sd}" && pwd)
+set --
+for f in "$dir"/*.[Nn][Ee][Ss] "$dir"/*.[Ss][Ff][Cc] "$dir"/*.[Ss][Mm][Cc]; do
+    [ -f "$f" ] || continue
+    set -- "$@" "$f"
+    printf '%2d  %s\n' "$#" "${f##*/}"
+done
+[ "$#" -gt 0 ] || { echo "No cartridges in $dir" >&2; exit 1; }
+printf 'Game number (Enter to quit) > '
+read -r n || exit 0
+case "$n" in
+    '') exit 0 ;;
+    *[!0-9]*) exit 1 ;;
+esac
+[ "$n" -ge 1 ] && [ "$n" -le "$#" ] || exit 1
+while [ "$n" -gt 1 ]; do shift; n=$((n - 1)); done
+case "$1" in
+    *.[Nn][Ee][Ss]) exec "$bin/nes" "$1" ;;
+    *) exec "$bin/snes" "$1" ;;
+esac

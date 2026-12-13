@@ -1,0 +1,205 @@
+--- a/src/boards/355.c
++++ b/src/boards/355.c
+@@ -62,6 +62,7 @@
+ }
+ 
+-static readfunc cpuRead[0x10000];
+-static writefunc cpuWrite[0x10000];
++extern void *mapper_alloc(size_t);
++static readfunc *cpuRead;
++static writefunc *cpuWrite;
+ 
+ static DECLFR(M355Read) {
+@@ -109,4 +110,6 @@
+ 
+ void UNL3DBlock_Init(CartInfo *info) {
++	cpuRead = mapper_alloc(0x10000 * sizeof(*cpuRead));
++	cpuWrite = mapper_alloc(0x10000 * sizeof(*cpuWrite));
+ 	if (MiscROM && info->miscROMSize) picrom = MiscROM;
+ 	if (picrom) {
+--- a/src/boards/jyasic.c
++++ b/src/boards/jyasic.c
+@@ -49,5 +49,6 @@
+ 
+ static uint8_t cpuWriteHandlersSet;
+-static writefunc cpuWriteHandlers[0x10000]; /* Actual write handlers for CPU write trapping as a method fo IRQ clocking */
++extern void *mapper_alloc(size_t);
++static writefunc *cpuWriteHandlers; /* Actual write handlers for CPU write trapping as a method fo IRQ clocking */
+ 
+ static SFORMAT JYASIC_stateRegs[] = {
+@@ -443,4 +444,5 @@
+ static void JYASIC_init (CartInfo *info)
+ {
++   cpuWriteHandlers = mapper_alloc(0x10000 * sizeof(*cpuWriteHandlers));
+    cpuWriteHandlersSet =0;
+    info->Reset = JYASIC_reset;
+--- a/src/boards/emu2413.c
++++ b/src/boards/emu2413.c
+@@ -194,9 +194,10 @@
+ 
+ /* KSL + TL Table */
+-static uint32_t tllTable[16][8][1 << TL_BITS][4];
++extern void *mapper_alloc(size_t);
++static uint32_t (*tllTable)[8][1 << TL_BITS][4];
+ static int32_t rksTable[2][8][2];
+ 
+ /* Phase incr table for PG */
+-static uint32_t dphaseTable[512][8][16];
++static uint32_t (*dphaseTable)[8][16];
+ 
+ /***************************************************
+@@ -504,4 +505,8 @@
+ 	OPLL *opll;
+ 
++	if (!tllTable) {
++		tllTable = mapper_alloc(16 * sizeof(*tllTable));
++		dphaseTable = mapper_alloc(512 * sizeof(*dphaseTable));
++	}
+ 	maketables(_clk, _rate);
+ 
+--- a/src/boards/unrom512.c
++++ b/src/boards/unrom512.c
+@@ -41,12 +41,13 @@
+ #define flashdata_size          (ROM_size_max * 0x4000)
+ #define flash_write_count_size  (ROM_size_max * 4 * sizeof(uint32_t))
+-static uint8_t fceumm_flash_buf[flashdata_size + flash_write_count_size];
+-static uint32_t fceumm_flash_buf_size = sizeof(fceumm_flash_buf);
++extern void *mapper_alloc(size_t);
++static uint8_t *fceumm_flash_buf;
++static uint32_t fceumm_flash_buf_size = flashdata_size + flash_write_count_size;
+ 
+ static uint8_t submapper;
+ static uint8_t latche, latcheinit, bus_conflict, chrram_mask, software_id=0;
+ static uint16_t latcha;
+-static uint8_t *flashdata = fceumm_flash_buf + flash_write_count_size;
+-static uint32_t *flash_write_count = (uint32_t*)fceumm_flash_buf;
++static uint8_t *flashdata;
++static uint32_t *flash_write_count;
+ static uint8_t *FlashPage[32];
+ /* static uint32_t *FlashWriteCountPage[32]; */
+@@ -250,5 +251,7 @@
+ 	int mirror;
+ 	submapper = info->submapper;
+-	memset(fceumm_flash_buf, 0x00, fceumm_flash_buf_size);
++	fceumm_flash_buf = mapper_alloc(fceumm_flash_buf_size);
++	flashdata = fceumm_flash_buf + flash_write_count_size;
++	flash_write_count = (uint32_t*)fceumm_flash_buf;
+ 	flash_state = 0;
+ 	flash_bank = 0;
+--- a/src/drivers/libretro/libretro.c
++++ b/src/drivers/libretro/libretro.c
+@@ -3502,5 +3502,7 @@
+ 
+    FCEUD_UpdateInput();
+-   FCEUI_Emulate(&gfx, &sound, &ssize, 0);
++   int av = 3;
++   environ_cb(RETRO_ENVIRONMENT_GET_AUDIO_VIDEO_ENABLE, &av);
++   FCEUI_Emulate(&gfx, &sound, &ssize, !(av & 1));
+ 
+ #ifdef HAVE_HDPACK
+@@ -3509,5 +3511,10 @@
+ #endif
+ 
+-   retro_run_blit(gfx);
++   /* Glass consumes the indexed PPU rows directly. */
++   if (gfx)
++   {
++      extern void nes_frame(const uint8_t *, const uint8_t *, const uint32_t *);
++      nes_frame(gfx, XDBuf, retro_palette);
++   }
+ 
+    stereo_filter_apply(sound, ssize);
+@@ -4187,5 +4194,5 @@
+    fceu_video_out = (uint8_t*)malloc(FB_WIDTH * FB_HEIGHT * sizeof(uint8_t));
+ #else
+-   fceu_video_out = (bpp_t*)malloc(FB_WIDTH * FB_HEIGHT * sizeof(bpp_t));
++   fceu_video_out = NULL;
+ #endif
+ #endif
+--- a/src/ppu.c
++++ b/src/ppu.c
+@@ -409,4 +409,5 @@
+ }
+ 
++static int skip_pixels;
+ static void CheckSpriteHit(int p);
+ 
+@@ -469,4 +470,23 @@
+ 
+ 	if (numtiles <= 0) return;
++
++	/* On omitted frames, preserve scroll, sprite-zero tests, mapper
++	 * fetches and light-gun timing. Skip only unobserved tile data. */
++	if (skip_pixels && sphitx == 0x100 && !PPU_hook && !MMC5Hack && !InputScanlineHook) {
++		if (ScreenON || SpriteON) {
++			unsigned x = (smorkus & 31) + numtiles;
++			smorkus = (smorkus & ~31u) | (x & 31);
++			smorkus ^= (x & 32) << 5;
++		}
++#undef RefreshAddr
++		RefreshAddr = smorkus;
++#define RefreshAddr smorkus
++		if (lastpixel >= 268 && tofix) {
++			Fixit1();
++			tofix = 0;
++		}
++		firsttile = lasttile;
++		return;
++	}
+ 
+ 	P = Pline;
+@@ -671,5 +691,5 @@
+ 
+ 	target = XBuf + ((scanline < 240 ? scanline : 240) << 8);
+-	dtarget = XDBuf + ((scanline < 240 ? scanline : 240) << 8);
++	dtarget = XDBuf + (scanline < 240 ? scanline : 240);
+ 
+ #ifdef HAVE_HDPACK
+@@ -701,10 +721,12 @@
+ #endif
+ 
++	if (skip_pixels)
++		goto sprite_fetch;
+ 	if (SpriteON)
+ 		CopySprites(target);
+ 
+-	/* One pass over the line: greyscale (while rendering), then the
+-	 * palette bank bits the line's emphasis selects. */
+-	{
++	/* Glass masks pixels and selects the palette bank on output.
++	 * Only greyscale needs a separate pass. */
++	if (PPU[1] & 1) {
+ 		uint32_t and_mask = 0xFFFFFFFFu;
+ 		uint32_t or_mask;
+@@ -729,6 +751,7 @@
+ 	}
+ 
+-	/* The line's colour emphasis, one byte per pixel. */
+-	memset(dtarget, PPU[1] >> 5, 256);
++	/* The line's colour emphasis, read once per row. */
++	*dtarget = PPU[1] >> 5;
++sprite_fetch:
+ 
+     sphitx = 0x100;
+@@ -1252,4 +1275,5 @@
+ 
+ int FCEUPPU_Loop(int skip) {
++	skip_pixels = skip;
+ 	/* Needed for Knight Rider, possibly others. */
+ 	if (ppudead) {
+--- a/src/video.c
++++ b/src/video.c
+@@ -56,5 +56,5 @@
+       XBuf = (uint8_t*)(FCEU_malloc(256 * (256 + extrascanlines + 8)));
+    if (!XDBuf)
+-      XDBuf = (uint8_t*)(FCEU_malloc(256 * (256 + extrascanlines + 8)));
++      XDBuf = (uint8_t*)(FCEU_malloc(241));
+ 
+    if (!XBuf || !XDBuf)
+@@ -67,5 +67,5 @@
+ 
+    memset(XBuf, 128, 256 * (256 + extrascanlines + 8));
+-   memset(XDBuf, 0, 256 * (256 + extrascanlines + 8));
++   memset(XDBuf, 0, 241);
+    return 1;
+ }

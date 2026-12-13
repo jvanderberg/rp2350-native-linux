@@ -2,8 +2,8 @@
 
 Programs for the board: terminal games and demos, X11 programs, a telnet
 BBS, a Midnight Commander lookalike, a terminal multiplexer, a terminal in
-an X11 window, a web browser, Wolfenstein 3D, Doom, a WS2812 LED driver, ZIP
-archive tools, and MMBasic.
+an X11 window, a web browser, Wolfenstein 3D, Doom, NES and SNES emulators,
+a WS2812 LED driver, ZIP archive tools, and MMBasic.
 
 The extras are available in the separate release bundle. You can also
 copy most programs' sources to the board and build them there with `cc`
@@ -28,6 +28,7 @@ those programs build with the cross tcc.
 | [`bbs/`](bbs/) | A telnet BBS with a MUD | `./bbsctl start` |
 | [`wolf3d/`](wolf3d/README.md) | Wolfenstein 3D in an X11 window | see its README |
 | [`doom/`](doom/README.md) | Doom on the HDMI display, in 256 colours | see its README |
+| [`consoles/`](consoles/README.md) | NES and SNES on Glass with I2S audio, keyboard and gamepad | Prebuilt in the release bundle. Supply your own cartridges and run `./play` |
 | [`xweb/`](xweb/README.md) | A small HTTP/HTTPS web browser in an X11 window (Rust, cross-built on the host) | Prebuilt in the release bundle: `./xweb` |
 | [`ws2812/`](ws2812/) | WS2812 LEDs driven by PIO | `./build.sh`, see below |
 | [`mmbasic/`](mmbasic/README.md) | MMBasic, the PicoMite's BASIC, with graphics in an X11 window, and sample programs | Prebuilt in the release bundle: `./mmbasic` |
@@ -166,6 +167,11 @@ source archives and the Buildroot patches under `extras/zip/source/`.
 
 Everything here is under the repository's MIT license, except:
 
+- `consoles/` builds separate players using [FCEUmm](https://github.com/libretro/libretro-fceumm)
+  (GPL) and [Snes9x 2005](https://github.com/libretro/snes9x2005)
+  (personal, noncommercial use). The core patches follow their respective
+  upstream terms. The release includes both source archives and the
+  upstream notices in `nes-license.txt` and `snes-license.txt`.
 - `zip/` in the release bundle contains Zip and UnZip under the Info-ZIP
   license. See `LICENSE` in each source archive.
 - `wolf3d/` is a port of Wolf4SDL, under the GNU GPL version 2 (see its

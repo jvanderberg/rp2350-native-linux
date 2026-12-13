@@ -1,0 +1,98 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: MIT
+"""Load one trusted SNES cartridge from the host into RAM on a Glass board."""
+import argparse
+import hashlib
+from pathlib import Path
+import shutil
+import os
+import subprocess
+import sys
+
+parser = argparse.ArgumentParser(description=__doc__)
+parser.add_argument("cartridge", type=Path, help=".sfc, .smc or .7z")
+parser.add_argument("--host", default=os.getenv("GLASS_HOST", "root@rp2350.local"))
+parser.add_argument("--member", help="exact cartridge name inside a 7z archive")
+parser.add_argument("--frames", type=int, help="benchmark without using save files")
+args = parser.parse_args()
+path = args.cartridge.resolve(strict=True)
+if path.suffix.lower() == ".7z":
+    tool = shutil.which("7zz") or shutil.which("7z")
+    if not tool:
+        parser.error("install 7-Zip or pass an extracted .sfc or .smc")
+    listing = subprocess.check_output([tool, "l", "-slt", str(path)], text=True)
+    names = [line[7:] for line in listing.splitlines() if line.startswith("Path = ")
+             and line.lower().endswith((".sfc", ".smc"))]
+    member = args.member
+    if member is None:
+        for group in ([s for s in names if s.endswith(("(U) [!].smc", "(JU) [!].smc"))],
+                      [s for s in names if " [!]." in s], names):
+            if group:
+                if len(group) == 1:
+                    member = group[0]
+                break
+    if member not in names:
+        parser.error("choose one cartridge with --member\n" + "\n".join(names))
+    print("Loading", member, flush=True)
+    data = subprocess.check_output([tool, "e", "-so", "-spd", str(path), "--", member])
+else:
+    if args.member or path.suffix.lower() not in (".smc", ".sfc"):
+        parser.error("pass an .smc, .sfc or .7z cartridge")
+    data = path.read_bytes()
+
+if len(data) % 8192 == 512:
+    data = data[512:]
+split = len(data) == 0x400000
+if split:
+    mode, chip, size, ram = data[0xffd5:0xffd9]
+    if mode not in (0x21, 0x31) or chip > 2 or size != 12 or ram > 5 or data[0xfffd] < 128:
+        parser.error("4 MiB cartridges require standard HiROM with up to 32 KiB save RAM")
+elif not 65536 <= len(data) <= 0x300000 or len(data) % 65536:
+    parser.error("streaming requires a 64 KiB multiple up to 3 MiB, or 4 MiB HiROM")
+# Bind the save to the cartridge contents. Only numbers and hex digits
+# from the host enter the remote command, even for unusual file names.
+key = hashlib.sha256(data).hexdigest()[:24]
+bench = ""
+if args.frames is not None:
+    if not 1 <= args.frames <= 1000000:
+        parser.error("invalid frame count")
+    bench = f" --frames {args.frames}"
+cmd = f"""export GLASS_VT=1
+if [ -x /mnt/sd/extras/consoles/snes ]; then
+    exec /mnt/sd/extras/consoles/snes --stdin-size {len(data)}{bench} /root/{key}.sfc
+fi
+exec /root/bin/play --stream {len(data)} /root/{key}.sfc{bench}
+"""
+if split:
+    # The final MiB lives in the read-only ATRANS window. The placeholder
+    # has a fixed size so filling it cannot move any code or ELF headers.
+    default = Path(__file__).resolve().with_name("snes-4m")
+    if not default.is_file():
+        default = default.parents[2] / "out/consoles/snes-4m"
+    template = Path(os.environ.get("GLASS_SNES_4M", default))
+    if not template.is_file():
+        parser.error(f"build the matching snes-4m first or set GLASS_SNES_4M ({template})")
+    image = template.read_bytes()
+    marker = b"GLASS-HIROM-BANKS-v1".ljust(0x100000, b"\0")
+    if image.count(marker) != 1:
+        parser.error("incompatible snes-4m executable")
+    image = image.replace(marker, data[0x300000:])
+    image += bytes(-len(image) % 4096)
+    digest = hashlib.sha256(image).hexdigest()
+    data = image + data[:0x300000]
+    # Read exactly the padded ELF from the pipe. Leave the rest on stdin
+    # for the core. Use a private tmpfs so the image never goes to flash.
+    cmd = f"""set -e
+d=$(mktemp -d /tmp/snes.XXXXXX)
+trap 'umount "$d" 2>/dev/null || true; rmdir "$d"' EXIT
+mount -t tmpfs -o size=1536k,mode=700 tmpfs "$d"
+dd iflag=fullblock bs=4096 count={len(image)//4096} of="$d/game" 2>"$d/log" || {{ cat "$d/log"; exit 1; }}
+echo "{digest}  $d/game" | sha256sum -c -
+chmod 700 "$d/game"
+GLASS_VT=1 "$d/game" --stdin-size 3145728{bench} /root/{key}.sfc
+"""
+ssh = ["ssh", "-T"]
+known = os.getenv("GLASS_KNOWN_HOSTS")
+if known:
+    ssh.extend(["-o", "UserKnownHostsFile=" + known, "-o", "StrictHostKeyChecking=yes"])
+sys.exit(subprocess.run([*ssh, "--", args.host, cmd], input=data).returncode)

@@ -27,8 +27,9 @@ an idle process to SD and restore it to a different spot in RAM.
   MicroPython with the `machine` and `rp2` modules. [Pin interfaces and examples](pins/README.md)
 - **Applications with source.** The optional SD card bundle includes a file
   manager, an X terminal, a web server, a small X11 web browser (`xweb`),
-  `zip` and `unzip`, games including Wolfenstein 3D and Doom, and MMBasic, the
-  PicoMite's BASIC, with graphics on the HDMI display or in an X window.
+  `zip` and `unzip`, Wolfenstein 3D, Doom, [NES and SNES emulators](extras/consoles/README.md)
+  for your own cartridges, and MMBasic, the PicoMite's BASIC, with graphics
+  on the HDMI display or in an X window.
   [Extras catalogue](extras/README.md)
 
 ### Rust on the board
@@ -242,7 +243,8 @@ The project's own code is MIT ([LICENSE](LICENSE)), with these exceptions:
   - `br-external/package/libpio` and `micropython-machine`: pico-sdk,
     pico-examples and MicroPython parts (their `LICENSE*` files).
   - `extras/`: Wolf4SDL (GPL-2.0) in `wolf3d/`, doomgeneric (GPL-2.0) in
-    `doom/`, Vim (Vim license / LGPL-2.1-or-later `xdiff`) in `vim/`,
+    `doom/`, FCEUmm (GPL) and Snes9x 2005 (personal, noncommercial use)
+    in `consoles/`, Vim (Vim license / LGPL-2.1-or-later `xdiff`) in `vim/`,
     LZ4 (BSD-2-Clause) in `lib/lz4.{c,h}`, vendored `jpeg-decoder`
     (MIT/Apache-2.0) in `xweb/vendor/`, and the pico-examples'
     `ws2812.pio` ([extras/README.md](extras/README.md), "Licenses").
