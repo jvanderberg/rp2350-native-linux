@@ -18,3 +18,13 @@ jobs:
         run: python3 tools/test-extras-zip.py
       - name: Apply both core patches and run cartridge-free tests
         run: extras/consoles/build-gcc.sh out/consoles --test
+      - name: Rebuild and play the bundled Coral Rush demo
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cc65 python3-pil
+          mkdir out/snes9x
+          tar xzf out/consoles/source/snes.tar.gz --strip-components=1 -C out/snes9x
+          make -C out/snes9x -j2
+          make -C extras/consoles/coral-rush test PYTHON=/usr/bin/python3 \
+            CORE="$PWD/out/snes9x/snes9x2005_libretro.so"
+          cmp out/coral-rush/CoralRush.sfc extras/consoles/CoralRush.sfc

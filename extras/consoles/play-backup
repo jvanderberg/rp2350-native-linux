@@ -5,7 +5,7 @@ sd=/mnt/sd
 ram=/mnt/glass
 if [ -x "$sd/extras/consoles/play" ]; then
     if [ "${1:-}" != --stream ]; then
-        exec "$sd/extras/consoles/play" "${1:-$sd}"
+        exec "$sd/extras/consoles/play" "$@"
     fi
     ram="$sd/extras/consoles"
 elif [ ! -f "$ram/.ready" ]; then

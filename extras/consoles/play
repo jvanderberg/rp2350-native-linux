@@ -4,8 +4,10 @@
 set -eu
 bin=$(dirname "$0")
 dir=$(cd "${1:-/mnt/sd}" && pwd)
+demo=
+if [ "$#" -eq 0 ]; then demo="$bin/CoralRush.sfc"; fi
 set --
-for f in "$dir"/*.[Nn][Ee][Ss] "$dir"/*.[Ss][Ff][Cc] "$dir"/*.[Ss][Mm][Cc]; do
+for f in "$dir"/*.[Nn][Ee][Ss] "$dir"/*.[Ss][Ff][Cc] "$dir"/*.[Ss][Mm][Cc] "$demo"; do
     [ -f "$f" ] || continue
     set -- "$@" "$f"
     printf '%2d  %s\n' "$#" "${f##*/}"

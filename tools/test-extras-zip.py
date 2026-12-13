@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Run the release ZIP writer on harmless markers, never on cartridges."""
+"""Check the release ZIP with the bundled demo and harmless exclusion markers."""
 from pathlib import Path
 import subprocess
 import sys
@@ -24,12 +24,19 @@ with tempfile.TemporaryDirectory() as temp:
     (stage / 'consoles').mkdir(parents=True)
     template = stage / 'consoles/snes-4m'
     template.write_bytes(b'GLASS-HIROM-BANKS-v1'.ljust(0x100000, b'\0'))
+    demo = stage / 'consoles/CoralRush.sfc'
+    check(stage, out, 'missing Coral Rush')
+    demo.write_bytes(b'marker')
+    check(stage, out, 'unexpected Coral Rush')
+    demo.write_bytes((writer.parents[1] / 'extras/consoles/CoralRush.sfc').read_bytes())
     check(stage, out)
     original = out.read_bytes()
     with zipfile.ZipFile(out) as z:
-        assert z.namelist() == ['extras/consoles/snes-4m']
+        assert z.namelist() == ['extras/consoles/CoralRush.sfc', 'extras/consoles/snes-4m']
+        assert z.read('extras/consoles/CoralRush.sfc') == demo.read_bytes()
     for name in ('local/target/backup.tar.xz', 'local/test.rom.gz', 'ROmS/unknown',
-                 'test.nEs', 'sample.SfC', 'file.SmC', 'save.srm.new', 'games.7z'):
+                 'test.nEs', 'sample.SfC', 'file.SmC', 'save.srm.new', 'games.7z',
+                 'local/CoralRush.sfc', 'consoles/other.sfc'):
         path = stage / name
         path.parent.mkdir(parents=True, exist_ok=True)
         path.write_bytes(b'marker')

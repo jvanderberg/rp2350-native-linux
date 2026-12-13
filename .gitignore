@@ -21,6 +21,7 @@ __pycache__/
 [rR][oO][mM][sS]/
 *.[nN][eE][sS]
 *.[sS][fF][cC]
+!/extras/consoles/CoralRush.sfc
 *.[sS][mM][cC]
 *.[sS][wW][cC]
 *.[fF][iI][gG]

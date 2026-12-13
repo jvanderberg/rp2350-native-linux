@@ -1,11 +1,14 @@
 # NES and SNES on Glass
 
 The two Linux executables use FCEUmm for NES and Snes9x 2005 for SNES.
-Each links one libretro core and runs one cartridge per process. No game
-files are included. Extract the extras ZIP to your SD card to use the
+Each links one libretro core and runs one cartridge per process.
+Extract the extras ZIP to your SD card to use the
 standard players. The bundle includes both upstream source archives in
 `source/`, the local patches, and `nes-license.txt` and `snes-license.txt`.
 Snes9x is for personal, noncommercial use.
+
+The bundle includes [Coral Rush](coral-rush/README.md), an original
+three-stage SNES racing demo, with its cartridge and source code.
 
 ## Play
 
@@ -17,19 +20,23 @@ USB serial console during Linux operation. Use `glassmode -y 1` for
 The game runs on the board. The HDMI signal carries video and the I2S
 output carries sound. See [display setup](../../docs/display.md).
 
-Put uncompressed cartridges in the top level of the SD card. Log in on
-the display and run the selector, or run an executable with a path.
+Log in on the display and run `/mnt/sd/extras/consoles/play`. Choose
+`CoralRush.sfc`, press Start (Enter), hold the bottom face button (Z)
+and steer left or right. The selector also lists your uncompressed
+cartridges at the top level of the SD card.
+
+To browse only one directory or launch a cartridge directly, run
 
 ```sh
-/mnt/sd/extras/consoles/play
 /mnt/sd/extras/consoles/play /mnt/sd/games
+/mnt/sd/extras/consoles/snes /mnt/sd/extras/consoles/CoralRush.sfc
 /mnt/sd/extras/consoles/nes "/mnt/sd/Example.nes"
 /mnt/sd/extras/consoles/snes "/mnt/sd/Example.sfc"
 ```
 
 From SSH, set `GLASS_VT=1` before the command to use the first display
 console. The keyboard and pad are read on the board. Connect the keyboard
-before launch. The selector lists only the chosen directory.
+before launch.
 
 | Action | Keyboard | Gamepad |
 |---|---|---|
@@ -115,7 +122,7 @@ executables with the ATRANS checker.
 ```sh
 ./atrans/run-build.sh toolchain
 ./extras/consoles/build.sh
-COPYFILE_DISABLE=1 tar -C out/consoles -cf - nes snes play nes-license.txt snes-license.txt |
+COPYFILE_DISABLE=1 tar -C out/consoles -cf - nes snes play CoralRush.sfc nes-license.txt snes-license.txt |
     ssh root@ADDRESS 'mkdir -p /mnt/sd/extras/consoles && tar -C /mnt/sd/extras/consoles -xf - && sync'
 ```
 
@@ -151,11 +158,11 @@ python3 tools/test-extras-zip.py
 
 ### Smoke tests
 
-Use your own uncompressed cartridges. From the installed directory, run
+From the installed directory, use the demo or your own uncompressed cartridges.
 
 ```sh
 ./nes --headless --frames 120 /mnt/sd/Example.nes
-./snes --headless --frames 120 /mnt/sd/Example.sfc
+./snes --headless --frames 120 CoralRush.sfc
 ```
 
 Check for 120 pictures and a video checksum. Nonzero audio values depend
