@@ -45,7 +45,9 @@ before launch. The selector lists only the chosen directory.
 One player is supported. For other button orders see `PAD_LAYOUT` and
 `PAD_DEBUG` in [pad.h](../lib/pad.h). Battery-backed RAM loads from
 `Example.nes.srm` or `Example.sfc.srm` beside the cartridge and is saved
-on clean exit. Quit before removing power. Use `--mute` to play silently.
+on clean exit. Saves use a fresh temporary file and replace the previous
+save after the write is synced. Quit before removing power. Use `--mute`
+to play silently.
 
 ## Stream a SNES cartridge from a host
 
@@ -90,10 +92,11 @@ RAM filesystem that is unmounted on exit. Only use trusted cartridges.
   32 KiB to 3 MiB, optionally with a 512-byte copier header. The ATRANS
   data window is 4 MiB including ROM, emulator RAM, graphics buffers, stack and heap.
   Cartridges over 2 MiB can have up to 32 KiB of save RAM.
-  Extended maps and chips such as SA-1 and Super FX are outside this port's
-  scope. Glass uses RGB332, samples alternate columns in 512-pixel modes
-  and shows one field for interlaced output. The renderer composites up
-  to 24 lines at a time in unused framebuffer SRAM (12 at 512 pixels).
+  Use linear dumps. The loader skips interleaving conversions and rejects
+  unsupported maps and chips such as SA-1 and Super FX. Glass uses RGB332,
+  samples alternate columns in 512-pixel modes and shows one field for
+  interlaced output. The renderer composites up to 24 lines at a time
+  in unused framebuffer SRAM (12 at 512 pixels).
   Glass and I2S use their existing DMA output paths.
 * Audio goes to the board's I2S output through `/dev/sound`. The queue
   controls rendering. When it falls behind, the emulator first omits
@@ -106,7 +109,7 @@ RAM filesystem that is unmounted on exit. Only use trusted cartridges.
 
 From the repository root, use the same Docker environment as the firmware.
 The build downloads pinned source archives, verifies SHA-256, applies
-the local patches, runs the input and waveform tests, and checks all three
+the local patches, runs the host tests, and checks all three
 executables with the ATRANS checker.
 
 ```sh
@@ -134,6 +137,17 @@ its matching device tree together. Verify that `cat /proc/sram` reports
 `text glass 20029000-2003d000` before installing the executables from
 `out/consoles/glass`. They require this layout. Rebuild both without
 `GLASS_UTEXT` to return to the standard configuration.
+
+### Tests without cartridges
+
+On Linux with GCC, curl, patch and sha256sum, run the same tests as CI.
+They cover NES background fetches during frame skipping, SNES header
+checks, interrupted saves, input, audio stretching and pixel conversion.
+
+```sh
+extras/consoles/build-gcc.sh out/consoles --test
+python3 tools/test-extras-zip.py
+```
 
 ### Smoke tests
 

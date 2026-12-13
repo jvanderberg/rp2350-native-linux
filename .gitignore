@@ -28,8 +28,9 @@ __pycache__/
 *.[uU][nN][iI][fF]
 *.[fF][dD][sS]
 *.[rR][oO][mM]
+*.[rR][oO][mM].*
 *.[sS][rR][mM]
-*.[sS][rR][mM].new
+*.[sS][rR][mM].*
 *.[sS][aA][vV]
 *.[nN][eE][sS].*
 *.[sS][fF][cC].*
@@ -38,6 +39,8 @@ __pycache__/
 *.7[zZ]
 *.[rR][aA][rR]
 glass-games.tar.xz
+/extras/**/*.tar.*
+/extras/**/*.[bB][iI][nN]
 /extras/consoles/nes
 /extras/consoles/snes
 /extras/consoles/snes-4m

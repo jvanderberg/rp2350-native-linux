@@ -13,6 +13,20 @@
  enum
 --- a/source/memmap.c
 +++ b/source/memmap.c
+@@ -165,5 +165,5 @@
+    if (Memory.CalculatedSize > 1024 * 1024 * 3)
+       score += 4;
+-   if ((1 << (Memory.ROM [o + 0xd7] - 7)) > 48)
++   if (Memory.ROM [o + 0xd7] > 12)
+       score -= 1;
+    if (!AllASCII(&Memory.ROM [o + 0xb0], 6))
+@@ -206,5 +206,5 @@
+    if ((Memory.ROM [o + 0xfc] | (Memory.ROM [o + 0xfd] << 8)) > 0xFFB0)
+       score -= 2; /* reduced per Cowering suggestion */
+-   if ((1 << (Memory.ROM [o + 0xd7] - 7)) > 48)
++   if (Memory.ROM [o + 0xd7] > 12)
+       score -= 1;
+    if (!AllASCII(&Memory.ROM [o + 0xb0], 6))
 @@ -262,18 +262,18 @@
        so they can be 32-byte aligned. [Neb] */
     Memory.RAM   = (uint8_t*) calloc(0x20000, 1);
@@ -63,7 +77,7 @@
 +   FILE *rom;
  
     uint8_t* RomHeader = Memory.ROM;
-@@ -646,13 +648,9 @@
+@@ -646,20 +648,53 @@
     Memory.HeaderCount = 0;
     TotalFileSize = game->size;
 -   src = game->data;
@@ -75,15 +89,19 @@
 -      src += 0x200;
        Memory.HeaderCount = 1;
 -
-    }
- 
-@@ -660,5 +658,18 @@
+-   }
+-
+-   if (TotalFileSize > MAX_ROM_SIZE)
++   }
++
++   if (TotalFileSize < 0x8000 || TotalFileSize > MAX_ROM_SIZE || (TotalFileSize & 0x1fff))
        return false;
  
 -   memcpy(Memory.ROM, src, TotalFileSize);
-+   /* Read directly into the only ROM buffer, including on mapping retries. */
+-
++   /* Read directly into the only ROM buffer. */
 +   extern bool glass_stdin;
-+   if (glass_stdin && (retry_count || Memory.HeaderCount))
++   if (glass_stdin && Memory.HeaderCount)
 +      return false;
 +   rom = glass_stdin ? stdin : fopen(game->path, "rb");
 +   if (!rom)
@@ -95,37 +113,19 @@
 +      return false;
 +   }
 +   if (!glass_stdin) fclose(rom);
- 
- #else
-@@ -687,5 +698,5 @@
-       Memory.ROM[0x00006D] = 0x42;
-    }
--   else if (strncmp("ALL_STARS + WORLD", (char *) &Memory.ROM[0x7FC0], 17) == 0)
-+   else if (TotalFileSize > 0x18041E && strncmp("ALL_STARS + WORLD", (char *) &Memory.ROM[0x7FC0], 17) == 0)
-    {
-       Memory.ROM[0x0003D0] = 0x42;
-@@ -900,5 +911,5 @@
-       }
-       /* Mario Early Years: Fun with Numbers */
--      else if ((strncmp ((char *) &Memory.ROM [0x7fc0], "MEY Fun with Numbers", 20) == 0))
-+      else if (TotalFileSize >= 0x87fe0 && (strncmp ((char *) &Memory.ROM [0x7fc0], "MEY Fun with Numbers", 20) == 0))
-       {
-          int32_t i;
-@@ -909,4 +920,6 @@
-       {
-          int32_t cvcount;
-+         if (MAX_ROM_SIZE < 0x200000)
-+            return false;
-          memcpy(&Memory.ROM[0x100000], Memory.ROM, 0x100000);
-          for(cvcount = 0; cvcount < 16; cvcount++)
-@@ -979,4 +992,25 @@
-       Tales = true;
- 
-+   /* Extended and coprocessor maps can use scratch space above the ROM. */
++
++   /* The Glass allocation holds one linear image with padding for both
++    * header probes. Decide the map before speed hacks or any shuffling.
++    * Never enter the upstream extended/interleaved image converters. */
++   extern bool glass_snes_header(const uint8_t *, bool, size_t, bool);
++   Memory.CalculatedSize = TotalFileSize;
++   Memory.HiROM = glass_banks || (TotalFileSize >= 0x10000 &&
++                  ScoreHiROM(false, 0) > ScoreLoROM(false, 0));
++   Memory.LoROM = !Memory.HiROM;
 +   RomHeader = Memory.ROM + (Memory.HiROM ? 0xffc0 : 0x7fc0);
-+   if (!(RomHeader[0x3d] & 0x80) || (RomHeader[0x15] & 0xef) < 0x20 ||
-+       (RomHeader[0x15] & 0xef) > 0x22 || RomHeader[0x16] > 5 ||
-+       RomHeader[0x18] > (MAX_ROM_SIZE > 0x200000 ? 5 : 7) || !memcmp(Memory.ROM + 0x7fc0, "ADD-ON BASE CASSETE", 19))
++   if (!glass_snes_header(RomHeader, Memory.HiROM, TotalFileSize, glass_banks != NULL) ||
++       is_bsx(Memory.ROM + 0x7fc0) || is_bsx(Memory.ROM + 0xffc0) ||
++       !memcmp(Memory.ROM + 0x7fc0, "ADD-ON BASE CASSETE", 19))
 +      return false;
 +   /* These nonstandard maps address extra SRAM regardless of the header. */
 +   if (MAX_ROM_SIZE > 0x200000 &&
@@ -135,16 +135,50 @@
 +      return false;
 +   if (glass_banks)
 +   {
-+      if (!glass_stdin || TotalFileSize != 0x300000 || !Memory.HiROM ||
-+          (RomHeader[0x15] & 0xef) != 0x21 || RomHeader[0x16] > 2 ||
-+          RomHeader[0x17] != 12 || Settings.BS ||
-+          is_bsx(Memory.ROM + 0x7fc0) || is_bsx(RomHeader))
-+         return false;
++      if (!glass_stdin) return false;
 +      Memory.CalculatedSize = 0x400000;
 +   }
+ #else
+    TotalFileSize = FileLoader(Memory.ROM, filename, MAX_ROM_SIZE);
+@@ -668,5 +703,4 @@
+       return false; /* it ends here */
+    CheckForIPSPatch(filename, Memory.HeaderCount != 0, &TotalFileSize);
+-#endif
+    /* fix hacked games here. */
+    if ((strncmp("HONKAKUHA IGO GOSEI", (char*)&Memory.ROM[0x7FC0], 19) == 0) && (Memory.ROM[0x7FD5] != 0x31))
+@@ -676,4 +710,5 @@
+    }
+ 
++#endif
+ #ifndef NO_SPEEDHACKS
+    /* SNESAdvance speed hacks (from the speed-hacks branch of CatSFC) */
+@@ -687,5 +722,5 @@
+       Memory.ROM[0x00006D] = 0x42;
+    }
+-   else if (strncmp("ALL_STARS + WORLD", (char *) &Memory.ROM[0x7FC0], 17) == 0)
++   else if (TotalFileSize > 0x18041E && strncmp("ALL_STARS + WORLD", (char *) &Memory.ROM[0x7FC0], 17) == 0)
+    {
+       Memory.ROM[0x0003D0] = 0x42;
+@@ -726,4 +761,5 @@
+ #endif
+ 
++#ifndef LOAD_FROM_MEMORY
+    hi_score = ScoreHiROM(true, 0);
+    lo_score = ScoreLoROM(true, 0);
+@@ -900,5 +936,5 @@
+       }
+       /* Mario Early Years: Fun with Numbers */
+-      else if ((strncmp ((char *) &Memory.ROM [0x7fc0], "MEY Fun with Numbers", 20) == 0))
++      else if (strncmp ((char *) &Memory.ROM [0x7fc0], "MEY Fun with Numbers", 20) == 0)
+       {
+          int32_t i;
+@@ -979,4 +1015,5 @@
+       Tales = true;
+ 
++#endif
     InitROM(Tales);
     S9xInitCheatData();
-@@ -1357,6 +1391,9 @@
+@@ -1357,6 +1394,9 @@
        remainder = Memory.CalculatedSize - size;
  
 -      for (i = 0; i < size; i++)
@@ -155,7 +189,7 @@
 +            sum1 += glass_banks[i];
  
        for (i = 0; i < (int32_t) remainder; i++)
-@@ -1762,4 +1799,11 @@
+@@ -1762,4 +1802,11 @@
  }
  
 +static uint8_t *hirom_bank(unsigned offset)
@@ -167,14 +201,14 @@
 +
  void HiROMMap(void)
  {
-@@ -1784,5 +1828,5 @@
+@@ -1784,5 +1831,5 @@
        for (i = c + 8; i < c + 16; i++)
        {
 -         Memory.Map [i] = Memory.Map [i + 0x800] = &Memory.ROM [(c << 12) % Memory.CalculatedSize];
 +         Memory.Map [i] = Memory.Map [i + 0x800] = hirom_bank((c << 12) % Memory.CalculatedSize);
           Memory.BlockIsROM [i] = Memory.BlockIsROM [i + 0x800] = true;
        }
-@@ -1807,5 +1851,5 @@
+@@ -1807,5 +1854,5 @@
        for (i = c; i < c + 16; i++)
        {
 -         Memory.Map [i + 0x400] = Memory.Map [i + 0xc00] = &Memory.ROM [(c << 12) % Memory.CalculatedSize];

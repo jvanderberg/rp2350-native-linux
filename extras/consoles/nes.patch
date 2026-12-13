@@ -124,38 +124,24 @@
 +static int skip_pixels;
  static void CheckSpriteHit(int p);
  
-@@ -469,4 +470,23 @@
+@@ -469,4 +470,9 @@
  
  	if (numtiles <= 0) return;
 +
-+	/* On omitted frames, preserve scroll, sprite-zero tests, mapper
-+	 * fetches and light-gun timing. Skip only unobserved tile data. */
-+	if (skip_pixels && sphitx == 0x100 && !PPU_hook && !MMC5Hack && !InputScanlineHook) {
-+		if (ScreenON || SpriteON) {
-+			unsigned x = (smorkus & 31) + numtiles;
-+			smorkus = (smorkus & ~31u) | (x & 31);
-+			smorkus ^= (x & 32) << 5;
-+		}
-+#undef RefreshAddr
-+		RefreshAddr = smorkus;
-+#define RefreshAddr smorkus
-+		if (lastpixel >= 268 && tofix) {
-+			Fixit1();
-+			tofix = 0;
-+		}
-+		firsttile = lasttile;
-+		return;
-+	}
++	/* Omitted pictures still need every background fetch, including
++	 * the shift registers and attribute latch carried into later lines.
++	 * Elide only the palette lookup and stores for unobserved pixels. */
++	int discard_pixels = skip_pixels && sphitx == 0x100 && !InputScanlineHook;
  
  	P = Pline;
-@@ -671,5 +691,5 @@
+@@ -671,5 +677,5 @@
  
  	target = XBuf + ((scanline < 240 ? scanline : 240) << 8);
 -	dtarget = XDBuf + ((scanline < 240 ? scanline : 240) << 8);
 +	dtarget = XDBuf + (scanline < 240 ? scanline : 240);
  
  #ifdef HAVE_HDPACK
-@@ -701,10 +721,12 @@
+@@ -701,10 +707,12 @@
  #endif
  
 +	if (skip_pixels)
@@ -171,7 +157,7 @@
 +	if (PPU[1] & 1) {
  		uint32_t and_mask = 0xFFFFFFFFu;
  		uint32_t or_mask;
-@@ -729,6 +751,7 @@
+@@ -729,6 +737,7 @@
  	}
  
 -	/* The line's colour emphasis, one byte per pixel. */
@@ -181,7 +167,7 @@
 +sprite_fetch:
  
      sphitx = 0x100;
-@@ -1252,4 +1275,5 @@
+@@ -1252,4 +1261,5 @@
  
  int FCEUPPU_Loop(int skip) {
 +	skip_pixels = skip;
@@ -203,3 +189,13 @@
 +   memset(XDBuf, 0, 241);
     return 1;
  }
+--- a/src/pputile.h
++++ b/src/pputile.h
+@@ -12,4 +12,6 @@
+ #endif
+ 
+-if (X1 >= 2) {
++if (X1 >= 2 && discard_pixels)
++	P += 8;
++else if (X1 >= 2) {
+ 	uint32_t pixdata;

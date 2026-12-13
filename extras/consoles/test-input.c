@@ -6,8 +6,62 @@
 #undef main
 #include <assert.h>
 
+static void test_headers(void)
+{
+    uint8_t h[64] = {0};
+    h[0x15] = 0x20;
+    assert(!glass_snes_header(h, false, 32768, false)); // no reset vector
+    h[0x3d] = 0x80;
+    assert(glass_snes_header(h, false, 32768, false));
+    assert(!glass_snes_header(h, true, 32768, false));
+    h[0x15] = 0x25;
+    assert(!glass_snes_header(h, false, 0x300000, false)); // extended
+    h[0x15] = 0x31;
+    h[0x16] = 0x13;
+    assert(!glass_snes_header(h, true, 0x100000, false)); // Super FX
+    h[0x16] = 2;
+    h[0x18] = 6;
+    assert(glass_snes_header(h, true, 0x200000, false));
+    assert(!glass_snes_header(h, true, 0x300000, false)); // SRAM too large
+    h[0x18] = 5;
+    assert(!glass_snes_header(h, true, 0x300000, true));
+    h[0x17] = 12;
+    assert(glass_snes_header(h, true, 0x300000, true));
+    assert(!glass_snes_header(h, true, 0x200000, true));
+}
+
+static void test_save(void)
+{
+    char dir[] = "./save-test.XXXXXX";
+    assert(mkdtemp(dir));
+    char path[80], stale[84];
+    snprintf(path, sizeof path, "%s/game.srm", dir);
+    snprintf(stale, sizeof stale, "%s.new", path);
+    save_path = path;
+    save_size = 3;
+    sram = "old";
+    assert(write_save());
+    // Simulate a power loss during a previous save. Keep the remnant
+    // intact, and check that subsequent saves can replace the old file.
+    int fd = open(stale, O_CREAT | O_EXCL | O_WRONLY, 0600);
+    assert(fd >= 0 && !close(fd));
+    sram = "new";
+    assert(write_save());
+    assert(write_save());
+    FILE *f = fopen(path, "rb");
+    char data[3];
+    assert(f && fread(data, 1, sizeof data, f) == 3 && fgetc(f) == EOF);
+    assert(!memcmp(data, "new", 3) && !fclose(f));
+    assert(!unlink(stale) && !unlink(path) && !rmdir(dir));
+    save_path = NULL;
+    sram = NULL;
+    save_size = 0;
+}
+
 int main(void)
 {
+    test_headers();
+    test_save();
     // Check every RGB565 value in each half of the parallel converter.
     for (unsigned a = 0; a < 65536; a++) {
         unsigned b = 65535 - a;

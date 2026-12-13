@@ -1,7 +1,13 @@
 #!/usr/bin/env bash
 # SPDX-License-Identifier: MIT
-# In the build container. The extras packager checks and strips all ELFs together.
+# build-gcc.sh OUT [--test|--unstripped]. Host tests need only GCC and the
+# pinned archives. The extras packager checks and strips all ELFs together.
 set -euo pipefail
+src=$(cd "$(dirname "$0")" && pwd)
+case ${2:-} in
+    ""|--unstripped|--test) ;;
+    *) echo 'expected --test or --unstripped' >&2; exit 2;;
+esac
 mkdir -p "$1/source"
 dest=$(cd "$1" && pwd)
 work=$(mktemp -d)
@@ -22,20 +28,29 @@ fetch snes snes9x2005 a79dfe9047e7fec58808aefe48ad2bf499c7af11 \
     ed988a94a83ac67c2f8afa89dd7d444e61dc2f47ab9e4c75d8c90a46ce779975
 
 export PATH=/work/atrans-br/host/bin:$PATH
-command -v atrans-gcc >/dev/null || { echo "Run atrans/run-build.sh toolchain first" >&2; exit 1; }
-src=/native/extras/consoles
+if [ "${2:-}" != --test ] && ! command -v atrans-gcc >/dev/null; then
+    echo "Run atrans/run-build.sh toolchain first" >&2
+    exit 1
+fi
 prefix=arm-atrans-linux-musleabi
 for core in nes snes; do
-    echo "Building $core"
+    echo "Checking $core"
     mkdir "$work/$core"
     cd "$work/$core"
     tar xzf "$dest/source/$core.tar.gz" --strip-components=1
     patch -s -p1 < "$src/$core.patch"
+    hostflags=(-O2 -ffunction-sections -fdata-sections "-Wl,--gc-sections")
     if [ "$core" = snes ]; then
-        gcc -O2 -Wall -Wextra -ffunction-sections -fdata-sections -Wl,--gc-sections \
-            -Ilibretro-common/include "$src/test-input.c" -o test-input
+        gcc -std=gnu11 -fsyntax-only -DLOAD_FROM_MEMORY -Isource -I. \
+            -Ilibretro-common/include source/memmap.c
+        gcc "${hostflags[@]}" -Wall -Wextra -Ilibretro-common/include "$src/test-input.c" -o test-input
         ./test-input
+    else
+        gcc "${hostflags[@]}" -D__LIBRETRO__ -Isrc -Isrc/drivers/libretro \
+            -Isrc/drivers/libretro/libretro-common/include "$src/test-ppu.c" -o test-ppu
+        ./test-ppu
     fi
+    if [ "${2:-}" = --test ]; then continue; fi
     ldflags="-Wl,--gc-sections,--defsym=__atrans_stack=0x10000"
     if [ "${GLASS_UTEXT:-}" = 1 ]; then
         "$src/glass-ld.sh"

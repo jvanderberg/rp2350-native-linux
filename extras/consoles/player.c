@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: MIT
 // Single-cartridge, statically linked libretro frontend for Glass.
+#include <errno.h>
+#include <fcntl.h>
 #include <stdarg.h>
 #include <stdbool.h>
 #include <stdint.h>
@@ -7,6 +9,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <unistd.h>
 #include <libretro.h>
 #include "../lib/glass.h"
 #include "../lib/pad.h"
@@ -315,6 +318,23 @@ static void picture(void)
 uint32_t glass_rom_capacity;
 bool glass_stdin;
 
+// Called before the core applies any cartridge-specific modifications.
+// The split template stores the fourth MiB separately in read-only memory.
+bool glass_snes_header(const uint8_t *h, bool hirom, size_t bytes, bool split)
+{
+    if (bytes < (hirom ? 65536u : 32768u) || bytes > 0x300000 ||
+        !(h[0x3d] & 0x80) || (h[0x15] & ~0x10) != (hirom ? 0x21 : 0x20))
+        return false;
+    if (h[0x18] > (bytes > 0x200000 ? 5 : 7)) return false;
+    if (split && (!hirom || bytes != 0x300000 || h[0x17] != 12))
+        return false;
+    if (h[0x16] <= 2) return true; // Plain ROM, RAM or battery backup
+    // Preserve DSP-1/2 support. The core has no DSP-3/4 handlers.
+    if (split) return false;
+    if (h[0x16] == 3) return h[0x15] != 0x30;
+    return h[0x16] == 5 && !(h[0x15] == 0x30 && h[0x1a] == 0xb2);
+}
+
 extern void snes_scratch(uint8_t *base, size_t size);
 
 // Convert two RGB565 pixels to RGB332 in parallel, then pack the bytes.
@@ -445,19 +465,36 @@ static bool read_save(const char *path)
 static bool write_save(void)
 {
     if (!save_path) return true;
-    char *temp = malloc(strlen(save_path) + sizeof ".new");
+    // An interrupted save may leave its temporary file behind. Each
+    // attempt owns a fresh name in the same directory as the final save.
+    char *temp = malloc(strlen(save_path) + sizeof ".XXXXXX");
     if (!temp) return false;
     strcpy(temp, save_path);
-    strcat(temp, ".new");
-    FILE *f = fopen(temp, "wbx");
-    if (!f) {
+    strcat(temp, ".XXXXXX");
+    int fd = mkstemp(temp);
+    if (fd < 0) {
         free(temp);
         return false;
     }
-    bool ok = fwrite(sram, 1, save_size, f) == save_size;
-    if (fclose(f)) ok = false;
+    size_t pos = 0;
+    while (pos < save_size) {
+        ssize_t n = write(fd, (const uint8_t *)sram + pos, save_size - pos);
+        if (n < 0 && errno == EINTR) continue;
+        if (n <= 0) break;
+        pos += n;
+    }
+    bool ok = pos == save_size && fsync(fd) == 0;
+    if (close(fd)) ok = false;
     if (ok) ok = rename(temp, save_path) == 0;
     if (!ok) unlink(temp);
+    else {
+        // Persist the directory entry before reporting a clean exit.
+        char *slash = strrchr(temp, '/');
+        if (slash) *slash = 0;
+        int dir = open(slash ? (*temp ? temp : "/") : ".", O_RDONLY | O_DIRECTORY);
+        ok = dir >= 0 && fsync(dir) == 0;
+        if (dir >= 0) close(dir);
+    }
     free(temp);
     return ok;
 }

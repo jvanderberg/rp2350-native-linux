@@ -69,7 +69,9 @@ CARGO_PROFILE_RELEASE_STRIP=false ATRANS_SYSROOT="$PWD/out/atrans-sysroot.tar.gz
   extras/unarc/build.sh 2>&1 | tee out/unarc.log
 mkdir -p out/unarc
 cp extras/unarc/target/$TT/release/unarc out/unarc/unarc
-docker run --rm -v "$PWD/out:/out" -v "$PWD:/native:ro" -v $WORK_VOLUME:/work --user 0 $BUILD_IMAGE bash -c '
+# Resolve the index on the host. The read-only Docker mount need not
+# contain Git metadata (in particular, in a linked worktree).
+git ls-files -z -- extras | docker run -i --rm -v "$PWD/out:/out" -v "$PWD:/native:ro" -v $WORK_VOLUME:/work --user 0 $BUILD_IMAGE bash -c '
     set -e
     trap "chown -R $1 /out" EXIT
     chown builder /work; chown -R builder /out
