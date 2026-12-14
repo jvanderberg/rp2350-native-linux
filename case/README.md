@@ -7,7 +7,7 @@ parameters at the top of each file.
 | File | What |
 |---|---|
 | `compute.scad` | Tower: body (tray side, top, bottom), screw-on side door, slide-in front and rear panels |
-| `monitor.scad` | CRT-style monitor: bezel, LCD carrier, cabinet, pedestal, keypad button caps |
+| `monitor.scad` | CRT-style monitor: bezel, LCD carrier, cabinet, pedestal, keypad button caps; `fit_back`: just the back face and floor, to test-fit the driver and keypad boards |
 | `monitor_flat.scad` | An earlier flat-panel monitor on a neck stand (kept for reference) |
 | `lib.scad` | Port cutouts, PCB cradles, fastener sizes |
 | `scene.scad` | Both boxes on a desk, for the viewer |
@@ -83,7 +83,7 @@ breakouts and change those values.
 
 The LCD drops into the bezel from behind, behind a 45° bevel. The carrier
 plate screws to the bezel (4× M2) and presses the LCD in place. The driver
-board lies on rails on the cabinet floor, components up, with its input edge
+board sits on four standoffs on the cabinet floor (M3 heat-set inserts), components up, with its input edge
 against the back face. Its DC, HDMI, VGA and AV jacks come straight out
 through cutouts, and its LCD connector on the far edge faces the screen.
 The bezel's rear plug slides into the cabinet and is held by 2 side screws on
@@ -128,6 +128,9 @@ Settled so far, and why:
   The board sits so the HDMI socket's front is 0.3 mm behind the back face,
   because an HDMI plug reaches only about 2.5 mm in. The DC jack's body
   pokes into the back face through a rectangular hole.
+- **Board mounting (monitor):** every hole gets its own standoff with an M3
+  heat-set insert, not a long rail with screw holes (asked for after the fit
+  print).
 - **Cabinet depth:** set by the LCD's 42 mm flex cable, which has to reach
   the driver board's far edge.
 
@@ -148,9 +151,9 @@ Still open:
 | Battery holder | off the shelf, 2× 18650 side by side, about 77 × 41 × 21 mm; the space kept clear is 78 × 42 × 22 mm on the tray wall below the hub stops | `bat_area`, `bat_y0`, `bat_z0` |
 | USB-A / USB-C / HDMI / microSD breakouts | see `cradle_of()` / `conn_of()` | `lib.scad` |
 | LCD | 5" 4:3 panel: 117.82 × 88.5 × 5.7 mm outline, 30 mm wide, 42 mm long flex cable centred on the bottom edge (measured; the 93 mm cabinet depth keeps it reaching the driver board with about 7 mm to spare); border to the active area 6.44 left/right, 2.3 top, 6.84 bottom, so 104.94 × 79.36 mm active, 2.27 mm above centre (measured; the bottom is taken as the flex cable edge) | `lcd`, `lcd_border`, `fpc_slot` |
-| LCD driver board | measured: PCB 90 × 62.35 mm, four 3.3 mm holes (centres 4.35 mm from each end, 19.09 and 58.0 mm from the jack edge), screwed with M3 self-tappers into rails on the floor; jack positions along the edge and how far each sticks out past the PCB read off a perspective-corrected photo (±1 mm): DC 10.7 (2.5 out), HDMI 27.3 (1.1 out), VGA 56.3 (flange flush), AV 81.5; jack centre heights above the PCB from an edge-on photo: DC 6.3, HDMI 3.6, VGA 6.1, AV 6.7; leads stick out ~2 mm underneath (rails hold it 5 mm up) | `drv`, `drv_holes`, `drv_ports` |
+| LCD driver board | measured: PCB 90 × 62.35 mm, four 3.3 mm holes (centres 4.35 mm from the DC end and 3.2 mm from the AV end, 18.09 and 57.0 mm from the jack edge, all set by two fit prints), on four 8 mm standoffs with M3 heat-set inserts, each with a 45° gusset so it prints sideways off the floor; jack positions along the edge and how far each sticks out past the PCB read off a perspective-corrected photo (±1 mm): DC 10.7 (2.5 out), HDMI 27.3 (1.1 out), VGA 56.3 (flange flush), AV 81.5; jack centre heights above the PCB from an edge-on photo: DC 6.3, HDMI 3.6, VGA 6.1, AV 6.7; leads stick out ~2 mm underneath (the standoffs hold it 5 mm up) | `drv`, `drv_holes`, `drv_ports` |
 | 12 V boost module (only with `power_in = "usb_boost"`) | MT3608 type, 36 × 17.2 mm, parts up to 6.5 mm over the PCB (trimmer) | `boost`, `boost_c` |
-| Keypad board | measured: 74.88 × 20.1 × 1.6 mm; switches (−, +, SOURCE, MENU, POWER) centres 9.7 to 48.8 mm from the far end (9.775 mm pitch), 5.4 mm off one long edge, 6.85 mm tall over the PCB; 3 mm holes at both ends by the long edge away from the switches, 4.8 mm from the ends and 6.66 mm from that edge; cable connector 14 × 5 mm, 2.5 mm from the cable end; 3 mm LED (moved to the chin) 1.1 mm past POWER toward the cable end, 3.5 mm from the other long edge, 11.9 mm tall | `kp`, `kp_keys`, `kp_holes`, `kp_led`, `sw_h` |
+| Keypad board | measured: 74.88 × 20.1 × 1.6 mm; switches (−, +, SOURCE, MENU, POWER) centres 9.7 to 48.8 mm from the far end (9.775 mm pitch), switch line 6.9 mm from the bottom long edge, 6.85 mm tall over the PCB; 3 mm holes at both ends above the switches, 4.8 mm from the ends and 6.66 mm from the top edge, 6.54 mm above the switch line (the switch line moved 1.5 mm up after the fit print); cable connector 14 × 5 mm, 2.5 mm from the cable end; 3 mm LED (moved to the chin) 1.1 mm past POWER toward the cable end, 3.5 mm from the other long edge, 11.9 mm tall | `kp`, `kp_keys`, `kp_holes`, `kp_led`, `sw_h` |
 
 The LCD's thickness sets how tightly the carrier holds it. The carrier sits on
 the bezel's back face, exactly `lcd[2]` behind the LCD's front face. If the
@@ -162,8 +165,9 @@ LCD rattles, add a layer of foam tape.
   M2 self-tapping screws for the boards; double-sided tape or screws for
   the battery holder.
 - **Monitor:** 4× M3 inserts and 4× M3×8 countersunk screws (cabinet to
-  bezel, through the sides); 4× M2 screws (carrier); M2 screws for the driver
-  and keypad boards; 2× M3 inserts and 2× M3×10 screws (pedestal).
+  bezel, through the sides); 4× M2 screws (carrier); 6× M3 inserts and M3
+  screws for the driver board (4) and keypad (2); 2× M3 inserts and 2× M3×10
+  screws (pedestal).
 - For self-tapping M3 instead of inserts, set `insert_d = 2.6` in `lib.scad`.
 
 ## Printing

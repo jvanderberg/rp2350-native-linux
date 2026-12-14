@@ -36,7 +36,7 @@ check() {
 
 stl() {
     for p in body door front rear; do "${OS[@]}" -D "part=\"$p\"" -o "out/compute-$p.stl" compute.scad; done
-    for p in bezel carrier cabinet base button; do "${OS[@]}" -D "part=\"$p\"" -o "out/monitor-$p.stl" monitor.scad; done
+    for p in bezel carrier cabinet base button fit_back; do "${OS[@]}" -D "part=\"$p\"" -o "out/monitor-$p.stl" monitor.scad; done
     ls -1 out/*.stl
 }
 

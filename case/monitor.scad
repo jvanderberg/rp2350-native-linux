@@ -84,11 +84,14 @@ drv      = [90, 62.35];               // PCB: length along the jack edge, depth 
 drv_x0   = -drv[0] / 2;                 // left end of the board
 drv_gap  = 0.3;                         // HDMI shell front to the back face (an HDMI plug only reaches ~2.5 mm in)
 drv_front = 1.1;                        // HDMI shell front past the PCB edge
-drv_rail_h = 5;                         // floor to PCB underside
+drv_rail_h = 5;                         // floor to PCB underside (standoff height)
 drv_comp_h = 13;                        // tallest parts (DB15, RCA)
 drv_hole_d = 3.3;
-drv_holes  = [for (u = [2.7, drv[0] - 2.7], w = [17.44, drv[1] - 2.7]) [u + (u < 1 ? 1 : u < drv[0] / 2 ? 1 : -1) * drv_hole_d / 2, w + (w < drv[1] / 2 ? 1 : -1) * drv_hole_d / 2]];   // measured to the hole edges nearest the board edges
-m3_pilot_d = 2.5;                       // M3 self-tapping screws into the rails
+drv_hole_u = [4.35, 3.2];               // hole centres from the DC end and from the AV end, set by two fit prints
+drv_hole_w = [17.44 + drv_hole_d / 2 - 1, drv[1] - 2.7 - drv_hole_d / 2 - 1];   // hole centres in from the jack edge: measured to
+                                        // the hole edges, then 1 mm toward the jacks after the second fit print
+drv_holes  = [for (u = [drv_hole_u[0], drv[0] - drv_hole_u[1]], w = drv_hole_w) [u, w]];
+boss_d     = 8;                         // standoff diameter round an M3 heat-set insert (insert_d, insert_depth in lib.scad)
 // [type, u (centre along the edge), height of the jack centre above the PCB top (edge-on photo),
 //  how far the jack body sticks out past the PCB edge (vga: its flange)]
 drv_ports = [
@@ -126,14 +129,27 @@ side_screw_y = [lcd_c[1] - 40, lcd_c[1] + 38];
 // Keypad board (measured), switches toward the back face. Seen from behind it
 // lies across with its cable end on the right; offsets are [x, y] from the
 // board centre. The switches run along the lower long edge; the two 3 mm holes
-// are at the ends, by the upper long edge.
+// are at the ends, by the upper long edge. (The first fit print had the switch
+// line 1.5 mm too low against the holes; the board was the right way up.)
 kp        = [74.88, 20.1];      // length, width (1.6 thick)
 kp_c      = [0, 58];
 kp_key1   = 11.4 - 3.4 / 2;     // far end to the first switch centre (measured to its far side)
 kp_keyN   = 50.5 - 3.4 / 2;     // far end to the last switch (POWER) centre (measured to its cable-side edge)
-kp_keys   = [for (i = [0 : 4]) [-kp[0] / 2 + kp_key1 + i * (kp_keyN - kp_key1) / 4, -kp[1] / 2 + 5.4]];   // 9.875 pitch, 5.4 off the long edge
-kp_labels = ["-", "+", "SRC", "MENU", "PWR"];
-kp_holes  = [[-kp[0] / 2 + 4.8, kp[1] / 2 - 6.66], [kp[0] / 2 - 4.8, kp[1] / 2 - 6.66]];   // both by the long edge away from the switches
+kp_keys   = [for (i = [0 : 4]) [-kp[0] / 2 + kp_key1 + i * (kp_keyN - kp_key1) / 4, -kp[1] / 2 + 6.9]];   // 9.775 pitch; 6.9 off the switch-side long edge (5.4, then 1.5 up after the fit print)
+kp_labels = ["−", "+", "SRC", "MENU", "PWR"];
+// Labels debossed in the outer back face above each key. Words run upward (the
+// key pitch is under 10 mm, too tight for MENU across); the one-character
+// symbols stay upright so the minus (U+2212, as wide as the plus) still reads as a minus.
+kp_label_size  = 3.6;     // cap height of the words
+kp_sym_size    = 6;       // the - and + symbols
+kp_label_gap   = 5.5;     // key centre to the start of the label
+kp_label_depth = 0.6;
+module kp_label(t) {
+    font = "Liberation Sans:style=Bold";
+    if (len(t) == 1) translate([0, kp_sym_size / 2]) text(t, size = kp_sym_size, halign = "center", valign = "center", font = font);
+    else rotate(90) text(t, size = kp_label_size, halign = "left", valign = "center", font = font);
+}
+kp_holes  = [[-kp[0] / 2 + 4.8, kp[1] / 2 - 6.66], [kp[0] / 2 - 4.8, kp[1] / 2 - 6.66]];   // both by the long edge away from the switches; 6.54 above the switch line
 kp_conn   = [kp[0] / 2 - 2.5 - 14, kp[0] / 2 - 2.5, -kp[1] / 2 - 5.5, -kp[1] / 2 + 4.5, 5];   // cable connector: 14 long, 5 tall, 2.5 in from the cable end (measured); it and the plug hang off the switch-side edge (from photos): x0, x1, y0, y1, height
 kp_led_on_board = false;   // the keypad's LED is moved to the bezel chin (chin_led); true = leave it on the keypad, showing through the back
 kp_led    = [kp_keys[4][0] + ((26.8 - 1.7) - (25.5 - 1.5)), kp[1] / 2 - (5 - 1.5), 3, 13.5 - 1.6];   // 3 mm LED, 1.1 past POWER toward the cable end (both measured from the cable end to their far edges), by the far long edge: x, y, d, height over the PCB top; it pokes through the back face
@@ -251,15 +267,19 @@ module cabinet() {
             intersection() {
                 cab_outer();
                 union() {
-                    for (h = kp_holes) translate([kp_c[0] + h[0], kp_c[1] + h[1], Zbi - kp_standoff()]) cylinder(d = 5.5, h = kp_standoff() + 1);
+                    for (h = kp_holes) translate([kp_c[0] + h[0], kp_c[1] + h[1], Zbi - kp_standoff()]) cylinder(d = boss_d, h = kp_standoff() + 1);
                     // rails either side of the boost module, with stubs at its ends' corners
                     if (power_in == "usb_boost") for (sy = [-1, 1]) translate([boost_c[0] - boost[0] / 2 - boost_rail[2] - boost_rail[0], boost_c[1] + sy * (boost[1] / 2 + boost_rail[2]) + (sy < 0 ? -boost_rail[0] : 0), Zbi - boost_rail[1]]) {
                         cube([boost[0] + 2 * (boost_rail[2] + boost_rail[0]), boost_rail[0], boost_rail[1] + eps]);
                         for (ex = [0, boost[0] + boost_rail[2] * 2 + boost_rail[0]]) translate([ex, sy < 0 ? 0 : -3 + boost_rail[0], 0]) cube([boost_rail[0], 3, boost_rail[1] + eps]);
                     }
-                    // rails for the driver board: run back to the back face so they print
-                    for (h = drv_holes)
-                        translate([drv_x0 + h[0] - 3.5, mwall - eps, drv_edge_z - h[1] - 4]) cube([7, drv_rail_h + eps, Zbi - (drv_edge_z - h[1] - 4) + eps]);
+                    // a standoff under each driver board hole. The cabinet prints back face
+                    // down, so each sticks out sideways from the floor: a 45° gusset on its
+                    // back-face side carries it
+                    for (h = drv_holes) hull() {
+                        translate([drv_x0 + h[0], mwall - eps, drv_edge_z - h[1]]) rotate([-90, 0, 0]) cylinder(d = boss_d, h = drv_rail_h + eps);
+                        translate([drv_x0 + h[0] - boss_d / 2, mwall - eps, drv_edge_z - h[1]]) cube([boss_d, eps, boss_d / 2 + drv_rail_h]);
+                    }
                     // floor pads for the pedestal screws, chamfered so they print
                     for (p = base_pads) hull() {
                         translate([p[0] - 6, 0, p[1] - 6]) cube([12, mwall + 6, 12]);
@@ -274,12 +294,12 @@ module cabinet() {
             translate([sx * (sx_out - mwall - 1), y, bz + plug_d / 2]) rotate([0, sx * 90, 0]) cylinder(d = screw_d, h = mwall + 2);
             translate([sx * (sx_out - 1.6), y, bz + plug_d / 2]) rotate([0, sx * 90, 0]) cylinder(d1 = screw_d, d2 = screw_head_d + 0.4, h = 1.6 + eps);
         }
-        for (h = kp_holes) translate([kp_c[0] + h[0], kp_c[1] + h[1], Zbi - kp_standoff() - 1]) cylinder(d = m2_pilot_d, h = kp_standoff());
+        for (h = kp_holes) translate([kp_c[0] + h[0], kp_c[1] + h[1], Zbi - kp_standoff() - 1]) cylinder(d = insert_d, h = insert_depth + 1);   // M3 heat-set inserts
         if (kp_led_on_board) translate([kp_c[0] + kp_led[0], kp_c[1] + kp_led[1], Zbi - 1]) cylinder(d = kp_led[2] + 0.3, h = mwall + 2);   // the keypad's LED shows through
         for (i = [0 : len(kp_keys) - 1]) {
             translate([kp_c[0] + kp_keys[i][0], kp_c[1] + kp_keys[i][1], Zbi - 3]) cylinder(d = cap_d + 0.6, h = mwall + 4);
-            translate([kp_c[0] + kp_keys[i][0], kp_c[1] + kp_keys[i][1] + 6, Z_back - 0.5]) linear_extrude(1)
-                text(kp_labels[i], size = 2.6, halign = "center", valign = "center", font = "Liberation Sans:style=Bold");
+            translate([kp_c[0] + kp_keys[i][0], kp_c[1] + kp_keys[i][1] + kp_label_gap, Z_back - kp_label_depth]) linear_extrude(1)
+                kp_label(kp_labels[i]);
         }
         for (p = back_ports)
             translate([p[1], p[2], Zbi - 1]) linear_extrude(mwall + 2) rotate(p[3]) cutout2d(p[0]);
@@ -293,7 +313,7 @@ module cabinet() {
         for (p = drv_ports) translate([drv_port_xy(p)[0], drv_port_xy(p)[1], Zbi - 1]) linear_extrude(mwall + 2) cutout2d(p[0]);
         for (p = drv_ports) if (p[0] == "dc")
             translate([drv_port_xy(p)[0] - drv_dc_body[0] / 2, drv_pcb_y + 1.5, Zbi - 1]) cube([drv_dc_body[0], drv_dc_body[1] + 0.1, mwall + 2]);
-        for (h = drv_holes) translate([drv_x0 + h[0], mwall + 1, drv_edge_z - h[1]]) rotate([-90, 0, 0]) cylinder(d = m3_pilot_d, h = drv_rail_h);
+        for (h = drv_holes) translate([drv_x0 + h[0], drv_pcb_y + 1, drv_edge_z - h[1]]) rotate([90, 0, 0]) cylinder(d = insert_d, h = insert_depth + 1);   // M3 heat-set inserts
         // pedestal screw inserts, from below
         for (p = base_pads) translate([p[0], -1, p[1]]) rotate([-90, 0, 0]) cylinder(d = insert_d, h = insert_depth + 1);
     }
@@ -326,6 +346,21 @@ module base() {
             cylinder(d = screw_head_d + 0.4, h = base_h - 4 + 1);
         }
     }
+}
+
+// Fit test: just the cabinet's back face and the floor under the driver board,
+// cut from the real cabinet (no side walls, no top), to check the keypad,
+// button caps and driver board jacks, holes and rails before a full print.
+fit_back_floor = 67;     // how far the floor reaches in from the back face: past the driver board's far rails
+fit_back_h     = 76;     // how high the back face goes: above the keypad
+fit_back_x     = [-(drv_x0 + drv_hole_u[0] - boss_d / 2) + 0.8, drv_x0 + drv[0] - drv_hole_u[1] + boss_d / 2 + 0.3];   // how far it reaches left and right of centre: just past the driver board's standoffs, clear of the side walls
+module cabinet_fit_back() difference() {
+    intersection() {
+        cabinet();
+        translate([-fit_back_x[0], -1, Zbi - fit_back_floor]) cube([fit_back_x[0] + fit_back_x[1], fit_back_h + 1, fit_back_floor + mwall + 1]);
+    }
+    // the pedestal screw pads reach in under the AV-end standoffs: leave them off (no slivers)
+    for (p = base_pads) translate([p[0] - 6, mwall + eps, p[1] - 7]) cube([12, 20, 12 + 6 + mwall + 3]);
 }
 
 // ---- Stand-in components -------------------------------------------------------
@@ -453,3 +488,4 @@ else if (part == "carrier") translate([0, 0, -bz]) carrier();
 else if (part == "cabinet") translate([0, 0, Z_back]) rotate([180, 0, 0]) cabinet();
 else if (part == "base") rotate([90, 0, 0]) base();
 else if (part == "button") button_cap();
+else if (part == "fit_back") translate([0, 0, Z_back]) rotate([180, 0, 0]) cabinet_fit_back();   // fit test: prints like the cabinet, back face down
