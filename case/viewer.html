@@ -1,0 +1,542 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Mini workstation enclosure</title>
+<style>
+  :root {
+    --bg: #f4f3f0; --panel: #ffffff; --ink: #1f2328; --muted: #6a6f76;
+    --line: #e3e1dc; --accent: #2f6fde; --ok: #2e8540; --warn: #b7791f; --bad: #c0392b;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; font: 13px/1.35 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif; color: var(--ink); background: var(--bg); }
+  #app { display: grid; grid-template-columns: 320px 1fr; height: 100%; }
+  aside { background: var(--panel); border-right: 1px solid var(--line); overflow-y: auto; padding: 14px 14px 24px; }
+  h1 { font-size: 15px; margin: 0 0 2px; }
+  .sub { color: var(--muted); margin-bottom: 12px; }
+  section { border-top: 1px solid var(--line); padding: 10px 0 6px; }
+  .row { display: flex; align-items: center; gap: 8px; margin: 5px 0; }
+  .row label { flex: 1; }
+  input[type=range] { width: 100%; accent-color: var(--accent); }
+  input[type=checkbox] { width: 20px; height: 20px; margin: 0; accent-color: var(--accent); cursor: pointer; flex: none; }
+  .slider { display: grid; grid-template-columns: 70px 1fr 38px; align-items: center; gap: 8px; margin: 6px 0; }
+  .slider span:last-child { text-align: right; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .views { display: grid; grid-template-columns: repeat(4, 1fr); gap: 5px; margin-top: 6px; }
+  button { font: inherit; border: 1px solid var(--line); background: #fafaf8; border-radius: 6px; padding: 5px 0; cursor: pointer; color: var(--ink); }
+  button:hover { border-color: #c9c6bf; background: #f1f0ec; }
+  .group-head { display: flex; align-items: center; gap: 10px; font-weight: 600; font-size: 14px; margin: 4px 0 6px; padding: 2px 4px; }
+  .group-head > span:nth-child(2) { cursor: pointer; }
+  .group-head .spacer { flex: 1; }
+  .group-head button { padding: 3px 9px; font-weight: 400; font-size: 12px; }
+  .part { display: grid; grid-template-columns: 20px 14px 1fr 64px; align-items: center; gap: 10px; padding: 6px 4px; border-radius: 6px; font-size: 14px; cursor: pointer; }
+  .part:hover { background: #f3f2ee; }
+  .part.hl { background: #eef3fd; }
+  .part.err .name { color: var(--bad); }
+  .part .sw { width: 14px; height: 14px; border-radius: 3px; border: 1px solid rgba(0,0,0,.15); }
+  .part .name { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; cursor: pointer; }
+  .part .name.stand-in { color: var(--muted); font-style: italic; }
+  .part input[type=range] { width: 64px; }
+  .hint { color: var(--muted); font-size: 12px; margin-top: 8px; }
+  #view { position: relative; overflow: hidden; }
+  canvas { display: block; }
+  #tip { position: absolute; pointer-events: none; background: rgba(31,35,40,.88); color: #fff; padding: 3px 7px; border-radius: 4px; font-size: 12px; transform: translate(12px, 12px); display: none; white-space: nowrap; }
+  #note { position: absolute; top: 14px; left: 50%; transform: translateX(-50%); max-width: min(680px, 80%); background: rgba(255,255,255,.95); border: 1px solid var(--line); border-radius: 8px; padding: 10px 34px 10px 14px; box-shadow: 0 4px 18px rgba(0,0,0,.08); display: none; font-size: 14px; line-height: 1.45; }
+  #note b { font-weight: 600; }
+  #note .x { position: absolute; top: 6px; right: 8px; border: 0; background: none; color: var(--muted); font-size: 16px; padding: 0 4px; }
+  #status { position: absolute; left: 12px; bottom: 12px; background: rgba(255,255,255,.94); border: 1px solid var(--line); border-radius: 8px; padding: 6px 10px; font-size: 12px; max-width: 70%; cursor: default; }
+  #status .dot { display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--muted); margin-right: 6px; vertical-align: 1px; }
+  #status pre { margin: 6px 0 0; max-height: 240px; overflow: auto; font: 11px/1.4 ui-monospace, SFMono-Regular, Menlo, monospace; white-space: pre-wrap; display: none; }
+  #status.open pre { display: block; }
+  #status .checks { margin-left: 8px; }
+</style>
+<script type="importmap">
+{ "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+} }
+</script>
+</head>
+<body>
+<div id="app">
+  <aside>
+    <h1>Mini workstation enclosure</h1>
+    <div class="sub">Compute tower + CRT-style 5" monitor. Drag to orbit, right-drag to pan, scroll to zoom.</div>
+
+    <section>
+      <div class="slider" title="Fades the printed parts; the electronics stay solid"><span>X-ray</span><input id="xray" type="range" min="0" max="1" step="0.01" value="1"><span id="xrayv">100%</span></div>
+      <div class="slider"><span>Explode</span><input id="explode" type="range" min="0" max="60" step="1" value="0"><span id="explodev">0</span></div>
+      <div class="row"><input id="edges" type="checkbox" checked><label for="edges">Edges</label>
+        <input id="grid" type="checkbox" checked><label for="grid">Desk grid</label></div>
+      <div class="row">
+        <button id="only-printed" style="flex:1">Printed</button>
+        <button id="only-standins" style="flex:1">Stand-ins</button>
+        <button id="show-all" style="flex:1">All</button>
+        <button id="show-none" style="flex:1">None</button>
+      </div>
+      <div class="views">
+        <button data-view="front">Front</button><button data-view="back">Back</button>
+        <button data-view="left">Left</button><button data-view="right">Right</button>
+        <button data-view="top">Top</button><button data-view="iso">Iso</button>
+        <button data-view="iso-back">Iso back</button><button data-view="fit">Fit</button>
+      </div>
+    </section>
+
+    <div id="groups"></div>
+    <div class="hint">Italic names are stand-ins for the electronics (not printed). Click a part in the view to find it here; double-click to hide it.</div>
+  </aside>
+  <div id="view">
+    <div id="tip"></div>
+    <div id="note"><button class="x" title="Close">×</button><div class="text"></div></div>
+    <div id="status"><span class="dot"></span><span class="text">loading…</span><span class="checks"></span><pre></pre></div>
+  </div>
+</div>
+
+<script type="module">
+import * as THREE from "three";
+import { OrbitControls } from "three/addons/controls/OrbitControls.js";
+import { STLLoader } from "three/addons/loaders/STLLoader.js";
+
+const EMBEDDED = /*PARTS_JSON*/null;     // web.py fills this in for the static file
+const LIVE = !EMBEDDED;
+
+const $ = id => document.getElementById(id);
+const view = $("view"), tip = $("tip");
+const renderer = new THREE.WebGLRenderer({ antialias: true, preserveDrawingBuffer: true });
+renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+renderer.shadowMap.enabled = true;
+renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+view.prepend(renderer.domElement);
+
+const scene = new THREE.Scene();
+scene.background = new THREE.Color(0xf4f3f0);
+const camera = new THREE.PerspectiveCamera(35, 1, 1, 10000);
+camera.up.set(0, 0, 1);
+const controls = new OrbitControls(camera, renderer.domElement);
+controls.enableDamping = true;
+controls.dampingFactor = 0.12;
+
+scene.add(new THREE.HemisphereLight(0xffffff, 0xb8b4ac, 1.6));
+const key = new THREE.DirectionalLight(0xffffff, 1.6);
+key.position.set(250, 420, 520);
+key.castShadow = true;
+key.shadow.mapSize.set(2048, 2048);
+key.shadow.bias = -0.0004;
+key.shadow.normalBias = 0.6;
+Object.assign(key.shadow.camera, { left: -400, right: 400, top: 400, bottom: -400, near: 10, far: 2000 });
+scene.add(key);
+const fill = new THREE.DirectionalLight(0xffffff, 0.5);
+fill.position.set(-300, -350, 200);
+scene.add(fill);
+const desk = new THREE.Mesh(new THREE.PlaneGeometry(4000, 4000), new THREE.ShadowMaterial({ opacity: 0.12 }));
+desk.receiveShadow = true;
+scene.add(desk);
+const grid = new THREE.GridHelper(800, 80, 0xcfcac0, 0xe2ded6);
+grid.rotation.x = Math.PI / 2;
+grid.position.z = 0.02;
+scene.add(grid);
+
+const loader = new STLLoader();
+const root = new THREE.Group();
+scene.add(root);
+const state = { xray: 1, explode: 0, edges: true };
+const items = new Map();          // id -> item
+const saved = JSON.parse(sessionStorage.getItem("viewer") || "null");
+
+// ---- Parts -------------------------------------------------------------------
+function makeItem(meta) {
+  const mat = new THREE.MeshStandardMaterial({ color: meta.color, roughness: 0.62, metalness: 0.02, side: THREE.DoubleSide });
+  const mesh = new THREE.Mesh(new THREE.BufferGeometry(), mat);
+  mesh.castShadow = mesh.receiveShadow = true;
+  // dark lines on light parts, light lines on dark ones (black panels would hide dark edges)
+  const c = new THREE.Color(meta.color);
+  const dark = 0.2126 * c.r + 0.7152 * c.g + 0.0722 * c.b < 0.25;
+  const edges = new THREE.LineSegments(new THREE.BufferGeometry(),
+    new THREE.LineBasicMaterial({ color: dark ? 0xc9ced6 : 0x1f2328, transparent: true, opacity: 0.35 }));
+  edges.userData.base = dark ? 0.7 : 0.35;
+  const g = new THREE.Group();
+  g.add(mesh, edges);
+  root.add(g);
+  const it = { ...meta, version: null, group3: g, mesh, edges, visible: true, opacity: meta.opacity, size: [0, 0, 0] };
+  mesh.userData.item = it;
+  const s = saved?.parts?.[meta.id];
+  if (s) { it.visible = s.visible; it.opacity = s.opacity; }
+  items.set(meta.id, it);
+  return it;
+}
+
+function setGeometry(it, buffer) {
+  const geom = loader.parse(buffer);
+  geom.computeBoundingBox();
+  const sz = geom.boundingBox.getSize(new THREE.Vector3());
+  it.size = [sz.x, sz.y, sz.z];
+  it.mesh.geometry.dispose();
+  it.edges.geometry.dispose();
+  it.mesh.geometry = geom;
+  it.edges.geometry = new THREE.EdgesGeometry(geom, 28);
+}
+
+function applyMaterial(it) {
+  const o = it.opacity * (it.printed ? state.xray : 1);   // x-ray fades the printed shell, not the electronics
+  const m = it.mesh.material;
+  m.opacity = o;
+  m.transparent = o < 0.999;
+  m.depthWrite = !m.transparent;
+  it.mesh.renderOrder = m.transparent ? 2 : 0;
+  it.mesh.castShadow = !m.transparent;
+  it.edges.visible = state.edges;
+  it.edges.material.opacity = it.edges.userData.base * Math.max(o, 0.25);
+  it.group3.visible = it.visible && o > 0.001;
+}
+
+function applyExplode() {
+  for (const it of items.values()) {
+    const [x, y, z] = it.explode;
+    it.group3.position.set(x * state.explode, y * state.explode, z * state.explode);
+  }
+}
+
+function b64ToBuffer(b64) {
+  const bin = atob(b64);
+  const buf = new Uint8Array(bin.length);
+  for (let i = 0; i < bin.length; i++) buf[i] = bin.charCodeAt(i);
+  return buf.buffer;
+}
+
+async function loadParts(metas, only = null) {
+  let fresh = false;
+  for (const m of metas) if (!items.has(m.id)) { makeItem(m); fresh = true; }
+  for (const id of [...items.keys()]) if (!metas.some(m => m.id === id)) {   // part removed
+    root.remove(items.get(id).group3); items.delete(id); fresh = true;
+  }
+  await Promise.all(metas.map(async m => {
+    const it = items.get(m.id);
+    Object.assign(it, { label: m.label, group: m.group, printed: m.printed, explode: m.explode, error: m.error });
+    it.mesh.material.color.set(m.color);
+    if (EMBEDDED) return setGeometry(it, b64ToBuffer(m.stl));
+    if (!m.version || (only && !only.includes(m.id)) || it.version === m.version) return;
+    const r = await fetch(`/stl/${encodeURIComponent(m.id)}?v=${m.version}`);
+    if (r.ok) { setGeometry(it, await r.arrayBuffer()); it.version = m.version; }
+  }));
+  if (fresh) buildSidebar();
+  for (const it of items.values()) { applyMaterial(it); rows.get(it)?.row.classList.toggle("err", !!it.error); }
+  applyExplode();
+}
+
+// ---- Sidebar -----------------------------------------------------------------
+const rows = new Map();
+function buildSidebar() {
+  const groupsEl = $("groups");
+  groupsEl.innerHTML = "";
+  rows.clear();
+  const all = [...items.values()];
+  for (const groupName of [...new Set(all.map(p => p.group))]) {
+    const sec = document.createElement("section");
+    const head = document.createElement("div");
+    head.className = "group-head";
+    const gcb = Object.assign(document.createElement("input"), { type: "checkbox", checked: true });
+    const solo = Object.assign(document.createElement("button"), { textContent: "Solo", title: "Show only this group" });
+    const gAll = Object.assign(document.createElement("button"), { textContent: "All" });
+    const gNone = Object.assign(document.createElement("button"), { textContent: "None" });
+    const gName = Object.assign(document.createElement("span"), { textContent: groupName });
+    gName.addEventListener("click", () => { gcb.checked = !gcb.checked; gcb.dispatchEvent(new Event("change")); });
+    head.append(gcb, gName, Object.assign(document.createElement("span"), { className: "spacer" }), gAll, gNone, solo);
+    sec.append(head);
+    const members = all.filter(it => it.group === groupName);
+    for (const it of members) {
+      const row = document.createElement("div");
+      row.className = "part";
+      const cb = Object.assign(document.createElement("input"), { type: "checkbox", checked: it.visible });
+      const sw = Object.assign(document.createElement("span"), { className: "sw" });
+      sw.style.background = it.color;
+      const name = Object.assign(document.createElement("span"), { className: "name" + (it.printed ? "" : " stand-in"), textContent: it.label, title: it.id });
+      const op = Object.assign(document.createElement("input"), { type: "range", min: 0, max: 1, step: 0.01, value: it.opacity, title: "Opacity" });
+      cb.addEventListener("change", () => { setVisible(it, cb.checked); changed(); });
+      op.addEventListener("input", () => { it.opacity = +op.value; applyMaterial(it); changed(); });
+      // the whole row toggles, except the checkbox itself and the opacity slider
+      row.addEventListener("click", e => { if (e.target === cb || e.target === op) return; cb.checked = !cb.checked; cb.dispatchEvent(new Event("change")); });
+      row.append(cb, sw, name, op);
+      sec.append(row);
+      rows.set(it, { row, cb, op });
+    }
+    const syncGroup = () => {
+      const v = members.filter(m => m.visible).length;
+      gcb.checked = v === members.length;
+      gcb.indeterminate = v > 0 && v < members.length;
+    };
+    members.forEach(m => m.syncGroup = syncGroup);
+    syncGroup();
+    gcb.addEventListener("change", () => { members.forEach(m => setVisible(m, gcb.checked)); changed(); });
+    gAll.addEventListener("click", () => { members.forEach(m => setVisible(m, true)); changed(); });
+    gNone.addEventListener("click", () => { members.forEach(m => setVisible(m, false)); changed(); });
+    solo.addEventListener("click", () => { items.forEach(it => setVisible(it, it.group === groupName)); fitView(); changed(); });
+    groupsEl.append(sec);
+  }
+}
+
+function setVisible(it, v) {
+  it.visible = v;
+  const r = rows.get(it);
+  if (r) r.cb.checked = v;
+  applyMaterial(it);
+  it.syncGroup?.();
+}
+function setOpacity(it, o) {
+  it.opacity = o;
+  const r = rows.get(it);
+  if (r) r.op.value = o;
+  applyMaterial(it);
+}
+function setXray(v) { state.xray = v; $("xray").value = v; $("xrayv").textContent = Math.round(v * 100) + "%"; items.forEach(applyMaterial); }
+function setExplode(v) { state.explode = v; $("explode").value = v; $("explodev").textContent = Math.round(v); applyExplode(); }
+
+$("xray").addEventListener("input", e => { setXray(+e.target.value); changed(); });
+$("explode").addEventListener("input", e => { setExplode(+e.target.value); changed(); });
+$("edges").addEventListener("change", e => { state.edges = e.target.checked; items.forEach(applyMaterial); });
+$("grid").addEventListener("change", e => { grid.visible = e.target.checked; });
+$("only-printed").addEventListener("click", () => { items.forEach(it => setVisible(it, it.printed)); changed(); });
+$("only-standins").addEventListener("click", () => { items.forEach(it => setVisible(it, !it.printed)); changed(); });
+$("show-all").addEventListener("click", () => { items.forEach(it => setVisible(it, true)); changed(); });
+$("show-none").addEventListener("click", () => { items.forEach(it => setVisible(it, false)); changed(); });
+
+// ---- Camera ------------------------------------------------------------------
+const DIRS = {
+  front: [0, 1, 0.12], back: [0, -1, 0.12], left: [1, 0, 0.12], right: [-1, 0, 0.12],
+  top: [0, 0.001, 1], bottom: [0, 0.001, -1], iso: [-0.8, 1, 0.65], "iso-back": [0.8, -1, 0.65],
+  "iso-left": [0.8, 1, 0.65], "iso-right": [-0.8, -1, 0.65],
+};
+let lastDir = DIRS.iso;
+let tween = null;
+
+function boxOf(list) {
+  const box = new THREE.Box3();
+  for (const it of list) if (it.mesh.geometry.boundingBox) box.expandByObject(it.group3);
+  return box;
+}
+function visibleBox() {
+  const vis = [...items.values()].filter(it => it.group3.visible);
+  return boxOf(vis.length ? vis : [...items.values()]);
+}
+function cameraFor(box, dir, zoom = 1) {
+  const c = box.getCenter(new THREE.Vector3());
+  const r = Math.max(box.getSize(new THREE.Vector3()).length() / 2, 5);
+  const d = new THREE.Vector3(...dir).normalize();
+  const dist = r / Math.sin(THREE.MathUtils.degToRad(camera.fov / 2)) * 1.05 * zoom;
+  return { position: c.clone().addScaledVector(d, dist), target: c };
+}
+function moveCamera(to, ms = 700) {
+  if (ms <= 0 || document.hidden) { tween = null; camera.position.copy(to.position); controls.target.copy(to.target); controls.update(); return Promise.resolve(); }
+  return new Promise(res => {
+    tween = { p0: camera.position.clone(), t0: controls.target.clone(), p1: to.position, t1: to.target, start: performance.now(), ms, res };
+  });
+}
+function fitView(dir = lastDir, ms = 700) {
+  lastDir = dir;
+  return moveCamera(cameraFor(visibleBox(), dir), ms);
+}
+document.querySelectorAll("[data-view]").forEach(b => b.addEventListener("click", () => {
+  const v = b.dataset.view;
+  fitView(v === "fit" ? lastDir : DIRS[v]).then(changed);
+}));
+
+// ---- Remote view commands ------------------------------------------------------
+// Selectors: "all", "printed", "standins", a group ("compute", "monitor"),
+// a part id ("compute:rear"), a prefix with * ("monitor:*"), or a label.
+function resolve(sel) {
+  const list = Array.isArray(sel) ? sel : [sel];
+  const all = [...items.values()];
+  const out = new Set();
+  for (const s0 of list) {
+    const s = String(s0).toLowerCase();
+    for (const it of all) {
+      if (s === "all" || (s === "printed" && it.printed) || (s === "standins" && !it.printed)
+        || it.group.toLowerCase() === s || it.id.toLowerCase() === s || it.label.toLowerCase() === s
+        || (s.endsWith("*") && it.id.toLowerCase().startsWith(s.slice(0, -1)))) out.add(it);
+    }
+  }
+  return [...out];
+}
+
+let pulse = null;   // { items, until }
+function setHighlight(list, ms) {
+  if (pulse) pulse.items.forEach(it => it.mesh.material.emissive.setHex(0));
+  pulse = list.length ? { items: list, until: ms > 0 ? performance.now() + ms : Infinity } : null;
+}
+
+function showNote(text) {
+  const n = $("note");
+  if (!text) { n.style.display = "none"; return; }
+  n.querySelector(".text").innerHTML = String(text)
+    .replace(/&/g, "&amp;").replace(/</g, "&lt;")
+    .replace(/\*\*(.+?)\*\*/g, "<b>$1</b>").replace(/\n/g, "<br>");
+  n.style.display = "block";
+}
+$("note").querySelector(".x").addEventListener("click", () => showNote(""));
+
+async function applyView(cmd) {
+  if (cmd.showAll) items.forEach(it => setVisible(it, true));
+  if (cmd.show) { const keep = new Set(resolve(cmd.show)); items.forEach(it => setVisible(it, keep.has(it))); }
+  if (cmd.add) resolve(cmd.add).forEach(it => setVisible(it, true));
+  if (cmd.hide) resolve(cmd.hide).forEach(it => setVisible(it, false));
+  if (cmd.resetOpacity) items.forEach(it => setOpacity(it, 1));
+  if (cmd.opacity) for (const [sel, o] of Object.entries(cmd.opacity)) resolve(sel).forEach(it => setOpacity(it, o));
+  if (cmd.xray !== undefined) setXray(cmd.xray);
+  if (cmd.explode !== undefined) setExplode(cmd.explode);
+  if (cmd.edges !== undefined) { state.edges = !!cmd.edges; $("edges").checked = state.edges; items.forEach(applyMaterial); }
+  if (cmd.highlight !== undefined) setHighlight(resolve(cmd.highlight || []), cmd.highlightMs ?? 0);
+  if (cmd.note !== undefined) showNote(cmd.note);
+  const ms = cmd.duration ?? 800;
+  let move = null;
+  if (cmd.position && cmd.target) {
+    move = moveCamera({ position: new THREE.Vector3(...cmd.position), target: new THREE.Vector3(...cmd.target) }, ms);
+  } else if (cmd.preset || cmd.dir || cmd.focus || cmd.zoom) {
+    const dir = cmd.dir || DIRS[cmd.preset] || lastDir;
+    lastDir = dir;
+    const box = cmd.focus ? boxOf(resolve(cmd.focus)) : visibleBox();
+    move = moveCamera(cameraFor(box, dir, cmd.zoom ?? 1), ms);
+  }
+  if (move) await move;
+  changed();
+}
+
+// ---- Picking -------------------------------------------------------------------
+const ray = new THREE.Raycaster();
+const ptr = new THREE.Vector2();
+let hl = null;
+function pick(ev) {
+  const r = renderer.domElement.getBoundingClientRect();
+  ptr.set(((ev.clientX - r.left) / r.width) * 2 - 1, -((ev.clientY - r.top) / r.height) * 2 + 1);
+  ray.setFromCamera(ptr, camera);
+  const meshes = [...items.values()].filter(it => it.group3.visible && it.mesh.material.opacity > 0.15).map(it => it.mesh);
+  const hit = ray.intersectObjects(meshes, false)[0];
+  return hit ? hit.object.userData.item : null;
+}
+function hover(it) {
+  if (hl === it) return;
+  if (hl) { if (!pulse?.items.includes(hl)) hl.mesh.material.emissive.setHex(0); rows.get(hl)?.row.classList.remove("hl"); }
+  hl = it;
+  if (hl) { hl.mesh.material.emissive.setHex(0x1d3d7a); rows.get(hl)?.row.classList.add("hl"); }
+}
+renderer.domElement.addEventListener("pointermove", ev => {
+  const it = pick(ev);
+  hover(it);
+  if (it) {
+    const r = view.getBoundingClientRect();
+    tip.style.left = (ev.clientX - r.left) + "px";
+    tip.style.top = (ev.clientY - r.top) + "px";
+    const [x, y, z] = it.size.map(v => v.toFixed(1));
+    tip.textContent = `${it.group} · ${it.label}  (${x} × ${y} × ${z} mm)`;
+    tip.style.display = "block";
+  } else tip.style.display = "none";
+});
+renderer.domElement.addEventListener("pointerleave", () => { hover(null); tip.style.display = "none"; });
+renderer.domElement.addEventListener("click", ev => { const it = pick(ev); if (it) rows.get(it)?.row.scrollIntoView({ block: "nearest", behavior: "smooth" }); });
+renderer.domElement.addEventListener("dblclick", ev => { const it = pick(ev); if (it) { setVisible(it, false); changed(); } });
+
+// ---- State: remember across reloads, and tell the server what is on screen ----
+let changeTimer = null;
+function snapshotState() {
+  const parts = {};
+  items.forEach((it, id) => parts[id] = { visible: it.visible, opacity: it.opacity });
+  return {
+    camera: { position: camera.position.toArray().map(v => +v.toFixed(1)), target: controls.target.toArray().map(v => +v.toFixed(1)) },
+    xray: state.xray, explode: state.explode, parts,
+    visible: [...items.values()].filter(it => it.visible).map(it => it.id),
+    note: $("note").style.display === "block" ? $("note").querySelector(".text").textContent : "",
+    viewport: [view.clientWidth, view.clientHeight],
+  };
+}
+function changed() {
+  clearTimeout(changeTimer);
+  changeTimer = setTimeout(() => {
+    const s = snapshotState();
+    sessionStorage.setItem("viewer", JSON.stringify(s));
+    if (LIVE) fetch("/api/state", { method: "POST", body: JSON.stringify(s) }).catch(() => {});
+  }, 300);
+}
+controls.addEventListener("end", changed);
+
+// ---- Live link -----------------------------------------------------------------
+const statusEl = $("status");
+statusEl.addEventListener("click", () => statusEl.classList.toggle("open"));
+function showStatus(s) {
+  const colors = { ok: "var(--ok)", warning: "var(--warn)", error: "var(--bad)", building: "var(--accent)" };
+  statusEl.querySelector(".dot").style.background = colors[s.state] || "var(--muted)";
+  const t = new Date(s.time * 1000).toLocaleTimeString();
+  const what = s.state === "building" ? `building ${s.log}…`
+    : s.state === "starting" ? "starting…"
+    : `${s.state === "ok" ? "up to date" : s.state === "warning" ? "built with warnings" : "build failed"} · ${t}`
+      + (s.updated?.length ? ` · ${s.updated.length} part${s.updated.length > 1 ? "s" : ""} changed in ${s.seconds}s` : "");
+  statusEl.querySelector(".text").textContent = what;
+  const hits = Object.entries(s.checks || {}).flatMap(([f, h]) => h.map(n => `${f}: ${n}`));
+  const ck = statusEl.querySelector(".checks");
+  ck.textContent = Object.keys(s.checks || {}).length ? (hits.length ? `· ⚠ collisions: ${hits.join(", ")}` : "· no collisions") : "";
+  ck.style.color = hits.length ? "var(--bad)" : "var(--muted)";
+  statusEl.querySelector("pre").textContent = s.log && s.state !== "building" ? s.log : "";
+  if (s.state === "error") statusEl.classList.add("open");
+}
+
+async function snapshot(req) {
+  if (req.view) await applyView(req.view);
+  await new Promise(r => setTimeout(r, 120));
+  controls.update();
+  renderer.render(scene, camera);
+  const png = renderer.domElement.toDataURL("image/png");
+  fetch("/api/snapshot-data", { method: "POST", body: JSON.stringify({ id: req.id, png }) });
+}
+
+function connect() {
+  const es = new EventSource("/events");
+  es.addEventListener("status", e => showStatus(JSON.parse(e.data)));
+  es.addEventListener("parts", e => { const d = JSON.parse(e.data); loadParts(d.parts, d.updated); });
+  es.addEventListener("view", e => applyView(JSON.parse(e.data)));
+  es.addEventListener("snapshot", e => snapshot(JSON.parse(e.data)));
+  es.addEventListener("reload", () => { sessionStorage.setItem("viewer", JSON.stringify(snapshotState())); location.reload(); });
+  es.onerror = () => { statusEl.querySelector(".dot").style.background = "var(--muted)"; statusEl.querySelector(".text").textContent = "server offline, retrying…"; };
+}
+
+// ---- Start -----------------------------------------------------------------------
+function resize() {
+  const w = view.clientWidth, h = view.clientHeight;
+  renderer.setSize(w, h);
+  camera.aspect = w / h;
+  camera.updateProjectionMatrix();
+}
+window.addEventListener("resize", resize);
+resize();
+
+renderer.setAnimationLoop(now => {
+  if (tween) {
+    const k = Math.min((now - tween.start) / tween.ms, 1);
+    const e = k < 0.5 ? 2 * k * k : 1 - Math.pow(-2 * k + 2, 2) / 2;
+    camera.position.lerpVectors(tween.p0, tween.p1, e);
+    controls.target.lerpVectors(tween.t0, tween.t1, e);
+    if (k >= 1) { const r = tween.res; tween = null; r(); }
+  }
+  if (pulse) {
+    if (now > pulse.until) setHighlight([], 0);
+    else { const v = 0.5 + 0.5 * Math.sin(now / 180); pulse.items.forEach(it => it.mesh.material.emissive.setRGB(0.9 * v, 0.45 * v, 0)); }
+  }
+  controls.update();
+  renderer.render(scene, camera);
+});
+
+if (LIVE) {
+  statusEl.style.display = "block";
+  await loadParts(await (await fetch("/api/parts")).json());
+  connect();
+} else {
+  statusEl.style.display = "none";
+  await loadParts(EMBEDDED);
+}
+if (saved) {
+  setXray(saved.xray ?? 1);
+  setExplode(saved.explode ?? 0);
+  moveCamera({ position: new THREE.Vector3(...saved.camera.position), target: new THREE.Vector3(...saved.camera.target) }, 0);
+  showNote(saved.note);
+} else fitView(DIRS.iso, 0);
+window.__viewer = { items, camera, controls, state };
+window.__viewerReady = true;
+</script>
+</body>
+</html>
