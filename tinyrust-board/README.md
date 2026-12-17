@@ -114,5 +114,5 @@ with cc and lowered IR programs, in a few seconds.
 
 `TINYRUST_SRC=DIR` points the scripts at another tinyrust tree; the default
 is the `tinyrust/` submodule. The board binary is then that tree's
-`build.sh --board` (this crate, built against it), and `pack-board.sh`
+`build.sh --rp2350-linux` (this crate, built against it), and `pack-board.sh`
 stops unless it carries the host `tinyrust`'s build ID.
