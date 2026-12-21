@@ -18,6 +18,8 @@ jobs:
         run: python3 tools/test-extras-zip.py
       - name: Apply both core patches and run cartridge-free tests
         run: extras/consoles/build-gcc.sh out/consoles --test
+      - name: Run the Mac 68000 and Glass tests without Apple media
+        run: extras/mac/build-gcc.sh out/mac --test
       - name: Rebuild and play the bundled Coral Rush demo
         run: |
           sudo apt-get update

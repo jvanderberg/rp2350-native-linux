@@ -129,6 +129,9 @@ cat >> "$R/NOTICE.txt" <<EOF
    for terms, including the Snes9x noncommercial restriction. The only
    cartridge supplied is Coral Rush, an original MIT-licensed racing demo
    with source in extras/consoles/coral-rush/.
+   extras/mac includes the Glass frontend, umac and Musashi sources and
+   patch. See extras/mac/README.md for credits and the GPLv2 license.
+   Supply your own Macintosh ROM and system disk.
 EOF
 if command -v sha256sum >/dev/null; then sum="sha256sum"; else sum="shasum -a 256"; fi
 (cd $R && $sum -- *.uf2 *.zip NOTICE.txt > SHA256SUMS)

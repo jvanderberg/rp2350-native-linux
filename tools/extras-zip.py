@@ -6,13 +6,14 @@ import re
 import sys
 import zipfile
 
-# These upstream inputs are checked by Buildroot and consoles/build-gcc.sh.
+# These upstream inputs are checked by Buildroot and the emulator build scripts.
 SOURCES = {
+    'mac/source/umac.tar.gz', 'mac/source/musashi.tar.gz',
     'consoles/source/nes.tar.gz', 'consoles/source/snes.tar.gz',
     'zip/source/zip/zip30.tar.gz', 'zip/source/unzip/unzip_6.0.orig.tar.gz',
 }
 PRIVATE = re.compile(
-    r'(^|/)roms/|\.(nes|sfc|smc|rom|swc|fig|unf|unif|fds|srm|sav|wad|wl1|bin)(\.|$)'
+    r'(^|/)roms/|\.(nes|sfc|smc|rom|swc|fig|unf|unif|fds|srm|sav|wad|wl1|bin|dsk|img|image|dc42|hfv)(\.|$)'
     r'|\.(zip|7z|rar|tar|tgz|gz|xz|bz2|zst)$', re.I)
 EMPTY_BANK = b'GLASS-HIROM-BANKS-v1'.ljust(0x100000, b'\0')
 # Only the original demo built from consoles/coral-rush may ship as a cartridge.
