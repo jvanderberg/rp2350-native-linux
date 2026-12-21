@@ -68,6 +68,14 @@ static void peripherals(void)
     assert(inquiry() == 0x6f && inquiry() == 1 && inquiry() == 0x81);
     assert(inquiry() == 0xef && inquiry() == 0x7b);
 
+    /* Fill the queue with Command down and 127 A edges. The final
+     * A up and the Command up on VT release must both reach the Mac. */
+    key(KEY_LEFTCTRL, 1);
+    for (int i = 0; i < 64; i++) {
+        key(KEY_A, 1);
+        key(KEY_A, 0);
+    }
+
     /* Feed a left click through the board's 16-byte evdev layout. */
     int events[2];
     assert(!pipe(events));
@@ -86,6 +94,13 @@ static void peripherals(void)
     assert(!screen.active && (via_read(0) & 8));
     assert(sound < 0 && fcntl(fd_sound, F_GETFD) == -1 && errno == EBADF);
     close(events[0]);
+    assert(inquiry() == 0x6f);
+    for (int i = 0; i < 63; i++)
+        assert(inquiry() == 1 && inquiry() == 0x81);
+    assert(inquiry() == 1);
+    int up1 = inquiry(), up2 = inquiry();
+    assert((up1 == 0x81 && up2 == 0xef) || (up1 == 0xef && up2 == 0x81));
+    assert(inquiry() == 0x7b);
 
     /* A temporary disk through the guest's .Sony driver hooks. */
     char path[] = "floppy-XXXXXX";
@@ -214,6 +229,12 @@ static void video(int depth)
     assert(glass_canvas(&g)[depth] == 0xff);
     uint8_t *pixels = glass_fb_(&g, 1);
     assert(!g.back && glass_rd_(&g, GLASS_SHOW_AT_OFF_) == g.bytes);
+    if (depth == 1) {
+        assert(replay_page_matches(glass_fb_(&g, 0), g.back));
+        pixels[PAGE_BYTES - 1] ^= 1;
+        assert(!replay_page_matches(glass_fb_(&g, 0), g.back));
+        pixels[PAGE_BYTES - 1] ^= 1;
+    }
     for (int y = 0; y < 480; ++y)
         for (int x = 0; x < 640; ++x) {
             int black = ((x - y) & 15) < 8;
@@ -225,6 +246,11 @@ static void video(int depth)
     present(&g);
     assert(g.back && glass_rd_(&g, GLASS_SHOW_AT_OFF_) == 0);
     assert(!memcmp(pixels, glass_fb_(&g, 0), g.bytes));
+    if (depth == 1) {
+        pixels[0] ^= 1; /* corrupt only the unused page */
+        assert(replay_page_matches(glass_fb_(&g, 0), g.back));
+        pixels[0] ^= 1;
+    }
     video_writes(&g, depth);
     glass_away_(&g);
     memset(glass_fb_(&g, 0), 0, 2 * g.bytes);
@@ -553,6 +579,26 @@ static void timers(void)
     assert(via_read(13 << 9) == 0xa0);
     via_write(13 << 9, 0x20);
     via_write(14 << 9, 0x20);
+    /* A continuous Timer 1 period is latch + 2, even at maximum. */
+    for (unsigned latch = 0xfffe; latch <= 0xffff; ++latch) {
+        via_init(NULL);
+        via_write(11 << 9, 0x40);
+        via_write(4 << 9, latch & 255);
+        via_write(5 << 9, latch >> 8);
+        unsigned first = (latch + 1) * 10;
+        unsigned next = first + (latch + 2) * 10;
+        via_tick(first);
+        assert(via_read(13 << 9) == 0x40);
+        via_write(13 << 9, 0x40);
+        assert(via_deadline == next);
+        via_tick(first + 10);
+        assert(!via_read(13 << 9));
+        via_tick(next - 10);
+        assert(!via_read(13 << 9));
+        via_tick(next);
+        assert(via_read(13 << 9) == 0x40);
+    }
+    via_init(NULL);
     puts("mac: Time Manager countdown, interrupt, acknowledgement and reload passed");
 }
 

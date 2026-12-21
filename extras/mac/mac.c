@@ -505,6 +505,13 @@ static int run(void)
     return done < 0;
 }
 
+/* back is the next destination. The last completed page is the other
+ * one, even if a frame with no dirty bands skipped the copy. */
+static int replay_page_matches(const uint8_t *pages, unsigned back)
+{
+    return !memcmp(pages + (back ^ 1) * PAGE_BYTES, ram + umac_get_fb_offset(), PAGE_BYTES);
+}
+
 /* Replay a fixed System 6 Finder session. Drive guest clocks from the
  * 1 ms CPU quanta so different hosts run the same interrupt stream. */
 static int benchmark(volatile uint32_t *area, uint8_t *pages)
@@ -567,6 +574,13 @@ static int benchmark(volatile uint32_t *area, uint8_t *pages)
             mark_samples(steps[i].checkpoint);
 #endif
             unsigned elapsed = now_us() - start, image = 0;
+            /* Each checkpoint falls on a vertical blank. Check the actual
+             * output outside the timed interval, before hashing guest RAM. */
+            if (pages && (area[GLASS_OWNER_OFF_ / 4] != 1 ||
+                          !replay_page_matches(pages, back))) {
+                fprintf(stderr, "mac: video verification failed at %s\n", steps[i].checkpoint);
+                return 1;
+            }
             const uint8_t *fb = ram + umac_get_fb_offset();
             for (int k = 0; k < DISP_WIDTH * DISP_HEIGHT / 8; ++k)
                 image = image * 31 + fb[k];

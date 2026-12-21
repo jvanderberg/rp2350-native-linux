@@ -95,7 +95,10 @@ Glass programs closed until the replay finishes.
 
 The replay saves the unused display memory, draws into two offscreen
 pages and restores the memory on return. It leaves the text console
-visible. Add `reset` and `boot` to measure time to the Finder checkpoint
+visible. At each checkpoint it compares the last rendered page with the
+Mac bitmap outside the timed interval and fails on a mismatch. The
+`screen` checksum still covers guest RAM in both benchmark modes.
+Add `reset` and `boot` to measure time to the Finder checkpoint
 at 15 seconds of guest time. This is a fixed workload. It does not detect
 when Finder first accepts input. The `video` time is included in the total.
 

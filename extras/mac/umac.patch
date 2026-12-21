@@ -69,28 +69,53 @@
 @@ -183 +222 @@
 -        uint8_t v = via_quadbits;
 +        uint8_t v = via_quadbits | rtc_bit;
-@@ -228 +267,3 @@
+@@ -228 +267,18 @@
 -static int kbd_pending_evt = -1;
 +/* An evdev read can deliver both edges before the next inquiry. */
 +static uint8_t kbd_events[128];
 +static unsigned kbd_in, kbd_out;
-@@ -240 +281 @@
++/* Track the state at the tail of the FIFO separately from the physical
++ * keys. A burst can coalesce taps, but must never strand a modifier. */
++static uint8_t kbd_queued[128], kbd_wanted[128];
++static int kbd_resync;
++
++static void kbd_refill(void)
++{
++        for (unsigned i = 0; i < sizeof kbd_wanted; ++i) {
++                if (kbd_wanted[i] != kbd_queued[i]) {
++                        umac_kbd_event(i, kbd_wanted[i]);
++                        return;
++                }
++        }
++        kbd_resync = 0;
++}
+@@ -240 +296 @@
 -                if (kbd_pending_evt == -1) {
 +                if (kbd_in == kbd_out) {
-@@ -243,2 +284 @@
+@@ -243,2 +299,3 @@
 -                        via_sr_rx(kbd_pending_evt);
 -                        kbd_pending_evt = -1;
 +                        via_sr_rx(kbd_events[kbd_out++ % sizeof kbd_events]);
-@@ -270,6 +310,2 @@
++                        if (kbd_resync)
++                                kbd_refill();
+@@ -270,6 +327,10 @@
 -        if (kbd_pending_evt >= 0) {
 -                MDBG("KBD: Received event %02x with event %02x pending!\n",
 -                     scancode, kbd_pending_evt);
 -                /* FIXME: Add a queue */
 -        }
 -        kbd_pending_evt = scancode | (down ? 0 : 0x80);
-+        if (kbd_in - kbd_out < sizeof kbd_events)
-+                kbd_events[kbd_in++ % sizeof kbd_events] = scancode | (down ? 0 : 0x80);
-@@ -340,20 +376,6 @@
++        scancode &= 0x7f;
++        kbd_wanted[scancode] = !!down;
++        if (kbd_queued[scancode] == kbd_wanted[scancode])
++                return;
++        if (kbd_in - kbd_out == sizeof kbd_events) {
++                kbd_resync = 1;
++                return;
++        }
++        kbd_events[kbd_in++ % sizeof kbd_events] = scancode | (down ? 0 : 0x80);
++        kbd_queued[scancode] = !!down;
+@@ -340,20 +401,6 @@
 -static unsigned int  FAST_FUNC(cpu_read_instr_normal)(unsigned int address)
 -{
 -        /* Can check for 0x400000 (ROM) and otherwise RAM */
@@ -117,7 +142,7 @@
 +static const uint8_t *rom_pages[ROM_SIZE / CODE_PAGE];
 +static const uint8_t *data_read[CPU_BANKS];
 +static uint8_t *data_write[CPU_BANKS];
-@@ -362,8 +384,2 @@
+@@ -362,8 +409,2 @@
 -unsigned int    FAST_FUNC(cpu_read_byte)(unsigned int address)
 -{
 -        /* Most likely a RAM access, followed by a ROM access, then I/O */
@@ -128,13 +153,13 @@
 -
 +static __attribute__((cold,noinline)) unsigned int    cpu_read_byte_slow(unsigned int address)
 +{
-@@ -371 +387,2 @@
+@@ -371 +412,2 @@
 -        if (IS_VIA(address))
 +        if (IS_VIA(address)) {
 +                via_tick(cpu_cycles + m68k_cycles_run());
-@@ -372,0 +390 @@
+@@ -372,0 +415 @@
 +        }
-@@ -384,7 +402,18 @@
+@@ -384,7 +427,18 @@
 -unsigned int    FAST_FUNC(cpu_read_word)(unsigned int address)
 -{
 -        if (IS_RAM(address))
@@ -160,7 +185,7 @@
 +                        value = (value << 8) | cpu_read_byte(address + i);
 +                return value;
 +        }
-@@ -398,7 +427,18 @@
+@@ -398,7 +452,18 @@
 -unsigned int    FAST_FUNC(cpu_read_long)(unsigned int address)
 -{
 -        if (IS_RAM(address))
@@ -186,7 +211,7 @@
 +                        value = (value << 8) | cpu_read_byte(address + i);
 +                return value;
 +        }
-@@ -411,0 +452,10 @@
+@@ -411,0 +477,10 @@
 +unsigned int    FAST_FUNC(cpu_read_long)(unsigned int address)
 +{
 +        const uint8_t *bank = data_read[cpu_bank(address)];
@@ -197,21 +222,21 @@
 +        return cpu_read_long_slow(address);
 +}
 +
-@@ -415,4 +465,2 @@
+@@ -415,4 +490,2 @@
 -        if (IS_RAM(address))
 -                return RAM_RD16(CLAMP_RAM_ADDR(address));
 -        if (IS_ROM(address))
 -                return ROM_RD16(address & (ROM_SIZE - 1));
 +        if (IS_RAM(address) || IS_ROM(address))
 +                return cpu_read_word(address);
-@@ -426,4 +474,2 @@
+@@ -426,4 +499,2 @@
 -        if (IS_RAM(address))
 -                return RAM_RD32(CLAMP_RAM_ADDR(address));
 -        if (IS_ROM(address))
 -                return ROM_RD32(address & (ROM_SIZE - 1));
 +        if (IS_RAM(address) || IS_ROM(address))
 +                return cpu_read_long(address);
-@@ -435,0 +482,11 @@
+@@ -435,0 +507,11 @@
 +uint32_t umac_dirty;
 +
 +static __attribute__((noinline)) void mark_video(unsigned address, unsigned width)
@@ -223,7 +248,7 @@
 +        }
 +}
 +
-@@ -437,7 +494,2 @@
+@@ -437,7 +519,2 @@
 -void    FAST_FUNC(cpu_write_byte)(unsigned int address, unsigned int value)
 -{
 -        if (IS_RAM(address)) {
@@ -233,9 +258,9 @@
 -
 +static __attribute__((cold,noinline)) void    cpu_write_byte_slow(unsigned int address, unsigned int value)
 +{
-@@ -445,0 +498 @@
+@@ -445,0 +523 @@
 +                via_tick(cpu_cycles + m68k_cycles_run());
-@@ -467,0 +521,23 @@
+@@ -467,0 +546,23 @@
 +void    FAST_FUNC(cpu_write_byte)(unsigned int address, unsigned int value)
 +{
 +        uint8_t *bank = data_write[cpu_bank(address)];
@@ -259,7 +284,7 @@
 +        printf("Ignoring write %04x to address %08x\n", value&0xffff, address);
 +}
 +
-@@ -470,5 +546,19 @@
+@@ -470,5 +571,19 @@
 -        if (IS_RAM(address)) {
 -                RAM_WR16(CLAMP_RAM_ADDR(address), value);
 -                return;
@@ -284,7 +309,7 @@
 +                return;
 +        }
 +        printf("Ignoring write %08x to address %08x\n", value, address);
-@@ -479,14 +569,44 @@
+@@ -479,14 +594,44 @@
 -        if (IS_RAM(address)) {
 -                RAM_WR32(CLAMP_RAM_ADDR(address), value);
 -                return;
@@ -343,19 +368,19 @@
 +                }
 +                data_write[i] = IS_RAM(addr) ? bank : NULL;
 +                data_read[i] = IS_ROM(addr) ? _rom_base : data_write[i];
-@@ -568,0 +689,2 @@
+@@ -568,0 +714,2 @@
 +        overlay = 1;
 +        umac_cache_code(NULL);
-@@ -687,0 +810 @@
+@@ -687,0 +835 @@
 +        update_overlay_layout();
-@@ -694,5 +817 @@
+@@ -694,5 +842 @@
 -#ifdef SIM
 -        exit(1);
 -#else
 -        umac_reset();
 -#endif
 +        sim_done = 1;
-@@ -703,0 +823,11 @@
+@@ -703,0 +848,11 @@
 +static __attribute__((noinline,optimize("O3"))) void mac_execute_ms(int budget)
 +{
 +        for (int left = budget; left > 0 && !sim_done; ) {
@@ -367,17 +392,17 @@
 +        }
 +}
 +
-@@ -706 +836,2 @@
+@@ -706 +861,2 @@
 -        setjmp(main_loop_jb);
 +        if (setjmp(main_loop_jb))
 +                return -1;
-@@ -709 +840,4 @@
+@@ -709 +865,4 @@
 -        m68k_execute(us*8);
 +        /* Musashi checks pending interrupts on entry. System 6 primes
 +         * Timer 2 for as few as 27 VIA ticks during sound startup.
 +         * Check twice in that interval without speeding up input. */
 +        mac_execute_ms(us * 8);
-@@ -713 +846,0 @@
+@@ -713 +871,0 @@
 -        via_tick(global_time_us);
 --- a/include/cpu_cb.h
 +++ b/include/cpu_cb.h
@@ -702,10 +727,13 @@
 +void    via_tick(uint32_t cpu_cycles);
 --- a/src/via.c
 +++ b/src/via.c
-@@ -86,0 +87,15 @@
+@@ -86,0 +87,18 @@
 +#define VIA_IRQ_T1 0x40
 +#define VIA_IRQ_T2 0x20
-+static uint16_t t1, t2;
++/* A continuous 0xffff latch needs 65,536 ticks after the reload tick.
++ * Register reads still expose only the low 16 bits. */
++static uint32_t t1;
++static uint16_t t2;
 +static int t1_armed, t2_armed;
 +static uint32_t last_cycles;
 +static int t1_load = -1;
@@ -718,11 +746,11 @@
 +        return load;
 +}
 +
-@@ -91,0 +107,3 @@
+@@ -91,0 +110,3 @@
 +        t1_load = -1;
 +        t1 = t2 = t1_armed = t2_armed = last_cycles = 0;
 +        irq_enable = irq_active = irq_status = 0;
-@@ -182,0 +201,14 @@
+@@ -182,0 +204,14 @@
 +/* Advance on the same slice as before, but only do the timer math
 + * when an underflow is possible or a register is being accessed. */
 +uint32_t via_deadline;
@@ -737,7 +765,7 @@
 +        via_deadline = last_cycles + 10 * (ticks + 1);
 +}
 +
-@@ -199,0 +232,17 @@
+@@ -199,0 +235,17 @@
 +                break;
 +        case VIA_T1CL:
 +                via_regs[VIA_T1LL] = data;
@@ -755,9 +783,9 @@
 +                t2 = (data << 8) | via_regs[VIA_T2CL];
 +                irq_active &= ~VIA_IRQ_T2;
 +                t2_armed = 1;
-@@ -232,0 +282 @@
+@@ -232,0 +285 @@
 +        via_schedule();
-@@ -273,0 +324,14 @@
+@@ -273,0 +327,14 @@
 +        case VIA_T1CL:
 +                irq_active &= ~VIA_IRQ_T1;
 +                data = t1;
@@ -772,7 +800,7 @@
 +        case VIA_T2CH:
 +                data = t2 >> 8;
 +                break;
-@@ -293,5 +357,30 @@
+@@ -293,5 +360,30 @@
 -/* Time param in us */
 -void    via_tick(uint64_t time)
 -{
