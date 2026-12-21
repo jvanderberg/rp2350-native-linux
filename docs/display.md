@@ -1,7 +1,7 @@
 # HDMI display, USB keyboards, mice and gamepads
 
 > **Partly tested.** The display has run on a board with a DVI Sock, seen
-> through a USB HDMI capture card: every mode below, the VT's colours,
+> through a USB HDMI capture card: every HDMI timing below, the VT's colours,
 > cursor and fonts; glassterm's 256 colours in 1280x720 at 30 Hz. A USB
 > keyboard has driven `mc` on the board, and a USB mouse (clicks, wheel,
 > plugged in after boot) `mc` and `less`, and a generic USB gamepad
@@ -223,7 +223,17 @@ graphics mode (KDSETMODE), the console driver leaves the area alone and
 the program writes it, through `/dev/glass` (mmap): that is how
 glassterm draws, and the board's X server (`xserver/`).
 
-**The framebuffer** (`boot/glass/src/fb.rs`): 640x480 or 320x200 pixels
+**The framebuffer** (`boot/glass/src/fb.rs`) supports packed monochrome at
+640x480 (`FEATURE_DEPTH1`, bit 5). With `GLASS_640x480x1` in
+[`glass.h`](../extras/lib/glass.h), each row is 80 bytes, bit 7 on the left.
+The first two RGB565 palette entries give the colours for zero and one.
+Two 38,400-byte pages fit for flipping. The [Mac emulator](../extras/mac/README.md)
+uses this format with white for zero and black for one. On older Glass v4
+stubs with page flipping it expands each bit to a pair in `GLASS_640x480x2`.
+System 6 has booted on hardware with native one-bit output. This format
+uses the same HDMI timings and shared memory layout as the colour formats.
+
+The other formats are 640x480 or 320x200 pixels
 of 4 bits (16 colours) or 2 (4), from a palette of 16 RGB565 colours, at
 0x100 in the area (over the text), shown 640 wide in the middle of the mode (320x200
 doubled to 640x400, black above and below). 320x200 and 320x240 (`FEATURE_TALL8`)

@@ -1,0 +1,854 @@
+--- a/src/main.c
++++ b/src/main.c
+@@ -43 +43 @@
+-#include "machw.h"
++#include "umac.h"
+@@ -54 +54 @@
+-#define FAST_FUNC(x)    x
++#define FAST_FUNC(x)    __attribute__((hot)) x
+@@ -73,0 +74 @@
++static uint32_t cpu_cycles;
+@@ -80 +81 @@
+-#define UMAC_EXECLOOP_QUANTUM   5000
++#define UMAC_EXECLOOP_QUANTUM   1000
+@@ -117 +118 @@
+-	char buff[500];
++	char buff[500] = {0};
+@@ -145 +146 @@
+-        static uint8_t oldval = 0x10;
++        int was_overlay = overlay;
+@@ -153 +154 @@
+-        if ((oldval ^ val) & 0x10) {
++        if (was_overlay != overlay) {
+@@ -157,2 +158,40 @@
+-
+-        oldval = val;
++}
++
++/* The Sound control panel stores its alert ID in extended parameter RAM.
++ * PB2 selects the serial interface, PB1 clocks it, PB0 carries data.
++ * Keep the settings in memory for this session. */
++static uint8_t pram[256], rtc_bit;
++
++static void rtc_write(uint8_t pins)
++{
++        static uint8_t last = 7, command, data, address, bits;
++        static int protected = 1;
++        int falling = (last & 2) && !(pins & 2);
++        last = pins;
++        if (pins & 4) {
++                bits = rtc_bit = 0;
++                return;
++        }
++        if (!falling || bits == 24)
++                return;
++
++        data = (data << 1) | (pins & 1);
++        if (++bits == 8) {
++                command = data;
++                address = (command >> 2) & 31;
++        }
++        int extended = (command & 0x78) == 0x38;
++        if (extended && bits == 16)
++                address = ((command & 7) << 5) | ((data >> 2) & 31);
++        int pos = bits - (extended ? 16 : 8);
++        if (pos < 1 || pos > 8)
++                return;
++        if (!extended && address == 13) {
++                if (!(command & 128) && pos == 8)
++                        protected = data & 128;
++        } else if (extended || (address >= 8 && address != 12)) {
++                if (command & 128)
++                        rtc_bit = (pram[address] >> (8 - pos)) & 1;
++                else if (!protected && pos == 8)
++                        pram[address] = data;
++        }
+@@ -169 +208 @@
+-        (void)val;
++        rtc_write(val);
+@@ -183 +222 @@
+-        uint8_t v = via_quadbits;
++        uint8_t v = via_quadbits | rtc_bit;
+@@ -228 +267,3 @@
+-static int kbd_pending_evt = -1;
++/* An evdev read can deliver both edges before the next inquiry. */
++static uint8_t kbd_events[128];
++static unsigned kbd_in, kbd_out;
+@@ -240 +281 @@
+-                if (kbd_pending_evt == -1) {
++                if (kbd_in == kbd_out) {
+@@ -243,2 +284 @@
+-                        via_sr_rx(kbd_pending_evt);
+-                        kbd_pending_evt = -1;
++                        via_sr_rx(kbd_events[kbd_out++ % sizeof kbd_events]);
+@@ -270,6 +310,2 @@
+-        if (kbd_pending_evt >= 0) {
+-                MDBG("KBD: Received event %02x with event %02x pending!\n",
+-                     scancode, kbd_pending_evt);
+-                /* FIXME: Add a queue */
+-        }
+-        kbd_pending_evt = scancode | (down ? 0 : 0x80);
++        if (kbd_in - kbd_out < sizeof kbd_events)
++                kbd_events[kbd_in++ % sizeof kbd_events] = scancode | (down ? 0 : 0x80);
+@@ -340,20 +376,6 @@
+-static unsigned int  FAST_FUNC(cpu_read_instr_normal)(unsigned int address)
+-{
+-        /* Can check for 0x400000 (ROM) and otherwise RAM */
+-        if ((address & 0xf00000) != ROM_ADDR)
+-                return RAM_RD_ALIGNED_BE16(CLAMP_RAM_ADDR(address));
+-        else
+-                return ROM_RD_ALIGNED_BE16(address & (ROM_SIZE - 1));
+-}
+-
+-static unsigned int  FAST_FUNC(cpu_read_instr_overlay)(unsigned int address)
+-{
+-        /* Need to check for both 0=ROM, 0x400000=ROM, and RAM at 0x600000...
+-         */
+-        if (IS_ROM(address))
+-                return ROM_RD_ALIGNED_BE16(address & (ROM_SIZE - 1));
+-        else /* RAM */
+-                return RAM_RD_ALIGNED_BE16(CLAMP_RAM_ADDR(address));
+-}
+-
+-unsigned int (*cpu_read_instr)(unsigned int address) = cpu_read_instr_overlay;
++_Static_assert(RAM_SIZE % ROM_SIZE == 0, "whole banks required");
++/* Each entry spans one 128 KiB ROM-sized bank of the 24-bit bus. */
++const uint8_t *cpu_code[CODE_PAGES];
++static const uint8_t *rom_pages[ROM_SIZE / CODE_PAGE];
++static const uint8_t *data_read[CPU_BANKS];
++static uint8_t *data_write[CPU_BANKS];
+@@ -362,8 +384,2 @@
+-unsigned int    FAST_FUNC(cpu_read_byte)(unsigned int address)
+-{
+-        /* Most likely a RAM access, followed by a ROM access, then I/O */
+-        if (IS_RAM(address))
+-                return RAM_RD8(CLAMP_RAM_ADDR(address));
+-        if (IS_ROM(address))
+-                return ROM_RD8(address & (ROM_SIZE - 1));
+-
++static __attribute__((cold,noinline)) unsigned int    cpu_read_byte_slow(unsigned int address)
++{
+@@ -371 +387,2 @@
+-        if (IS_VIA(address))
++        if (IS_VIA(address)) {
++                via_tick(cpu_cycles + m68k_cycles_run());
+@@ -372,0 +390 @@
++        }
+@@ -384,7 +402,18 @@
+-unsigned int    FAST_FUNC(cpu_read_word)(unsigned int address)
+-{
+-        if (IS_RAM(address))
+-                return RAM_RD16(CLAMP_RAM_ADDR(address));
+-        if (IS_ROM(address))
+-                return ROM_RD16(address & (ROM_SIZE - 1));
+-
++unsigned int    FAST_FUNC(cpu_read_byte)(unsigned int address)
++{
++        const uint8_t *bank = data_read[cpu_bank(address)];
++        unsigned pos = address & (ROM_SIZE - 1);
++        if (bank) {
++                return READ_BYTE(bank, pos);
++        }
++        return cpu_read_byte_slow(address);
++}
++
++static __attribute__((cold,noinline)) unsigned int    cpu_read_word_slow(unsigned int address)
++{
++        if (data_read[cpu_bank(address)]) {
++                unsigned value = 0;
++                for (unsigned i = 0; i < 2; ++i)
++                        value = (value << 8) | cpu_read_byte(address + i);
++                return value;
++        }
+@@ -398,7 +427,18 @@
+-unsigned int    FAST_FUNC(cpu_read_long)(unsigned int address)
+-{
+-        if (IS_RAM(address))
+-                return RAM_RD32(CLAMP_RAM_ADDR(address));
+-        if (IS_ROM(address))
+-                return ROM_RD32(address & (ROM_SIZE - 1));
+-
++unsigned int    FAST_FUNC(cpu_read_word)(unsigned int address)
++{
++        const uint8_t *bank = data_read[cpu_bank(address)];
++        unsigned pos = address & (ROM_SIZE - 1);
++        if (bank && pos <= ROM_SIZE - 2) {
++                return READ_WORD(bank, pos);
++        }
++        return cpu_read_word_slow(address);
++}
++
++static __attribute__((cold,noinline)) unsigned int    cpu_read_long_slow(unsigned int address)
++{
++        if (data_read[cpu_bank(address)]) {
++                unsigned value = 0;
++                for (unsigned i = 0; i < 4; ++i)
++                        value = (value << 8) | cpu_read_byte(address + i);
++                return value;
++        }
+@@ -411,0 +452,10 @@
++unsigned int    FAST_FUNC(cpu_read_long)(unsigned int address)
++{
++        const uint8_t *bank = data_read[cpu_bank(address)];
++        unsigned pos = address & (ROM_SIZE - 1);
++        if (bank && pos <= ROM_SIZE - 4) {
++                return READ_LONG(bank, pos);
++        }
++        return cpu_read_long_slow(address);
++}
++
+@@ -415,4 +465,2 @@
+-        if (IS_RAM(address))
+-                return RAM_RD16(CLAMP_RAM_ADDR(address));
+-        if (IS_ROM(address))
+-                return ROM_RD16(address & (ROM_SIZE - 1));
++        if (IS_RAM(address) || IS_ROM(address))
++                return cpu_read_word(address);
+@@ -426,4 +474,2 @@
+-        if (IS_RAM(address))
+-                return RAM_RD32(CLAMP_RAM_ADDR(address));
+-        if (IS_ROM(address))
+-                return ROM_RD32(address & (ROM_SIZE - 1));
++        if (IS_RAM(address) || IS_ROM(address))
++                return cpu_read_long(address);
+@@ -435,0 +482,11 @@
++uint32_t umac_dirty;
++
++static __attribute__((noinline)) void mark_video(unsigned address, unsigned width)
++{
++        unsigned pos = CLAMP_RAM_ADDR(address) + FB_BAND - umac_get_fb_offset();
++        if (__builtin_expect(pos < (FB_BANDS + 1) * FB_BAND, 0)) {
++                umac_dirty |= 1u << (pos / FB_BAND);
++                umac_dirty |= 1u << ((pos + width - 1) / FB_BAND);
++        }
++}
++
+@@ -437,7 +494,2 @@
+-void    FAST_FUNC(cpu_write_byte)(unsigned int address, unsigned int value)
+-{
+-        if (IS_RAM(address)) {
+-                RAM_WR8(CLAMP_RAM_ADDR(address), value);
+-                return;
+-        }
+-
++static __attribute__((cold,noinline)) void    cpu_write_byte_slow(unsigned int address, unsigned int value)
++{
+@@ -445,0 +498 @@
++                via_tick(cpu_cycles + m68k_cycles_run());
+@@ -467,0 +521,23 @@
++void    FAST_FUNC(cpu_write_byte)(unsigned int address, unsigned int value)
++{
++        uint8_t *bank = data_write[cpu_bank(address)];
++        unsigned pos = address & (ROM_SIZE - 1);
++        if (bank) {
++                WRITE_BYTE(bank, pos, value);
++                if (__builtin_expect(CLAMP_RAM_ADDR(address) >= RAM_SIZE - 65536, 0))
++                        mark_video(address, 1);
++                return;
++        }
++        cpu_write_byte_slow(address, value);
++}
++
++static __attribute__((cold,noinline)) void    cpu_write_word_slow(unsigned int address, unsigned int value)
++{
++        if (data_write[cpu_bank(address)]) {
++                for (unsigned i = 0; i < 2; ++i)
++                        cpu_write_byte(address + i, (value >> (8 * (1 - i))) & 255);
++                return;
++        }
++        printf("Ignoring write %04x to address %08x\n", value&0xffff, address);
++}
++
+@@ -470,5 +546,19 @@
+-        if (IS_RAM(address)) {
+-                RAM_WR16(CLAMP_RAM_ADDR(address), value);
+-                return;
+-        }
+-        printf("Ignoring write %04x to address %08x\n", value&0xffff, address);
++        uint8_t *bank = data_write[cpu_bank(address)];
++        unsigned pos = address & (ROM_SIZE - 1);
++        if (bank && pos <= ROM_SIZE - 2) {
++                WRITE_WORD(bank, pos, value);
++                if (__builtin_expect(CLAMP_RAM_ADDR(address) >= RAM_SIZE - 65536, 0))
++                        mark_video(address, 2);
++                return;
++        }
++        cpu_write_word_slow(address, value);
++}
++
++static __attribute__((cold,noinline)) void    cpu_write_long_slow(unsigned int address, unsigned int value)
++{
++        if (data_write[cpu_bank(address)]) {
++                for (unsigned i = 0; i < 4; ++i)
++                        cpu_write_byte(address + i, (value >> (8 * (3 - i))) & 255);
++                return;
++        }
++        printf("Ignoring write %08x to address %08x\n", value, address);
+@@ -479,14 +569,44 @@
+-        if (IS_RAM(address)) {
+-                RAM_WR32(CLAMP_RAM_ADDR(address), value);
+-                return;
+-        }
+-        printf("Ignoring write %08x to address %08x\n", value, address);
+-}
+-
+-/* Update function pointers for memory accessors based on overlay state/memory map layout */
+-static void     update_overlay_layout(void)
+-{
+-        if (overlay) {
+-                cpu_read_instr = cpu_read_instr_overlay;
+-        } else {
+-                cpu_read_instr = cpu_read_instr_normal;
++        uint8_t *bank = data_write[cpu_bank(address)];
++        unsigned pos = address & (ROM_SIZE - 1);
++        if (bank && pos <= ROM_SIZE - 4) {
++                WRITE_LONG(bank, pos, value);
++                if (__builtin_expect(CLAMP_RAM_ADDR(address) >= RAM_SIZE - 65536, 0))
++                        mark_video(address, 4);
++                return;
++        }
++        cpu_write_long_slow(address, value);
++}
++
++/* Five read-only pages cover the most frequently executed Plus code.
++ * The rest of ROM and all data accesses stay in their original banks.
++ * Rebuild on console acquisition because another VT can use the SRAM. */
++void umac_cache_code(uint8_t *cache)
++{
++        static const unsigned hot[] = { 0, 5, 8, 9, 10 };
++        _Static_assert(sizeof hot / sizeof hot[0] * CODE_PAGE == ROM_CACHE_BYTES,
++                       "ROM scratch size");
++        for (unsigned i = 0; i < ROM_SIZE / CODE_PAGE; ++i)
++                rom_pages[i] = _rom_base + i * CODE_PAGE;
++        if (cache) {
++                for (unsigned i = 0; i < sizeof hot / sizeof hot[0]; ++i) {
++                        __builtin_memcpy(cache, rom_pages[hot[i]], CODE_PAGE);
++                        rom_pages[hot[i]] = cache;
++                        cache += CODE_PAGE;
++                }
++        }
++        update_overlay_layout();
++}
++
++/* The overlay changes rarely. Resolve ROM mirrors and RAM aliases here
++ * so fetching an opcode needs no callback or device decoding. */
++static void update_overlay_layout(void)
++{
++        for (unsigned i = 0; i < CPU_BANKS; ++i) {
++                unsigned addr = i * ROM_SIZE;
++                uint8_t *bank = _ram_base + (addr % RAM_SIZE);
++                for (unsigned j = 0; j < ROM_SIZE / CODE_PAGE; ++j) {
++                        unsigned page = addr / CODE_PAGE + j;
++                        cpu_code[page] = IS_ROM(addr) ? rom_pages[j] : bank + j * CODE_PAGE;
++                }
++                data_write[i] = IS_RAM(addr) ? bank : NULL;
++                data_read[i] = IS_ROM(addr) ? _rom_base : data_write[i];
+@@ -568,0 +689,2 @@
++        overlay = 1;
++        umac_cache_code(NULL);
+@@ -687,0 +810 @@
++        update_overlay_layout();
+@@ -694,5 +817 @@
+-#ifdef SIM
+-        exit(1);
+-#else
+-        umac_reset();
+-#endif
++        sim_done = 1;
+@@ -703,0 +823,11 @@
++static __attribute__((noinline,optimize("O3"))) void mac_execute_ms(int budget)
++{
++        for (int left = budget; left > 0 && !sim_done; ) {
++                int elapsed = m68k_execute(left > 128 ? 128 : left);
++                cpu_cycles += elapsed;
++                left -= elapsed;
++                if (left <= 0 || (int32_t)(cpu_cycles - via_deadline) >= 0)
++                        via_tick(cpu_cycles);
++        }
++}
++
+@@ -706 +836,2 @@
+-        setjmp(main_loop_jb);
++        if (setjmp(main_loop_jb))
++                return -1;
+@@ -709 +840,4 @@
+-        m68k_execute(us*8);
++        /* Musashi checks pending interrupts on entry. System 6 primes
++         * Timer 2 for as few as 27 VIA ticks during sound startup.
++         * Check twice in that interval without speeding up input. */
++        mac_execute_ms(us * 8);
+@@ -713 +846,0 @@
+-        via_tick(global_time_us);
+--- a/include/cpu_cb.h
++++ b/include/cpu_cb.h
+@@ -45 +45,10 @@
+-extern unsigned int (*cpu_read_instr)(unsigned int address);
++/* One bank per ROM mirror on the 68000's 24-bit bus. */
++#define CPU_BANKS (0x1000000u / ROM_SIZE)
++static inline unsigned cpu_bank(unsigned addr)
++{
++        return (addr & 0xffffffu) / ROM_SIZE;
++}
++/* Split only the instruction fetch map into 8 KiB pages. */
++#define CODE_PAGE 8192u
++#define CODE_PAGES (0x1000000u / CODE_PAGE)
++extern const uint8_t *cpu_code[CODE_PAGES];
+@@ -51 +60 @@
+-        return cpu_read_instr(address);
++        return READ_WORD_AL(cpu_code[ADR24(address) / CODE_PAGE], address & (CODE_PAGE - 2));
+--- a/include/machw.h
++++ b/include/machw.h
+@@ -83 +83 @@
+-#define CLAMP_RAM_ADDR(x) ((x) >= RAM_SIZE ? (x) % RAM_SIZE : (x))
++#define CLAMP_RAM_ADDR(x) ((x) % RAM_SIZE)
+@@ -93,9 +93,11 @@
+-/* Unaligned/BE read/write macros from Mushashi: */
+-#define READ_BYTE(BASE, ADDR)           (BASE)[ADDR]
+-#define READ_WORD(BASE, ADDR)           (((BASE)[ADDR]<<8) |            \
+-                                         (BASE)[(ADDR)+1])
+-#define READ_LONG(BASE, ADDR)           (((BASE)[ADDR]<<24) |           \
+-                                         ((BASE)[(ADDR)+1]<<16) |       \
+-                                         ((BASE)[(ADDR)+2]<<8) |        \
+-                                         (BASE)[(ADDR)+3])
+-#define READ_WORD_AL(BASE, ADDR)         (__builtin_bswap16(*(uint16_t *)&(BASE)[(ADDR)]))
++/* The Plus is big endian and the ARM host is little endian.
++ * memcpy avoids alignment and aliasing assumptions. */
++#if __BYTE_ORDER__ != __ORDER_LITTLE_ENDIAN__
++#error "Glass Mac requires a little-endian host"
++#endif
++static inline uint16_t mac_be16(const uint8_t *ptr)
++{
++        uint16_t v;
++        __builtin_memcpy(&v, ptr, sizeof v);
++        return __builtin_bswap16(v);
++}
+@@ -103,13 +105,20 @@
+-#define WRITE_BYTE(BASE, ADDR, VAL)     do { \
+-                (BASE)[ADDR] = (VAL)&0xff;   \
+-        } while(0)
+-#define WRITE_WORD(BASE, ADDR, VAL)     do {                            \
+-                (BASE)[ADDR] = ((VAL)>>8) & 0xff;                       \
+-                (BASE)[(ADDR)+1] = (VAL)&0xff;                          \
+-        } while(0)
+-#define WRITE_LONG(BASE, ADDR, VAL)     do {                            \
+-                (BASE)[ADDR] = ((VAL)>>24) & 0xff;                      \
+-                (BASE)[(ADDR)+1] = ((VAL)>>16)&0xff;                    \
+-                (BASE)[(ADDR)+2] = ((VAL)>>8)&0xff;                     \
+-                (BASE)[(ADDR)+3] = (VAL)&0xff;                          \
+-        } while(0)
++static inline uint32_t mac_be32(const uint8_t *ptr)
++{
++        uint32_t v;
++        __builtin_memcpy(&v, ptr, sizeof v);
++        return __builtin_bswap32(v);
++}
++
++#define READ_BYTE(BASE, ADDR) ((BASE)[ADDR])
++#define READ_WORD(BASE, ADDR) mac_be16((BASE) + (ADDR))
++#define READ_WORD_AL(BASE, ADDR) READ_WORD(BASE, ADDR)
++#define READ_LONG(BASE, ADDR) mac_be32((BASE) + (ADDR))
++#define WRITE_BYTE(BASE, ADDR, VAL) ((BASE)[ADDR] = (uint8_t)(VAL))
++#define WRITE_WORD(BASE, ADDR, VAL) do { \
++        uint16_t be16 = __builtin_bswap16(VAL); \
++        __builtin_memcpy((BASE) + (ADDR), &be16, sizeof be16); \
++} while (0)
++#define WRITE_LONG(BASE, ADDR, VAL) do { \
++        uint32_t be32 = __builtin_bswap32(VAL); \
++        __builtin_memcpy((BASE) + (ADDR), &be32, sizeof be32); \
++} while (0)
+--- a/external/Musashi/m68kcpu.c
++++ b/external/Musashi/m68kcpu.c
+@@ -62 +62 @@
+-void (**instruction_jump_table)(void) = (void (**)(void))m68ki_static_instruction_jump_table;
++#define instruction_jump_table m68ki_static_instruction_jump_table
+@@ -979 +979,4 @@
+-int M68K_FAST_FUNC(m68k_execute)(int num_cycles)
++#include "mac_ops.h"
++
++/* Keep the dispatcher optimized separately from the device loop. */
++inline int __attribute__((optimize("O3"), always_inline)) M68K_FAST_FUNC(m68k_execute)(int num_cycles)
+@@ -1028 +1031 @@
+-			instruction_jump_table[REG_IR]();
++			mac_op(REG_IR);
+--- a/external/Musashi/m68kcpu.h
++++ b/external/Musashi/m68kcpu.h
+@@ -282 +282 @@
+-#define ADDRESS_68K(A) ((A)&CPU_ADDRESS_MASK)
++#define ADDRESS_68K(A) ((A) & 0xffffffu)
+@@ -944,0 +945,9 @@
++	/* Keep the 68000 condition codes in Thumb load/store range of the registers. */
++	uint x_flag;       /* Extend */
++	uint n_flag;       /* Negative */
++	uint not_z_flag;   /* Zero, inverted for speedups */
++	uint v_flag;       /* Overflow */
++	uint c_flag;       /* Carry */
++	uint int_mask;     /* I0-I2 */
++	uint int_level;    /* State of interrupt pins IPL0-IPL2 -- ASG: changed from ints_pending */
++	uint stopped;      /* Stopped state */
+@@ -963,8 +971,0 @@
+-	uint x_flag;       /* Extend */
+-	uint n_flag;       /* Negative */
+-	uint not_z_flag;   /* Zero, inverted for speedups */
+-	uint v_flag;       /* Overflow */
+-	uint c_flag;       /* Carry */
+-	uint int_mask;     /* I0-I2 */
+-	uint int_level;    /* State of interrupt pins IPL0-IPL2 -- ASG: changed from ints_pending */
+-	uint stopped;      /* Stopped state */
+@@ -1085 +1086,2 @@
+-	return m68k_read_immediate_16(ADDRESS_68K(REG_PC-2));
++	/* Like the opcode, an extension word is an aligned program fetch. */
++	return m68k_read_instr_16(ADDRESS_68K(REG_PC-2));
+--- a/include/m68kconf.h
++++ b/include/m68kconf.h
+@@ -241 +241,3 @@
+-#ifdef PICO
++#ifndef PICO
++#define M68K_FAST_FUNC(x) __attribute__((hot)) x
++#else
+--- a/external/Musashi/m68k_in.c
++++ b/external/Musashi/m68k_in.c
+@@ -931,0 +932,13 @@
++	if (REG_IR == 0xa801 || REG_IR == 0xa805 || REG_IR == 0xa807 || REG_IR == 0xa9f4)
++	{
++		extern unsigned mac_sound_trap(unsigned op, unsigned sp);
++		unsigned channel = mac_sound_trap(REG_IR, REG_SP);
++		if (channel)
++		{
++			m68ki_push_16(0);       /* OSErr result */
++			m68ki_push_32(channel);
++			m68ki_push_16(0x0100);  /* quietNow */
++			m68ki_jump(0x400050);   /* dispose, then resume ExitToShell */
++			return;
++		}
++	}
+@@ -4420,0 +4434,12 @@
++		/* DBRA Dn,* has no memory or flag side effects. Batch only
++		 * taken iterations inside this CPU slice. Leave the final
++		 * fall-through (and its different cost) to the usual path. */
++		if (offset == 0xfffe && GET_CYCLES() > 0)
++		{
++			unsigned cost = CYC_INSTRUCTION(REG_IR) + CYC_DBCC_F_NOEXP;
++			unsigned extra = (GET_CYCLES() - 1) / cost;
++			if (extra > res)
++				extra = res;
++			*r_dst -= extra;
++			USE_CYCLES(extra * cost);
++		}
+@@ -7085,2 +7110 @@
+-	for(; i < 16; i++)
+-		if(register_list & (1 << i))
++	for(; register_list; register_list &= register_list - 1)
+@@ -7087,0 +7112 @@
++			i = __builtin_ctz(register_list);
+@@ -7105,2 +7130 @@
+-	for(; i < 16; i++)
+-		if(register_list & (1 << i))
++	for(; register_list; register_list &= register_list - 1)
+@@ -7107,0 +7132 @@
++			i = __builtin_ctz(register_list);
+@@ -7124,2 +7149 @@
+-	for(; i < 16; i++)
+-		if(register_list & (1 << i))
++	for(; register_list; register_list &= register_list - 1)
+@@ -7126,0 +7151 @@
++			i = __builtin_ctz(register_list);
+@@ -7128,2 +7153,6 @@
+-			m68ki_write_16(ea+2, REG_DA[15-i] & 0xFFFF );
+-			m68ki_write_16(ea, (REG_DA[15-i] >> 16) & 0xFFFF );
++			if (IS_RAM(ea) && (ea & (ROM_SIZE - 1)) <= ROM_SIZE - 4)
++				m68ki_write_32(ea, REG_DA[15-i]);
++			else {
++				m68ki_write_16(ea+2, REG_DA[15-i] & 0xffff);
++				m68ki_write_16(ea, REG_DA[15-i] >> 16);
++			}
+@@ -7145,2 +7174 @@
+-	for(; i < 16; i++)
+-		if(register_list & (1 << i))
++	for(; register_list; register_list &= register_list - 1)
+@@ -7147,0 +7176 @@
++			i = __builtin_ctz(register_list);
+@@ -7164,2 +7193 @@
+-	for(; i < 16; i++)
+-		if(register_list & (1 << i))
++	for(; register_list; register_list &= register_list - 1)
+@@ -7166,0 +7195 @@
++			i = __builtin_ctz(register_list);
+@@ -7184,2 +7213 @@
+-	for(; i < 16; i++)
+-		if(register_list & (1 << i))
++	for(; register_list; register_list &= register_list - 1)
+@@ -7186,0 +7215 @@
++			i = __builtin_ctz(register_list);
+@@ -7203,2 +7232 @@
+-	for(; i < 16; i++)
+-		if(register_list & (1 << i))
++	for(; register_list; register_list &= register_list - 1)
+@@ -7205,0 +7234 @@
++			i = __builtin_ctz(register_list);
+@@ -7222,2 +7251 @@
+-	for(; i < 16; i++)
+-		if(register_list & (1 << i))
++	for(; register_list; register_list &= register_list - 1)
+@@ -7224,0 +7253 @@
++			i = __builtin_ctz(register_list);
+@@ -7241,2 +7270 @@
+-	for(; i < 16; i++)
+-		if(register_list & (1 << i))
++	for(; register_list; register_list &= register_list - 1)
+@@ -7243,0 +7272 @@
++			i = __builtin_ctz(register_list);
+@@ -7261,2 +7290 @@
+-	for(; i < 16; i++)
+-		if(register_list & (1 << i))
++	for(; register_list; register_list &= register_list - 1)
+@@ -7263,0 +7292 @@
++			i = __builtin_ctz(register_list);
+@@ -7280,2 +7309 @@
+-	for(; i < 16; i++)
+-		if(register_list & (1 << i))
++	for(; register_list; register_list &= register_list - 1)
+@@ -7282,0 +7311 @@
++			i = __builtin_ctz(register_list);
+@@ -7299,2 +7328 @@
+-	for(; i < 16; i++)
+-		if(register_list & (1 << i))
++	for(; register_list; register_list &= register_list - 1)
+@@ -7301,0 +7330 @@
++			i = __builtin_ctz(register_list);
+--- a/src/disc.c
++++ b/src/disc.c
+@@ -15 +15 @@
+-#include "disc.h"
++#include "umac.h"
+@@ -83,3 +83,11 @@
+-#define WriteMacInt32(addr, val)        RAM_WR32(addr, val)
+-#define WriteMacInt16(addr, val)        RAM_WR16(addr, val)
+-#define WriteMacInt8(addr, val)         RAM_WR8(addr, val)
++/* The driver can transfer data directly to guest RAM. */
++static void disc_store(uint32_t addr, size_t bytes)
++{
++        if (addr < umac_get_fb_offset() + FB_BANDS * FB_BAND &&
++            addr + bytes > umac_get_fb_offset())
++                umac_dirty = FB_ALL;
++}
++
++#define WriteMacInt32(a,v) do { disc_store(a,4); RAM_WR32(a,v); } while (0)
++#define WriteMacInt16(a,v) do { disc_store(a,2); RAM_WR16(a,v); } while (0)
++#define WriteMacInt8(a,v)  do { disc_store(a,1); RAM_WR8(a,v); } while (0)
+@@ -193 +201,3 @@
+-        uint32_t e = ReadMacInt32(0x308 + qHead);
++        uint32_t e = ADR24(ReadMacInt32(0x308 + qHead));
++        /* Bound the walk even if a damaged queue links back to itself. */
++        unsigned left = 256;
+@@ -194,0 +205,2 @@
++                if (!left-- || e < dsQLink || e > RAM_SIZE - (dsQDrive - dsQLink + 2))
++                        return -1;
+@@ -198 +210 @@
+-                e = ReadMacInt32(e + qLink);
++                e = ADR24(ReadMacInt32(e + qLink));
+@@ -205 +217,2 @@
+-        while (!is_drive_number_free(num))
++        int available;
++        while (!(available = is_drive_number_free(num)))
+@@ -207 +220 @@
+-        return num;
++        return available < 0 ? -1 : num;
+@@ -218,0 +232,4 @@
++        /* These driver hooks address guest RAM directly, outside the CPU bus. */
++        if (dce > RAM_SIZE - dCtlPosition - 4 || status > RAM_SIZE - SIZEOF_DrvSts)
++                return set_dsk_err(paramErr);
++
+@@ -234 +251,4 @@
+-        info->num = FindFreeDriveNumber(1); // ? 1 for internal, 2 for external
++        int number = FindFreeDriveNumber(1);
++        if (number < 0)
++                return set_dsk_err(paramErr);
++        info->num = number;
+@@ -276,0 +297,2 @@
++        if (pb > RAM_SIZE - ioActCount - 4 || dce > RAM_SIZE - dCtlPosition - 4)
++                return set_dsk_err(paramErr);
+@@ -289 +311 @@
+-	void *buffer = Mac2HostAddr(ReadMacInt32(pb + ioBuffer)); // FIXME
++	uint32_t addr = ADR24(ReadMacInt32(pb + ioBuffer));
+@@ -296 +318,2 @@
+-        if ((position + length) > info->size) {
++        if (position > info->size || length > info->size - position ||
++            addr > RAM_SIZE || length > RAM_SIZE - addr) {
+@@ -301 +324,2 @@
+-	size_t actual = 0;
++	void *buffer = Mac2HostAddr(addr);
++	size_t actual = length;
+@@ -302,0 +327 @@
++                disc_store(addr, length);
+@@ -359,0 +385,2 @@
++        if (pb > RAM_SIZE - csParam - 4)
++                return set_dsk_err(paramErr);
+@@ -474,0 +502,2 @@
++        if (pb > RAM_SIZE - csParam - 22)
++                return set_dsk_err(paramErr);
+@@ -487 +516,3 @@
+-				uint32_t adr = ReadMacInt32(pb + csParam + 2);
++				uint32_t adr = ADR24(ReadMacInt32(pb + csParam + 2));
++                                if (adr > RAM_SIZE - 8)
++                                        return set_dsk_err(paramErr);
+@@ -503,0 +535 @@
++                        disc_store(pb + csParam, 22);
+--- a/include/via.h
++++ b/include/via.h
+@@ -43 +43,3 @@
+-void    via_tick(uint64_t time);
++int     via_take_t1_load(void);
++extern uint32_t via_deadline;
++void    via_tick(uint32_t cpu_cycles);
+--- a/src/via.c
++++ b/src/via.c
+@@ -86,0 +87,15 @@
++#define VIA_IRQ_T1 0x40
++#define VIA_IRQ_T2 0x20
++static uint16_t t1, t2;
++static int t1_armed, t2_armed;
++static uint32_t last_cycles;
++static int t1_load = -1;
++
++/* Only a write to the counter high byte restarts the speaker waveform. */
++int via_take_t1_load(void)
++{
++        int load = t1_load;
++        t1_load = -1;
++        return load;
++}
++
+@@ -91,0 +107,3 @@
++        t1_load = -1;
++        t1 = t2 = t1_armed = t2_armed = last_cycles = 0;
++        irq_enable = irq_active = irq_status = 0;
+@@ -182,0 +201,14 @@
++/* Advance on the same slice as before, but only do the timer math
++ * when an underflow is possible or a register is being accessed. */
++uint32_t via_deadline;
++
++static void via_schedule(void)
++{
++        uint32_t ticks = 65536;
++        if (t1_armed && t1 < ticks)
++                ticks = t1;
++        if (t2_armed && !(via_regs[VIA_ACR] & 0x20) && t2 < ticks)
++                ticks = t2;
++        via_deadline = last_cycles + 10 * (ticks + 1);
++}
++
+@@ -199,0 +232,17 @@
++                break;
++        case VIA_T1CL:
++                via_regs[VIA_T1LL] = data;
++                break;
++        case VIA_T1CH:
++                via_regs[VIA_T1LH] = data;
++                t1 = t1_load = (data << 8) | via_regs[VIA_T1LL];
++                irq_active &= ~VIA_IRQ_T1;
++                t1_armed = 1;
++                break;
++        case VIA_T1LH:
++                irq_active &= ~VIA_IRQ_T1;
++                break;
++        case VIA_T2CH:
++                t2 = (data << 8) | via_regs[VIA_T2CL];
++                irq_active &= ~VIA_IRQ_T2;
++                t2_armed = 1;
+@@ -232,0 +282 @@
++        via_schedule();
+@@ -273,0 +324,14 @@
++        case VIA_T1CL:
++                irq_active &= ~VIA_IRQ_T1;
++                data = t1;
++                break;
++        case VIA_T1CH:
++                data = t1 >> 8;
++                break;
++        case VIA_T2CL:
++                irq_active &= ~VIA_IRQ_T2;
++                data = t2;
++                break;
++        case VIA_T2CH:
++                data = t2 >> 8;
++                break;
+@@ -293,5 +357,30 @@
+-/* Time param in us */
+-void    via_tick(uint64_t time)
+-{
+-        (void)time;
+-        // FIXME: support actual timers.....!
++/* The VIA counts once per ten CPU cycles. Synchronize at each register
++ * access (System 6 compares both counters during calibration) and at the
++ * end of a slice, even if the guest hasn't touched the VIA. */
++void via_tick(uint32_t cpu_cycles)
++{
++        uint32_t ticks = (cpu_cycles - last_cycles) / 10;
++        last_cycles += ticks * 10;
++        if (t1_armed && ticks > t1) {
++                irq_active |= VIA_IRQ_T1;
++                if (via_regs[VIA_ACR] & 0x40) {
++                        uint32_t period = 2 + via_regs[VIA_T1LL] + (via_regs[VIA_T1LH] << 8);
++                        t1 = period - 1 - (ticks - t1 - 1) % period;
++                } else {
++                        t1_armed = 0;
++                        t1 -= ticks;
++                }
++        } else {
++                t1 -= ticks;
++        }
++        /* Timer 2 drives the Time Manager. It interrupts once per load
++         * and keeps counting after underflow. PB6 pulse mode is separate. */
++        if (!(via_regs[VIA_ACR] & 0x20)) {
++                if (t2_armed && ticks > t2) {
++                        irq_active |= VIA_IRQ_T2;
++                        t2_armed = 0;
++                }
++                t2 -= ticks;
++        }
++        via_schedule();
++        via_assess_irq();
+--- a/src/rom.c
++++ b/src/rom.c
+@@ -96,0 +97,29 @@
++
++        /* System 6 removes the ROM disk driver's first Time Manager
++         * task when installing its own timer queue. Give the replacement
++         * .Sony driver a separate, inactive task so this works even when
++         * no other timers are installed. Run before the drive allocation,
++         * while Open has saved A0/A1, and restore its 30-byte size in D0. */
++        static const uint8_t timer_task[] = {
++                0x70,0x0e,           /* moveq #14,d0 */
++                0xa7,0x1e,           /* NewPtrSysClear */
++                0xb0,0xfc,0,0,       /* cmpa.w #0,a0 */
++                0x67,0x02,           /* beq.s skip */
++                0xa0,0x58,           /* InsTime */
++                0x70,0x1e,           /* skip: moveq #30,d0 */
++                0x4e,0x75            /* rts */
++        };
++        ROM_WR16(ROM_PLUSv3_SONYDRV + 28, 0x6100); /* bsr.w timer_task */
++        ROM_WR16(ROM_PLUSv3_SONYDRV + 30, (sizeof(sony_driver) - 30));
++        memcpy(rom_base + ROM_PLUSv3_SONYDRV + sizeof(sony_driver), timer_task, sizeof(timer_task));
++
++        /* Mirrored ROM makes the Plus ROM identify a 512Ke. Advertise
++         * extended parameter RAM without enabling the absent SCSI bus. */
++        ROM_WR16(0x3f0, M68K_INST_NOP);
++        ROM_WR16(0x3f4, 0x0040);
++
++        /* The display patch below skips the ROM test at 0x42. Use the
++         * free bytes 0x50..0x55 to release a leaked sampled channel. */
++        ROM_WR16(0x50, 0xa801); /* SndDisposeChannel */
++        ROM_WR16(0x52, 0x544f); /* addq.w #2,sp (discard OSErr) */
++        ROM_WR16(0x54, 0xa9f4); /* ExitToShell */
+--- a/include/umac.h
++++ b/include/umac.h
+@@ -55,0 +56,9 @@
++/* One bit per 16 scan lines. Bits 0 and 31 are guards so stores
++ * straddling either end of the bitmap need no special handling. */
++enum { FB_BAND = 16 * DISP_WIDTH / 8, FB_BANDS = DISP_HEIGHT / 16 };
++_Static_assert(FB_BANDS == 30 && DISP_HEIGHT == 480, "one bitmap word");
++#define FB_ALL 0x7ffffffeu
++extern uint32_t umac_dirty;
++enum { ROM_CACHE_BYTES = 5 * 8192 };
++void umac_cache_code(uint8_t *cache);
++
