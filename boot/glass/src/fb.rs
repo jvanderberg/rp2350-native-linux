@@ -2,8 +2,8 @@
 //! screen (an X server) says so (`area::OWNER_FB`), in place of text.
 //!
 //! - **Formats.** 640x480 or 320x200 pixels, of 4 bits (16 colours) or 2
-//!   (4), from a palette of 16 RGB565 colours (`area::PALETTE_OFF`; 2-bit
-//!   pixels use its first four); or 320x200 or 320x240 of 8 bits, from a
+//!   (4), or 640x480 of 1 bit (2), using the first 1 << depth RGB565
+//!   colours at `area::PALETTE_OFF`; or 320x200 or 320x240 of 8 bits from a
 //!   palette of 256 (`area::PALETTE8`). Rows are `Format::stride` bytes, from
 //!   `area::FB`; a byte's leftmost pixel is in its top bits.
 //! - **On the screen.** 640 pixels wide, in the middle of the mode's
@@ -49,7 +49,7 @@ pub const BLACK_WORDS: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub struct Format {
-    /// Bits a pixel: 2, 4 or 8 (8 only at 320 wide).
+    /// Bits a pixel: 1 (640 wide only), 2, 4 or 8 (320 wide only).
     pub depth: u8,
     /// 320x200 (or 320x240, `tall`), doubled; else 640x480.
     pub small: bool,
@@ -67,7 +67,7 @@ impl Format {
         if w & !0x3ff != 0
             || !matches!(
                 (depth, small, tall),
-                (2 | 4, _, false) | (8, true, false) | (8, true, true)
+                (1, false, false) | (2 | 4, _, false) | (8, true, _)
             )
         {
             return None;
@@ -114,8 +114,8 @@ impl Format {
         // can't reach a panic)
         match (self.depth, self.small) {
             (8, _) | (4, false) => 1,
-            (4, true) | (_, false) => 2,
-            (_, true) => 4,
+            (4, true) | (2, false) => 2,
+            _ => 4,
         }
     }
     /// Where its palette is in the area: `PALETTE_OFF`'s 16 colours, or
@@ -291,6 +291,7 @@ pub unsafe fn lut(f: Format, pal: impl Fn(usize) -> u32, out: *mut u32) {
     // shifts, not divisions: core 1's handler can't reach a panic
     let (d, s) = (
         match f.depth {
+            1 => 1,
             2 => 2,
             4 => 4,
             _ => 8,
@@ -464,7 +465,7 @@ mod tests {
     use std::vec;
     use std::vec::Vec;
 
-    const FORMATS: [Format; 6] = [
+    const FORMATS: [Format; 7] = [
         Format {
             depth: 4,
             small: false,
@@ -495,6 +496,11 @@ mod tests {
             small: true,
             tall: true,
         },
+        Format {
+            depth: 1,
+            small: false,
+            tall: false,
+        },
     ];
 
     #[test]
@@ -505,6 +511,11 @@ mod tests {
             assert_eq!(f.stride() * f.words_per_byte(), PIXEL_WORDS);
             assert_eq!(f.shown_height() % BLOCK_LINES, 0);
             assert!(f.words_per_byte() * 256 <= area::LUT_WORDS);
+        }
+        assert_eq!(Format::from_word(1).map(|f| f.bytes()), Some(38_400));
+        // Doubling 1-bit pixels would need eight words per byte, twice the LUT.
+        for word in [0x101, 0x201, 0x301] {
+            assert_eq!(Format::from_word(word), None);
         }
         assert_eq!(Format::from_word(0), None);
         assert_eq!(Format::from_word(8), None);

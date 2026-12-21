@@ -29,6 +29,7 @@ an idle process to SD and restore it to a different spot in RAM.
   manager, an X terminal, a web server, a small X11 web browser (`xweb`),
   `zip` and `unzip`, Wolfenstein 3D, Doom, [NES and SNES emulators](extras/consoles/README.md)
   with the [Coral Rush racing demo](extras/consoles/coral-rush/README.md),
+  a [monochrome Macintosh emulator](extras/mac/README.md),
   and MMBasic, the PicoMite's BASIC, with graphics
   on the HDMI display or in an X window.
   [Extras catalogue](extras/README.md)

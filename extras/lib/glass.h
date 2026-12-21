@@ -11,7 +11,12 @@
  * core 1 shows the other, and glass_present() flips them. It needs a core 1
  * that knows 8-bit pixels (RP_GLASS_FEATURE_DEPTH8).
  *
- * glass_open_format() gives one of the others, a single framebuffer that
+ * glass_open_format() also offers GLASS_640x480x1 with two framebuffers,
+ * 80 bytes per row, bit 7 first, palette entries 0 and 1 (FEATURE_DEPTH1).
+ * GLASS_640x480x2 also flips, with 160 bytes per row and four colours.
+ * With GLASS_ALLOW_DEPTH2 a request for x1 can return x2 on older stubs.
+ * Check g.format before filling the palette and drawing.
+ * The following formats use a single framebuffer that
  * is drawn in while it is shown (glass_present() then only takes a new
  * palette and the console's switches):
  *
@@ -70,8 +75,11 @@
 #define GLASS_320x200x8 (8 | 1u << 8)
 #define GLASS_320x240x8 (8 | 1u << 8 | 1u << 9)
 #define GLASS_640x480x4 4u
+#define GLASS_640x480x2 2u
+#define GLASS_640x480x1 1u
 /* and its flags */
 #define GLASS_KEEP_SIGNALS 1
+#define GLASS_ALLOW_DEPTH2 2
 
 /* the display area (rp2350-glass.h) */
 #define GLASS_MAP_      0x25940
@@ -92,6 +100,7 @@
 #define GLASS_FEATURE_FLIP_   (1u << 0)
 #define GLASS_FEATURE_DEPTH8_ (1u << 3)
 #define GLASS_FEATURE_TALL8_  (1u << 4)
+#define GLASS_FEATURE_DEPTH1_ (1u << 5)
 #define GLASS_CLAIM_    0x40044702      /* RP_GLASS_CLAIM, _IOW('G', 2, int) */
 
 /* linux/kd.h, linux/vt.h */
@@ -328,12 +337,12 @@ static inline uint8_t *glass_present(struct glass *g)
     return glass_canvas(g);
 }
 
-/* The palette: r, g, b for each of the 256 colours (16 with 4-bit
- * pixels, whose palette this is the start of), 0-255 each. Shown with the
+/* The palette: r, g, b for each colour (2, 4, 16 or 256 entries according
+ * to the pixel depth), 0-255 each. Shown with the
  * next glass_present's picture. */
 static inline void glass_palette(struct glass *g, const uint8_t *rgb)
 {
-    int n = (g->format & 0xff) == 8 ? 256 : 16;
+    int n = 1 << (g->format & 0xff);
 
     for (int i = 0; i < n; i++) {
         const uint8_t *c = rgb + 3 * i;
@@ -445,6 +454,10 @@ static inline int glass_format_(struct glass *g, uint32_t format)
     case GLASS_320x240x8:
         g->width = 320, g->height = 240, g->flips = 0;
         break;
+    case GLASS_640x480x1:
+    case GLASS_640x480x2:
+        g->width = 640, g->height = 480, g->flips = 1;
+        break;
     case GLASS_640x480x4:
         g->width = 640, g->height = 480, g->flips = 0;
         break;
@@ -465,6 +478,8 @@ static inline int glass_can_show_(struct glass *g)
     uint32_t need = 0, size = glass_rd_(g, GLASS_SIZE_OFF_);
     unsigned min_h = g->height == 200 ? 400 : 480;
 
+    if (g->format == GLASS_640x480x1)
+        need |= GLASS_FEATURE_DEPTH1_;
     if ((g->format & 0xff) == 8)
         need |= GLASS_FEATURE_DEPTH8_;
     if (g->flips)
@@ -504,9 +519,17 @@ static inline int glass_reformat(struct glass *g, uint32_t format)
     return 0;
 }
 
+static inline int glass_select_format_(struct glass *g, int flags)
+{
+    if ((flags & GLASS_ALLOW_DEPTH2) && g->format == GLASS_640x480x1 &&
+        !(glass_rd_(g, GLASS_FEATURES_OFF_) & GLASS_FEATURE_DEPTH1_))
+        glass_format_(g, GLASS_640x480x2);
+    return glass_can_show_(g);
+}
+
 /* The display and the console in format (GLASS_640x480x4...), the
- * picture black; flags GLASS_KEEP_SIGNALS or 0. 0, or -1 having said why
- * on stderr. */
+ * picture black. Flags may include GLASS_KEEP_SIGNALS and GLASS_ALLOW_DEPTH2.
+ * 0, or -1 having said why on stderr. */
 static inline int glass_open_format(struct glass *g, uint32_t format, int flags)
 {
     struct glass_vtmode_ m;
@@ -541,7 +564,7 @@ static inline int glass_open_format(struct glass *g, uint32_t format, int flags)
                 (unsigned)glass_rd_(g, GLASS_VERSION_OFF_), GLASS_VERSION_);
         goto fail_map;
     }
-    if (glass_can_show_(g) < 0)
+    if (glass_select_format_(g, flags) < 0)
         goto fail_map;
     g->away = calloc(1, g->bytes);
     snprintf(path, sizeof path, "/dev/tty%d", g->vt);

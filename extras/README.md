@@ -2,7 +2,7 @@
 
 Programs for the board: terminal games and demos, X11 programs, a telnet
 BBS, a Midnight Commander lookalike, a terminal multiplexer, a terminal in
-an X11 window, a web browser, Wolfenstein 3D, Doom, NES and SNES emulators,
+an X11 window, a web browser, Wolfenstein 3D, Doom, NES, SNES and Macintosh emulators,
 a WS2812 LED driver, ZIP archive tools, and MMBasic.
 
 The extras are available in the separate release bundle. You can also
@@ -29,6 +29,7 @@ those programs build with the cross tcc.
 | [`wolf3d/`](wolf3d/README.md) | Wolfenstein 3D in an X11 window | see its README |
 | [`doom/`](doom/README.md) | Doom on the HDMI display, in 256 colours | see its README |
 | [`consoles/`](consoles/README.md) | NES and SNES on Glass with I2S audio, keyboard and gamepad | Run `./play` to try the included [Coral Rush](consoles/coral-rush/README.md) demo or play your own cartridges |
+| [`mac/`](mac/README.md) | Monochrome Macintosh on Glass with USB keyboard, mouse and I²S sound | Run `./mac --test-pattern` or `./mac Plus.rom Boot.dsk` with your own media |
 | [`xweb/`](xweb/README.md) | A small HTTP/HTTPS web browser in an X11 window (Rust, cross-built on the host) | Prebuilt in the release bundle: `./xweb` |
 | [`ws2812/`](ws2812/) | WS2812 LEDs driven by PIO | `./build.sh`, see below |
 | [`mmbasic/`](mmbasic/README.md) | MMBasic, the PicoMite's BASIC, with graphics in an X11 window, and sample programs | Prebuilt in the release bundle: `./mmbasic` |

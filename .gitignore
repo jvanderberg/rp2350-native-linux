@@ -46,3 +46,15 @@ glass-games.tar.xz
 /extras/consoles/snes
 /extras/consoles/snes-4m
 /extras/consoles/source/
+
+# Macintosh emulator builds and private disk images
+/extras/mac/mac
+/extras/mac/mac-sample
+/extras/mac/glass/
+/extras/mac/source/
+*.[dD][sS][kK]
+*.[dD][sS][kK].*
+/extras/**/*.[iI][mM][gG]
+/extras/**/*.[iI][mM][aA][gG][eE]
+*.[dD][cC]42
+*.[hH][fF][vV]

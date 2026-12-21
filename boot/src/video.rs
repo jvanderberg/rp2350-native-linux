@@ -261,7 +261,8 @@ pub fn start(m: &'static Mode, display: u8, pins: [u8; 4], sys_hz: u32) -> bool 
             | area::FEATURE_POINTER
             | area::FEATURE_COPY
             | area::FEATURE_DEPTH8
-            | area::FEATURE_TALL8,
+            | area::FEATURE_TALL8
+            | area::FEATURE_DEPTH1,
     );
     wr(BASE + area::MAGIC_OFF, area::MAGIC);
     true

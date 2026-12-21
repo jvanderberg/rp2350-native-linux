@@ -43,6 +43,7 @@ export PATH=$A:/work/pins-host:$PATH TMPDIR=$W/tmp
 cd $W/extras
 # Build standard players and an empty streaming template from scratch.
 GLASS_UTEXT='' consoles/build-gcc.sh consoles --unstripped
+GLASS_UTEXT='' mac/build-gcc.sh mac --unstripped
 for d in games maze pulse samples httpd tm xterm mc xedit; do
 	CC=atrans-gcc CFLAGS="-O2 -Wall" sh $d/build.sh
 done
