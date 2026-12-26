@@ -284,10 +284,16 @@ fn main() {
         };
         glass::signals(notify.clone());
         match glass::Glass::open(vt, &mut srv) {
-            Ok(g) => board.glass = Some(g),
+            Ok(g) => {
+                let active = g.active;
+                board.glass = Some(g);
+                input::start(notify.clone(), active);
+                if active {
+                    board.input.reset();
+                }
+            }
             Err(e) => die::<()>(&format!("crystalx: {e}")),
         }
-        input::start(notify.clone());
     }
     let mut check = std::env::var_os("CRYSTALX_DAMAGECHECK").map(|_| (Vec::new(), 0u64));
     // held from the decision to end until the process exits (`accept_gate`)

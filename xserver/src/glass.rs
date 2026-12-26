@@ -523,23 +523,26 @@ impl Glass {
         self.dirty.fill(false);
     }
 
-    /// Switched away from: stop drawing, let the console go, and hold the
-    /// clients (an X session not on view sleeps, and can be swapped out).
+    /// Switched away from: stop drawing, let the console go, close input
+    /// devices, and hold the clients (an X session not on view sleeps, and
+    /// can be swapped out).
     pub fn release(&mut self, srv: &mut Server) {
         // no copy left to land in the console's text
         self.settle();
         self.active = false;
         ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+        crate::input::set_active(false);
         self.away(srv);
         crate::net::hold(true);
         let _ = ioctl(&self.tty, VT_RELDISP, 1);
     }
 
-    /// Switched back to: the display again, all of it drawn, the clients
-    /// going on.
+    /// Switched back to: the display again, all of it drawn, input devices
+    /// reopened, the clients going on.
     pub fn acquire(&mut self, srv: &mut Server) {
         let _ = ioctl(&self.tty, VT_RELDISP, VT_ACKACQ);
         self.take(srv);
+        crate::input::set_active(true);
         crate::net::hold(false);
     }
 
@@ -654,6 +657,7 @@ impl Drop for Glass {
     /// the switches again and draws if the console is on view).
     fn drop(&mut self) {
         self.settle();
+        crate::input::set_active(false);
         // no more copies: the thread ends, and never uses the descriptor again
         self.chase = None;
         let mode = VtMode {

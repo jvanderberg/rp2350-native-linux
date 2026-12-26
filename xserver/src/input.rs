@@ -6,16 +6,21 @@
 //!
 //! - Keys: X keycodes are evdev codes plus 8 (`keymap`); the modifiers
 //!   are kept from the keys, Caps Lock a toggle.
-//! - Alt-Fn (or Ctrl-Alt-Fn) shows console n, as on a text console. The
-//!   modifiers are followed on the other consoles too (`HELD`), without
-//!   waking the server: an Alt held through a switch back here (Alt-F2
-//!   there, then F3) still makes Alt-Fn.
+//! - Alt-Fn (or Ctrl-Alt-Fn) shows console n, as on a text console. While
+//!   another console is on view the input devices are closed so the kernel
+//!   never wakes (and swaps in) an inactive server; on switch-back
+//!   `EVIOCGKEY` reads the modifiers held now, so an Alt held through a
+//!   switch back here (Alt-F2 there, then F3) still makes Alt-Fn.
 //! - The mouse: relative motion moves the pointer, inside the screen; its
 //!   left, middle and right buttons are X's 1, 2 and 3, the wheel 4 and 5.
 
 use crate::net::{Msg, Notify};
 use crate::server::Server;
+use std::fs::{File, OpenOptions};
 use std::io::Read;
+use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+use std::os::unix::fs::OpenOptionsExt;
+use std::sync::{Mutex, OnceLock};
 
 const EV_SYN: u16 = 0;
 const EV_KEY: u16 = 1;
@@ -27,65 +32,215 @@ const BTN_LEFT: u16 = 0x110;
 const BTN_RIGHT: u16 = 0x111;
 const BTN_MIDDLE: u16 = 0x112;
 
+/// `EVIOCGKEY(16)` (`_IOC(_IOC_READ, 'E', 0x18, 16)`): covers keycodes 0..127.
+const EVIOCGKEY_16: libc::c_ulong = 0x8010_4518;
+
 /// The modifier keys, left and right: Shift, Ctrl, Alt, Super. Bit i of
 /// `HELD` is `MODS[i]`.
 const MODS: [u16; 8] = [42, 54, 29, 97, 56, 100, 125, 126];
 
-/// The modifiers held now, on whichever console is on view: the input
-/// threads follow them while another console has the keys, so that
-/// `State` starts from them when the display is the server's again.
+/// The modifiers held when the display was last acquired (`EVIOCGKEY`), so
+/// `State::reset` starts from them when the display is the server's again.
 static HELD: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
 
-/// A key event's effect on `HELD`.
-fn follow(ty: u16, code: u16, value: i32) {
-    use std::sync::atomic::Ordering::Relaxed;
-    if ty != EV_KEY || value == 2 {
-        return;
-    }
-    if let Some(i) = MODS.iter().position(|&m| m == code) {
-        if value != 0 {
-            HELD.fetch_or(1 << i, Relaxed);
-        } else {
-            HELD.fetch_and(!(1 << i), Relaxed);
-        }
-    }
-}
+/// `(ctrl_w, ack_r)` pipes to the single input thread.
+static CTRL: OnceLock<Mutex<(libc::c_int, libc::c_int)>> = OnceLock::new();
 
-/// A thread for each input device, sending its events.
-pub fn start(notify: Notify) {
+fn open_devices() -> (Vec<File>, u8) {
+    let mut files = Vec::new();
+    let mut held = 0u8;
     let Ok(dir) = std::fs::read_dir("/dev/input") else {
-        return;
+        return (files, held);
     };
     for e in dir.flatten() {
         if !e.file_name().to_string_lossy().starts_with("event") {
             continue;
         }
-        let Ok(mut f) = std::fs::File::open(e.path()) else {
+        let Ok(f) = OpenOptions::new()
+            .read(true)
+            .custom_flags(libc::O_NONBLOCK | libc::O_CLOEXEC)
+            .open(e.path())
+        else {
             continue;
         };
-        let notify = notify.clone();
-        crate::net::spawn(move || {
-            // struct input_event on 32-bit Linux: seconds and microseconds
-            // (u32 each), type, code (u16), value (i32)
-            let mut b = [0u8; 16 * 16];
-            while let Ok(n) = f.read(&mut b) {
-                if n == 0 {
-                    return;
+        let mut bits = [0u8; 16];
+        // SAFETY: EVIOCGKEY_16 writes at most 16 bytes into `bits`.
+        if unsafe { libc::ioctl(f.as_raw_fd(), EVIOCGKEY_16 as _, bits.as_mut_ptr()) } >= 0 {
+            for (i, &code) in MODS.iter().enumerate() {
+                let c = usize::from(code);
+                if (bits[c / 8] >> (c % 8)) & 1 != 0 {
+                    held |= 1 << i;
                 }
-                // another console on view: its keys aren't the server's,
-                // but the modifiers held are followed
-                let active = crate::glass::ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
-                for ev in b[..n - n % 16].chunks(16) {
-                    let ty = u16::from_le_bytes([ev[8], ev[9]]);
-                    let code = u16::from_le_bytes([ev[10], ev[11]]);
-                    let value = i32::from_le_bytes([ev[12], ev[13], ev[14], ev[15]]);
-                    follow(ty, code, value);
-                    if active {
-                        notify(Msg::Input(ty, code, value));
+            }
+        }
+        files.push(f);
+    }
+    (files, held)
+}
+
+fn pipe_cloexec() -> Option<[libc::c_int; 2]> {
+    let mut fds = [-1 as libc::c_int; 2];
+    // SAFETY: two ints for pipe2.
+    if unsafe { libc::pipe2(fds.as_mut_ptr(), libc::O_CLOEXEC) } != 0 {
+        return None;
+    }
+    Some(fds)
+}
+
+fn read_byte(fd: libc::c_int) -> Option<u8> {
+    let mut b = 0u8;
+    loop {
+        // SAFETY: one byte into b.
+        let n = unsafe { libc::read(fd, &mut b as *mut u8 as *mut libc::c_void, 1) };
+        if n == 1 {
+            return Some(b);
+        }
+        if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return None;
+    }
+}
+
+fn write_byte(fd: libc::c_int, b: u8) -> bool {
+    loop {
+        // SAFETY: one byte from b.
+        let n = unsafe { libc::write(fd, &b as *const u8 as *const libc::c_void, 1) };
+        if n == 1 {
+            return true;
+        }
+        if n < 0 && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+            continue;
+        }
+        return false;
+    }
+}
+
+/// Open (`/dev/input/event*`) while this server's console is on view, or
+/// close them when switched away so input on other consoles never wakes it.
+/// Synchronous: returns only after the devices are opened (and `HELD`
+/// refreshed via `EVIOCGKEY`) or closed.
+pub fn set_active(on: bool) {
+    let Some(ctrl) = CTRL.get() else {
+        return;
+    };
+    let guard = ctrl.lock().unwrap();
+    let (ctrl_w, ack_r) = *guard;
+    if write_byte(ctrl_w, u8::from(on)) {
+        if let Some(held) = read_byte(ack_r) {
+            if on {
+                HELD.store(held, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Start the input thread, initially open if `active` is true and closed
+/// (sleeping on its control pipe) otherwise.
+pub fn start(notify: Notify, active: bool) {
+    let Some([ctrl_r, ctrl_w]) = pipe_cloexec() else {
+        return;
+    };
+    let Some([ack_r, ack_w]) = pipe_cloexec() else {
+        // SAFETY: closing the pipe fds we just opened.
+        unsafe {
+            libc::close(ctrl_r);
+            libc::close(ctrl_w);
+        }
+        return;
+    };
+    let _ = CTRL.set(Mutex::new((ctrl_w, ack_r)));
+    // SAFETY: ctrl_r and ack_w are newly created pipe fds owned by the thread,
+    // so if it ever exits early ack_w closes and set_active() won't block.
+    let ctrl_r = unsafe { OwnedFd::from_raw_fd(ctrl_r) };
+    let ack_w = unsafe { OwnedFd::from_raw_fd(ack_w) };
+    crate::net::spawn(move || {
+        let mut files: Vec<File> = Vec::new();
+        let mut pfds: Vec<libc::pollfd> = Vec::new();
+        // struct input_event on 32-bit Linux: seconds and microseconds
+        // (u32 each), type, code (u16), value (i32)
+        let mut b = [0u8; 16 * 16];
+        loop {
+            pfds.clear();
+            pfds.push(libc::pollfd {
+                fd: ctrl_r.as_raw_fd(),
+                events: libc::POLLIN,
+                revents: 0,
+            });
+            for f in &files {
+                pfds.push(libc::pollfd {
+                    fd: f.as_raw_fd(),
+                    events: libc::POLLIN,
+                    revents: 0,
+                });
+            }
+            // SAFETY: pfds is a valid array of pollfd structs.
+            let r = unsafe { libc::poll(pfds.as_mut_ptr(), pfds.len() as libc::nfds_t, -1) };
+            if r < 0 {
+                if std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted {
+                    continue;
+                }
+                return;
+            }
+            if pfds[0].revents & (libc::POLLIN | libc::POLLHUP | libc::POLLERR) != 0 {
+                let Some(cmd) = read_byte(ctrl_r.as_raw_fd()) else {
+                    return;
+                };
+                if cmd != 0 {
+                    files.clear();
+                    let (opened, held) = open_devices();
+                    files = opened;
+                    let _ = write_byte(ack_w.as_raw_fd(), held);
+                } else {
+                    files.clear();
+                    let _ = write_byte(ack_w.as_raw_fd(), 0);
+                }
+                continue;
+            }
+            let active = crate::glass::ACTIVE.load(std::sync::atomic::Ordering::Relaxed);
+            let mut drop_idx = Vec::new();
+            for (i, f) in files.iter_mut().enumerate() {
+                let rev = pfds[i + 1].revents;
+                if rev == 0 {
+                    continue;
+                }
+                if rev & (libc::POLLERR | libc::POLLHUP | libc::POLLNVAL) != 0 {
+                    drop_idx.push(i);
+                    continue;
+                }
+                loop {
+                    match f.read(&mut b) {
+                        Ok(0) => {
+                            drop_idx.push(i);
+                            break;
+                        }
+                        Ok(n) => {
+                            if active {
+                                for ev in b[..n - n % 16].chunks(16) {
+                                    let ty = u16::from_le_bytes([ev[8], ev[9]]);
+                                    let code = u16::from_le_bytes([ev[10], ev[11]]);
+                                    let value =
+                                        i32::from_le_bytes([ev[12], ev[13], ev[14], ev[15]]);
+                                    notify(Msg::Input(ty, code, value));
+                                }
+                            }
+                        }
+                        Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => break,
+                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+                        Err(_) => {
+                            drop_idx.push(i);
+                            break;
+                        }
                     }
                 }
             }
-        });
+            for i in drop_idx.into_iter().rev() {
+                files.remove(i);
+            }
+        }
+    });
+    if active {
+        set_active(true);
     }
 }
 

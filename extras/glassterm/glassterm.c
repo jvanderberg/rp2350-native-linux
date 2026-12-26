@@ -758,11 +758,34 @@ static int accel(int d)
     return d > 4 || d < -4 ? 2 * d : d;
 }
 
+/* Pending mouse packet state (cleared when closing the mouse on VT switch). */
+static int mouse_dx, mouse_dy, mouse_wheel_cnt, mouse_press[3], mouse_npress;
+
+static void mouse_close(void)
+{
+    if (mouse_fd >= 0) {
+        close(mouse_fd);
+        mouse_fd = -1;
+    }
+    mouse_dx = mouse_dy = mouse_wheel_cnt = mouse_npress = 0;
+    held = -1;
+}
+
+/* Open the mouse only while this console is on view; closing it when
+ * switched away keeps evdev from waking (and swapping in) an inactive
+ * glassterm on every mouse move. */
+static void mouse_sync(void)
+{
+    if (active && mouse_fd < 0)
+        mouse_fd = mouse_open();
+    else if (!active && mouse_fd >= 0)
+        mouse_close();
+}
+
 /* What the mouse sent: motion first, then the buttons and the wheel, a
  * frame (up to EV_SYN) at a time. */
 static void mouse_read(void)
 {
-    static int dx, dy, wheel, press[3], npress;
     struct input_event32 ev[16];
     ssize_t n;
 
@@ -771,21 +794,21 @@ static void mouse_read(void)
             const struct input_event32 *e = &ev[i];
 
             if (e->type == EV_REL && e->code == REL_X)
-                dx += e->value;
+                mouse_dx += e->value;
             else if (e->type == EV_REL && e->code == REL_Y)
-                dy += e->value;
+                mouse_dy += e->value;
             else if (e->type == EV_REL && e->code == REL_WHEEL)
-                wheel += e->value;
-            else if (e->type == EV_KEY && e->code >= BTN_LEFT && e->code <= BTN_MIDDLE && npress < 3)
+                mouse_wheel_cnt += e->value;
+            else if (e->type == EV_KEY && e->code >= BTN_LEFT && e->code <= BTN_MIDDLE && mouse_npress < 3)
                 /* xterm's numbers: 0 left, 1 middle, 2 right; + 8: up */
-                press[npress++] = (e->code == BTN_LEFT ? 0 : e->code == BTN_MIDDLE ? 1 : 2) | (e->value ? 0 : 8);
+                mouse_press[mouse_npress++] = (e->code == BTN_LEFT ? 0 : e->code == BTN_MIDDLE ? 1 : 2) | (e->value ? 0 : 8);
             if (e->type != EV_SYN)
                 continue;
             if (active) {
                 int was = pointer_cell();
 
-                ptr_x += accel(dx);
-                ptr_y += accel(dy);
+                ptr_x += accel(mouse_dx);
+                ptr_y += accel(mouse_dy);
                 if (ptr_x < 0) ptr_x = 0;
                 if (ptr_y < 0) ptr_y = 0;
                 if (ptr_x >= cols * cw) ptr_x = cols * cw - 1;
@@ -798,8 +821,8 @@ static void mouse_read(void)
                 } else if (was < 0) {
                     pointer_moved(-1);
                 }
-                for (int j = 0; j < npress; j++) {
-                    int b = press[j] & 7, up = press[j] & 8;
+                for (int j = 0; j < mouse_npress; j++) {
+                    int b = mouse_press[j] & 7, up = mouse_press[j] & 8;
 
                     if (!up)
                         held = b;
@@ -808,18 +831,16 @@ static void mouse_read(void)
                     if (vt.mouse)
                         mouse_report(b, up, 0);
                 }
-                for (; wheel > 0; wheel--)
+                for (; mouse_wheel_cnt > 0; mouse_wheel_cnt--)
                     mouse_wheel(1);
-                for (; wheel < 0; wheel++)
+                for (; mouse_wheel_cnt < 0; mouse_wheel_cnt++)
                     mouse_wheel(0);
             }
-            dx = dy = wheel = npress = 0;
+            mouse_dx = mouse_dy = mouse_wheel_cnt = mouse_npress = 0;
         }
     }
-    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR)) {
-        close(mouse_fd);
-        mouse_fd = -1;
-    }
+    if (n == 0 || (n < 0 && errno != EAGAIN && errno != EINTR))
+        mouse_close();
 }
 
 /* ---------- the program ---------- */
@@ -1314,7 +1335,7 @@ static int run(char **cmd, int console)
     }
     mark_write(ptsname(ptm), active);
     x_listen_open();
-    mouse_fd = mouse_open();
+    mouse_sync();
     redraw();
 
     while (!got_quit) {
@@ -1347,6 +1368,7 @@ static int run(char **cmd, int console)
         if (got_rel) {
             got_rel = 0;
             active = 0;
+            mouse_sync();
             ioctl(tty, VT_RELDISP, 1);  /* the console may switch away */
             mark_write(NULL, 0);        /* an X server waits for this */
         }
@@ -1356,6 +1378,7 @@ static int run(char **cmd, int console)
             /* a switch here, or an X server's end (on view or not) */
             if (console_retake()) {
                 active = 1;
+                mouse_sync();
                 redraw();
                 mark_write(NULL, 1);
             }
@@ -1372,6 +1395,7 @@ static int run(char **cmd, int console)
                 /* the key that showed it: the terminal back, the key not
                  * sent on */
                 active = 1;
+                mouse_sync();
                 redraw();
                 mark_write(NULL, 1);
             } else if (r > 0) {
@@ -1384,11 +1408,11 @@ static int run(char **cmd, int console)
                 }
             }
         }
-        if (p[3].revents & (POLLHUP | POLLERR)) {
-            close(mouse_fd);
-            mouse_fd = -1;
-        } else if (p[3].revents & POLLIN) {
-            mouse_read();
+        if (mouse_fd >= 0) {
+            if (p[3].revents & (POLLHUP | POLLERR))
+                mouse_close();
+            else if (p[3].revents & POLLIN)
+                mouse_read();
         }
         if (p[1].revents & (POLLIN | POLLHUP | POLLERR)) {
             if (!pump())

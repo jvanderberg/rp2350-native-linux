@@ -367,6 +367,7 @@ static void job_poll(int ms);
 
 /* Wait up to ms (-1: as long as it takes) for an X event. */
 static int wake_on_output;        /* return from next_event when output arrives */
+static int wake_on_resize;        /* return from next_event when a resize settles */
 static int job_dirty;
 
 static int next_event(struct x_event *e, int ms)
@@ -374,6 +375,8 @@ static int next_event(struct x_event *e, int ms)
     long long until = ms < 0 ? -1 : now_ms() + ms;
 
     for (;;) {
+        int wait = -1;
+
         if (x_event(e)) {
             if (e->type == XE_RESIZE) {
                 resize_pending = 1;     /* laid out when the size settles */
@@ -382,9 +385,23 @@ static int next_event(struct x_event *e, int ms)
             }
             return 1;
         }
+        if (resize_pending && wake_on_resize && now_ms() >= resize_at)
+            return 0;
         if (until >= 0 && now_ms() >= until)
             return 0;
-        job_poll(until < 0 ? 100 : (int)(until - now_ms()));
+        if (until >= 0) {
+            long long rem = until - now_ms();
+
+            wait = rem > 0 ? (int)rem : 0;
+        }
+        if (resize_pending && wake_on_resize) {
+            long long rem = resize_at - now_ms();
+            int r = rem > 0 ? (int)rem : 0;
+
+            if (wait < 0 || r < wait)
+                wait = r;
+        }
+        job_poll(wait);
         if (wake_on_output && job_dirty)
             return 0;
     }
@@ -2578,8 +2595,6 @@ static void job_poll(int ms)
             p[n].revents = 0;
             who[n++] = tabs[i];
         }
-    if (resize_pending && ms > 50)
-        ms = 50;
     if (poll(p, (nfds_t)n, ms < 0 ? -1 : ms) <= 0)
         return;
     for (int k = 1; k < n; k++) {
@@ -3066,13 +3081,16 @@ static void view_file(const char *path)
         x_fence();                      /* at most one frame in flight */
         if (done)
             break;
+        wake_on_resize = 1;
         if (!next_event(&e, -1)) {
+            wake_on_resize = 0;
             if (resize_pending && now_ms() >= resize_at) {
                 resize_pending = 0;
                 tkey[0] = 0;
             }
             continue;
         }
+        wake_on_resize = 0;
 handle:
         have = 0;
         if (resize_pending && now_ms() >= resize_at) {
@@ -3722,9 +3740,20 @@ int main(int argc, char **argv)
         struct x_event e;
         int dirty = 0, n = 0, got;
 
+        int wait = -1;
+
+        if (status_msg[0]) {
+            long long rem = status_until - now_ms();
+
+            wait = rem > 0 ? (int)rem : 0;
+        } else if (nclosed > 0) {
+            wait = 500;
+        }
         wake_on_output = 1;             /* only while this loop waits */
-        got = next_event(&e, resize_pending ? 30 : status_msg[0] ? 250 : 2000);
+        wake_on_resize = 1;
+        got = next_event(&e, wait);
         wake_on_output = 0;
+        wake_on_resize = 0;
         if (got) do {
             switch (e.type) {
             case XE_CLOSE:
