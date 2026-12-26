@@ -51,8 +51,15 @@ rustup component list --installed --toolchain "$TC" 2>/dev/null | grep -q '^rust
 	echo "build.sh: the $TC toolchain needs rust-src: rustup component add rust-src --toolchain $TC" >&2
 	exit 1
 }
-AR=$(rustc +"$TC" --print sysroot)/lib/rustlib/$(rustc +"$TC" -vV | sed -n 's/^host: //p')/bin/llvm-ar
-[ -f "$W/libunwind.a" ] || "$AR" rcs "$W/libunwind.a"
+# std links libunwind; with panic=abort nothing in it is needed
+if [ ! -f "$W/libunwind.a" ]; then
+	AR=$(rustc +"$TC" --print sysroot)/lib/rustlib/$(rustc +"$TC" -vV | sed -n 's/^host: //p')/bin/llvm-ar
+	if [ -x "$AR" ]; then
+		"$AR" rcs "$W/libunwind.a"
+	else
+		printf '!<arch>\n' > "$W/libunwind.a"
+	fi
+fi
 
 sed 's/\. = ALIGN(ALIGNOF(NEXT_SECTION));/. = ALIGN(8);/' "$REPO/atrans/atrans-v3.ld" |
 	cmp -s - "$REPO/atrans/atrans-v3-lld.ld" || {
