@@ -90,10 +90,11 @@ static void peripherals(void)
     assert(fd_sound >= 0);
     glass_release_ = 1;
     screen.tty = -1;
+    screen.on_switch = on_switch;
     input();
-    assert(!screen.active && (via_read(0) & 8));
+    assert(!screen.active && !screen.nin && (via_read(0) & 8));
     assert(sound < 0 && fcntl(fd_sound, F_GETFD) == -1 && errno == EBADF);
-    close(events[0]);
+    assert(fcntl(events[0], F_GETFD) == -1 && errno == EBADF);
     assert(inquiry() == 0x6f);
     for (int i = 0; i < 63; i++)
         assert(inquiry() == 1 && inquiry() == 0x81);
@@ -208,7 +209,7 @@ static void video(int depth)
 {
     static uint32_t area[GLASS_MAP_ / 4];
     memset(area, 0, sizeof area);
-    struct glass g = { .area = area };
+    struct glass g = { .area = area, .tty = -1 };
     assert(!glass_format_(&g, GLASS_640x480x1));
     glass_wr_(&g, GLASS_SIZE_OFF_, 640 | 480 << 16);
     glass_wr_(&g, GLASS_FEATURES_OFF_, GLASS_FEATURE_FLIP_ |

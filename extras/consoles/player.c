@@ -163,6 +163,7 @@ static int16_t input(unsigned port, unsigned device, unsigned index, unsigned id
 }
 
 static unsigned audio_rate, restarts;
+static bool switched_back;
 
 static int reset_stream(void)
 {
@@ -178,6 +179,22 @@ static void start_audio(unsigned rate)
         perror("playing silently, /dev/sound");
         if (sound >= 0) close(sound);
         sound = -1;
+    }
+}
+
+static void on_switch(int active)
+{
+    if (!active) {
+        keys = buttons = 0;
+        fast_forward = false;
+        if (sound >= 0) {
+            close(sound);
+            sound = -1;
+        }
+    } else {
+        switched_back = true;
+        if (audio_rate > 0 && sound < 0)
+            start_audio(audio_rate);
     }
 }
 
@@ -541,10 +558,12 @@ static bool play(unsigned limit, unsigned rate, int period, bool mute)
     } else {
         if (glass_open_format(&screen, GLASS_320x240x8, GLASS_KEEP_SIGNALS))
             return false;
+        screen.on_switch = on_switch;
+        screen.quit = &quit;
         pad_init(&pad);
         pixels = glass_canvas(&screen);
 #ifdef SNES
-        if (!screen.flips)
+        if (screen.active && !screen.flips)
             snes_scratch(pixels + WIDTH * HEIGHT, SCRATCH_SIZE);
         memset(pixels, 0, WIDTH * HEIGHT);
         for (int i = 0; i < 256; i++) {
@@ -556,7 +575,11 @@ static bool play(unsigned limit, unsigned rate, int period, bool mute)
 #else
         memset(pixels, 0x0f, WIDTH * HEIGHT); // NES black in the side margins
 #endif
-        if (!mute) start_audio(rate);
+        if (!mute) {
+            audio_rate = rate;
+            if (screen.active)
+                start_audio(rate);
+        }
     }
 
 #ifndef SNES
@@ -573,15 +596,17 @@ static bool play(unsigned limit, unsigned rate, int period, bool mute)
     bool was_fast = false;
     while (!quit && (!limit || frames < limit)) {
         if (!headless) {
-#ifdef SNES
-            bool active = screen.active;
-#endif
             pixels = glass_present(&screen);
+            if (switched_back) {
+                switched_back = false;
+                prime = true;
+                next = now_us();
 #ifdef SNES
-            // A console switch can overwrite the decoded tiles in SRAM.
-            if (!active && screen.active && !screen.flips)
-                snes_scratch(pixels + WIDTH * HEIGHT, SCRATCH_SIZE);
+                // A console switch can overwrite the decoded tiles in SRAM.
+                if (screen.active && !screen.flips)
+                    snes_scratch(pixels + WIDTH * HEIGHT, SCRATCH_SIZE);
 #endif
+            }
             poll_input();
             if (fast_forward) {
                 render = frames % 12 == 0;

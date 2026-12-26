@@ -61,12 +61,15 @@ static byte palette_rgb[768];
 void M_FindResponseFile(void);
 void D_DoomMain(void);
 void doomgeneric_Tick(void);
+void RP_SwitchSound(int active);
+static void OnSwitch(int active);
 
 // ---------- the screen ----------
 
 void I_InitGraphics(void)
 {
     if (!M_CheckParm("-x11") && glass_open(&glass) == 0) {
+        glass.on_switch = OnSwitch;
         I_VideoBuffer = glass_canvas(&glass);
     } else if (M_CheckParm("-x11") || getenv("DISPLAY") != NULL) {
         x11 = 1;
@@ -286,6 +289,23 @@ static void Key(int code, int pressed)
     if (pressed && ev.data2 == 0 && key < 128)
         ev.data2 = key;
     D_PostEvent(&ev);
+}
+
+static void OnSwitch(int active)
+{
+    int i;
+
+    if (!active) {
+        for (i = 0; i < 128; i++)
+            if (down[i])
+                Key(i, 0);
+        if (mouse_buttons) {
+            mouse_buttons = 0;
+            mouse_moved = 1;
+        }
+        shift_held = 0;
+    }
+    RP_SwitchSound(active);
 }
 
 void I_StartTic(void)

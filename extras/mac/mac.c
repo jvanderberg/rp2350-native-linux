@@ -423,12 +423,24 @@ static void key(unsigned code, int down)
     umac_kbd_event(keys[code], down);
 }
 
+static void on_switch(int active)
+{
+    umac_dirty = FB_ALL;
+    if (!active) {
+        close_sound();
+        for (unsigned i = 0; i < sizeof keys; i++)
+            key(i, 0);
+        button = 0;
+        umac_mouse(0, 0, 0);
+    }
+}
+
 static void input(void)
 {
     int active = screen.active;
     /* A release arriving after this check must wait for the next poll,
      * so Glass never hands off the console before we drop the ROM copy. */
-    if (glass_acquire_ || glass_release_) {
+    if (glass_acquire_ || glass_release_ || !screen.active) {
         screen_cache(0);
         glass_switches_(&screen);
         screen_cache(1);
@@ -472,6 +484,8 @@ static int run(void)
     if (umac_init(ram, rom, drives) ||
         glass_open_format(&screen, GLASS_640x480x1, GLASS_KEEP_SIGNALS | GLASS_ALLOW_DEPTH2))
         return 1;
+    screen.on_switch = on_switch;
+    screen.quit = &quit;
     init_video(&screen);
     screen_cache(1);
     uint64_t tick = now_us(), second = tick + 1000000;
