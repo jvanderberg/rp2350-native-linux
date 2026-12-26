@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: MIT
 //! The keyboard and the pointer, from Linux's input devices
 //! (/dev/input/event*: on the board, one for all the USB keyboards and one
-//! for all the mice): a thread per device sends its events as messages,
-//! and `State` makes X input of them while the display is the server's.
+//! for all the mice): a single input thread polls the open devices and sends
+//! their events as messages, and `State` makes X input of them while the
+//! display is the server's.
 //!
 //! - Keys: X keycodes are evdev codes plus 8 (`keymap`); the modifiers
 //!   are kept from the keys, Caps Lock a toggle.

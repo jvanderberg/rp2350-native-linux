@@ -62,10 +62,6 @@ int xw_force_x11;                       /* --x11: an X window even on a console 
 static struct glass xw_g;
 static void xw_glass_pump (void);
 static void xw_on_switch (int active);
-extern void SD_StopSound (void);
-extern int SD_MusicOff (void);
-extern void SD_MusicOn (void);
-extern int8_t SD_MusicPlaying (void);
 static int xw_was_music;
 
 /* ======================================================================
@@ -678,6 +674,7 @@ static void xw_on_switch (int active)
         xw_buttons = 0;
         xw_shift = 0;
         SD_StopSound ();
+        SD_StopDigitized ();
         xw_was_music = SD_MusicPlaying ();
         if (xw_was_music)
             SD_MusicOff ();

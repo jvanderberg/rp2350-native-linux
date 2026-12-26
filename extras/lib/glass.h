@@ -139,6 +139,7 @@ struct glass {
     int bytes;                  /* a framebuffer's */
     int flips;                  /* two framebuffers, flipped between */
     void (*on_switch)(int active); /* optional: called on VT switch away (0) / back (1) */
+    volatile sig_atomic_t *quit;   /* optional: GLASS_KEEP_SIGNALS quit flag */
 };
 
 /* An input event (linux/input.h's, without its time). */
@@ -304,7 +305,8 @@ static inline void glass_take_(struct glass *g)
     g->back = g->flips;
     g->active = 1;
     g->pal_new = 0;
-    glass_inputs_open_(g);
+    if (g->tty >= 0)
+        glass_inputs_open_(g);
 }
 
 /* Switched away from: the picture kept, input devices closed so events on
@@ -316,22 +318,21 @@ static inline void glass_away_(struct glass *g)
     g->active = 0;
 }
 
-/* Sleep with zero CPU until switched back to (SIGUSR2) or another signal
- * (such as SIGINT/SIGTERM under GLASS_KEEP_SIGNALS) arrives. */
+/* Sleep with zero CPU until switched back to (SIGUSR2) or a caller's quit
+ * flag is set by a termination signal under GLASS_KEEP_SIGNALS. */
 static inline void glass_wait_acquire_(struct glass *g)
 {
     sigset_t block, old;
 
-    (void)g;
     sigemptyset(&block);
     sigaddset(&block, SIGUSR1);
     sigaddset(&block, SIGUSR2);
+    sigaddset(&block, SIGINT);
+    sigaddset(&block, SIGTERM);
+    sigaddset(&block, SIGHUP);
     sigprocmask(SIG_BLOCK, &block, &old);
-    while (!glass_acquire_) {
+    while (!glass_acquire_ && (!g->quit || !*g->quit))
         sigsuspend(&old);
-        if (!glass_acquire_)
-            break;
-    }
     sigprocmask(SIG_SETMASK, &old, NULL);
 }
 

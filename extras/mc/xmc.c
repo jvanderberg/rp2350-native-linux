@@ -387,6 +387,8 @@ static int next_event(struct x_event *e, int ms)
         }
         if (resize_pending && wake_on_resize && now_ms() >= resize_at)
             return 0;
+        if (xi_dead)
+            return 0;
         if (until >= 0 && now_ms() >= until)
             return 0;
         if (until >= 0) {
@@ -3873,6 +3875,8 @@ int main(int argc, char **argv)
             job_dirty = 0;
             dirty = 1;
         }
+        if (xi_dead)
+            break;
         reap_closed();
         if (dirty)
             present();

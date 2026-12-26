@@ -321,7 +321,9 @@ sound_module_t DG_sound_module = {
 // ---------- music ----------
 
 static int music_volume = 127;
-static void *playing;
+static void *playing, *saved_song;
+static boolean playing_looping, saved_looping;
+static int music_paused;
 static const unsigned char *genmidi;
 static int genmidi_len;
 
@@ -352,6 +354,8 @@ static void RP_StopSong(void)
     if (snd_fd >= 0)
         ioctl(snd_fd, RP_SND_OPL_MUSIC_CTL, &c);
     playing = NULL;
+    music_paused = 0;
+    saved_song = NULL;
 }
 
 static void RP_ShutdownMusic(void)
@@ -396,6 +400,8 @@ static void RP_UnRegisterSong(void *handle)
         return;
     if (playing == s)
         RP_StopSong();
+    if (saved_song == s)
+        saved_song = NULL;
     free(s->imf);
     free(s);
 }
@@ -424,8 +430,12 @@ static void RP_PlaySong(void *handle, boolean looping)
         }
         m.len += TAIL_BYTES;
     }
-    if (ioctl(snd_fd, RP_SND_OPL_MUSIC_PLAY, &m) == 0)
+    if (ioctl(snd_fd, RP_SND_OPL_MUSIC_PLAY, &m) == 0) {
         playing = s;
+        playing_looping = looping;
+        saved_song = NULL;
+        music_paused = 0;
+    }
     RP_SetMusicVolume(music_volume);
 }
 
@@ -433,44 +443,52 @@ static void RP_PauseMusic(void)
 {
     struct rp_snd_music_ctl c = { RP_SND_MUSIC_VOL, 0 };
 
+    music_paused = 1;
     if (snd_fd >= 0)
         ioctl(snd_fd, RP_SND_OPL_MUSIC_CTL, &c);
 }
 
 static void RP_ResumeMusic(void)
 {
-    RP_SetMusicVolume(music_volume);
+    music_paused = 0;
+    if (saved_song != NULL) {
+        struct song *s = saved_song;
+        boolean loop = saved_looping;
+
+        saved_song = NULL;
+        RP_PlaySong(s, loop);
+    } else {
+        RP_SetMusicVolume(music_volume);
+    }
 }
 
-static __u32 saved_master = 128;
-static int master_muted;
-
-void RP_SwitchSound(int active)
+void RP_SwitchSound(int active_vt)
 {
-    if (!active) {
+    if (!active_vt) {
         struct rp_snd_pcm_ctl c;
-        struct rp_snd_info info;
-        __u32 zero = 0;
+        struct rp_snd_music_ctl mc = { RP_SND_MUSIC_STOP, 0 };
 
         if (snd_fd >= 0) {
             memset(&c, 0, sizeof c);
             c.ch = 0xff;
             c.op = RP_SND_PCM_STOP;
             ioctl(snd_fd, RP_SND_PCM_CTL, &c);
-            if (!master_muted) {
-                if (ioctl(snd_fd, RP_SND_INFO, &info) == 0)
-                    saved_master = info.master_vol;
-                ioctl(snd_fd, RP_SND_SET_MASTER, &zero);
-                master_muted = 1;
+            active = 0;
+            if (playing != NULL) {
+                saved_song = playing;
+                saved_looping = playing_looping;
             }
+            // Stop the OPL2 IMF sequencer cleanly (silences all 9 channels
+            // including ch 0 and lets core 1 idle I2S, without mutating the
+            // global hardware master volume).
+            ioctl(snd_fd, RP_SND_OPL_MUSIC_CTL, &mc);
         }
-        RP_PauseMusic();
-    } else {
-        if (snd_fd >= 0 && master_muted) {
-            ioctl(snd_fd, RP_SND_SET_MASTER, &saved_master);
-            master_muted = 0;
-        }
-        RP_ResumeMusic();
+    } else if (saved_song != NULL && !music_paused) {
+        struct song *s = saved_song;
+        boolean loop = saved_looping;
+
+        saved_song = NULL;
+        RP_PlaySong(s, loop);
     }
 }
 

@@ -1345,10 +1345,13 @@ static int run(char **cmd, int console)
 
         p[0].fd = tty;
         p[0].events = POLLIN;
+        p[0].revents = 0;
         p[1].fd = ptm;
         p[1].events = POLLIN;
+        p[1].revents = 0;
         p[2].fd = sigpipe_fd[0];
         p[2].events = POLLIN;
+        p[2].revents = 0;
         p[3].fd = mouse_fd;             /* -1: none, poll skips it */
         p[3].events = POLLIN;
         p[3].revents = 0;
