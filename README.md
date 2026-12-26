@@ -250,7 +250,9 @@ The project's own code is MIT ([LICENSE](LICENSE)), with these exceptions:
     LZ4 (BSD-2-Clause) in `lib/lz4.{c,h}`, vendored `jpeg-decoder`
     (MIT/Apache-2.0) in `xweb/vendor/`, and the pico-examples'
     `ws2812.pio` ([extras/README.md](extras/README.md), "Licenses").
-  - `fonts/`: subsetted DejaVu TrueType fonts ([fonts/LICENSE](fonts/LICENSE)).
+  - `fonts/`: subsetted DejaVu TrueType fonts ([fonts/LICENSE](fonts/LICENSE))
+    and packed X.Org bitmap font strikes for paletted glass displays
+    ([fonts/LICENSE-glass-bitmaps](fonts/LICENSE-glass-bitmaps)).
   - `mmbasic-anywhere/`, `crystalx/`, `tinyrust/`: git submodules, each under
     its own repository's license (MMBasic Anywhere's terms are in its
     `core/mmbasic/Version.h`).

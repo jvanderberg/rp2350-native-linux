@@ -117,6 +117,15 @@ cat >> "$R/NOTICE.txt" <<EOF
    build definitions, pinned upstream revisions, and patches are provided in
    the repository at tag/commit $V.
 
+   crystalx (in the rootfs inside the UF2) embeds subsetted DejaVu fonts
+   (see fonts/LICENSE at tag/commit $V) and packed 1-bit X.Org bitmap font
+   strikes (misc-fixed and Adobe 75dpi/100dpi):
+
+   --- X.Org Bitmap Font Notices (fonts/LICENSE-glass-bitmaps) ---
+EOF
+cat fonts/LICENSE-glass-bitmaps >> "$R/NOTICE.txt"
+cat >> "$R/NOTICE.txt" <<EOF
+
 4. Extras bundle (rp2350-extras-$V.zip):
    Includes sources and license texts for extras (Wolf4SDL, doomgeneric,
    Vim, zip/unzip), tinyrust, xweb, unarc, and MMBasic Anywhere. xweb and

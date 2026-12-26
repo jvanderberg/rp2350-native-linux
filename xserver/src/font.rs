@@ -1,11 +1,13 @@
 // SPDX-License-Identifier: MIT
-//! Core fonts. The server has no bitmap fonts: it offers the usual XLFD
-//! names (misc-fixed, helvetica, times, courier, lucida, DejaVu ...) at any
-//! of a range of sizes, all drawn from twelve embedded DejaVu faces (Sans,
-//! Sans Mono and Serif; regular, bold, slanted, bold slanted). Metrics are
-//! those of an X pixel; glyphs are rasterized at device resolution, so the
-//! text of xterm or an Xaw program is as sharp as the display allows.
+//! Core fonts. Offers the usual XLFD names (misc-fixed, helvetica, times,
+//! courier, lucida, DejaVu ...). On paletted glass screens (depth 2 or 4,
+//! where anti-aliasing isn't available), small and medium sizes use packed
+//! 1-bit bitmap strikes (misc-fixed, Adobe Helvetica/Times/Courier from
+//! fonts/glass-bitmaps.bin), falling back to the embedded DejaVu TrueType
+//! faces for large sizes or missing glyphs. On depth 24 TrueColor, every
+//! glyph is anti-aliased from DejaVu.
 
+use crate::bitmap_font::{self, FAM_COURIER, FAM_SANS, FAM_SERIF};
 use crate::draw::DEFAULT_FONT;
 use crate::proto::*;
 use crate::raster::{Paint, Src};
@@ -29,20 +31,20 @@ const SANS: u8 = 0;
 const MONO: u8 = 4;
 const SERIF: u8 = 8;
 
-/// family: (foundry, family, faces, spacing, slant letter)
-const FAMILIES: [(&str, &str, u8, char, char); 12] = [
-    ("misc", "fixed", MONO, 'c', 'o'),
-    ("adobe", "helvetica", SANS, 'p', 'o'),
-    ("adobe", "times", SERIF, 'p', 'i'),
-    ("adobe", "new century schoolbook", SERIF, 'p', 'i'),
-    ("adobe", "courier", MONO, 'm', 'o'),
-    ("b&h", "lucida", SANS, 'p', 'i'),
-    ("b&h", "lucidabright", SERIF, 'p', 'i'),
-    ("b&h", "lucidatypewriter", MONO, 'm', 'o'),
-    ("bitstream", "charter", SERIF, 'p', 'i'),
-    ("misc", "dejavu sans", SANS, 'p', 'o'),
-    ("misc", "dejavu sans mono", MONO, 'm', 'o'),
-    ("misc", "dejavu serif", SERIF, 'p', 'i'),
+/// family: (foundry, family, glass_add_style, faces, spacing, slant letter)
+const FAMILIES: [(&str, &str, &str, u8, char, char); 12] = [
+    ("misc", "fixed", "", MONO, 'c', 'o'),
+    ("adobe", "helvetica", "", SANS, 'p', 'o'),
+    ("adobe", "times", "", SERIF, 'p', 'i'),
+    ("adobe", "new century schoolbook", "", SERIF, 'p', 'i'),
+    ("adobe", "courier", "", MONO, 'm', 'o'),
+    ("b&h", "lucida", "sans", SANS, 'p', 'i'),
+    ("b&h", "lucidabright", "", SERIF, 'p', 'i'),
+    ("b&h", "lucidatypewriter", "sans", MONO, 'm', 'o'),
+    ("bitstream", "charter", "", SERIF, 'p', 'i'),
+    ("misc", "dejavu sans", "", SANS, 'p', 'o'),
+    ("misc", "dejavu sans mono", "", MONO, 'm', 'o'),
+    ("misc", "dejavu serif", "", SERIF, 'p', 'i'),
 ];
 
 /// the classic aliases of misc-fixed: name, width, height, bold
@@ -78,7 +80,8 @@ pub struct Spec {
     pub descent: i32,
     pub em: f32, // the size the face is drawn at, in X pixels
     pub unicode: bool,
-    pub symbol: bool, // Adobe's Symbol encoding (adobe-fontspecific)
+    pub symbol: bool,    // Adobe's Symbol encoding (adobe-fontspecific)
+    pub bmp: Option<u8>, // 1-bit bitmap strike for paletted glass displays
 }
 
 /// Adobe's Symbol encoding from 0x20, in Unicode (0: no character). Its
@@ -151,6 +154,8 @@ const GLYPHS_MAX: usize = 96 * 1024;
 
 pub struct Catalog {
     faces: Vec<crate::face::Face>,
+    bitmaps: bitmap_font::Pack,
+    use_bitmaps: bool,
     glyphs: RefCell<HashMap<(u8, u32, u32), Rc<Bitmap>>>,
     glyph_bytes: std::cell::Cell<usize>,
 }
@@ -161,9 +166,15 @@ fn pt10(px: i32, res: i32) -> i32 {
 
 impl Catalog {
     pub fn new() -> Catalog {
+        Self::with_bitmaps(crate::visual::get().indexed())
+    }
+
+    fn with_bitmaps(use_bitmaps: bool) -> Catalog {
         let faces = FACES.iter().map(|b| crate::face::Face::new(b)).collect();
         Catalog {
             faces,
+            bitmaps: bitmap_font::Pack::load(),
+            use_bitmaps,
             glyphs: RefCell::new(HashMap::new()),
             glyph_bytes: std::cell::Cell::new(0),
         }
@@ -180,7 +191,67 @@ impl Catalog {
         (em, h - desc, desc)
     }
 
-    fn spec(&self, face: u8, px: i32, spacing: char, cell_w: i32, unicode: bool) -> Spec {
+    fn pick_bitmap(
+        &self,
+        family: &str,
+        face: u8,
+        px: i32,
+        spacing: char,
+        cell_w: i32,
+    ) -> Option<u8> {
+        if !self.use_bitmaps || family == "symbol" {
+            return None;
+        }
+        let bold = face & 1 != 0;
+        if spacing == 'c' {
+            return self.bitmaps.pick_fixed_cell(cell_w, px, bold);
+        }
+        if spacing == 'm' {
+            return if family == "courier" {
+                self.bitmaps.pick_family(FAM_COURIER, px, bold)
+            } else {
+                self.bitmaps.pick_fixed_mono(px, bold)
+            };
+        }
+        let fam = if face >= SERIF { FAM_SERIF } else { FAM_SANS };
+        self.bitmaps.pick_family(fam, px, bold)
+    }
+
+    fn spec(
+        &self,
+        family: &str,
+        face: u8,
+        px: i32,
+        spacing: char,
+        cell_w: i32,
+        unicode: bool,
+    ) -> Spec {
+        if let Some(si) = self.pick_bitmap(family, face, px, spacing, cell_w) {
+            let st = self.bitmaps.strike(si);
+            let cw = if spacing == 'c' {
+                cell_w
+            } else if spacing == 'm' {
+                st.cell_w as i32
+            } else {
+                0
+            };
+            let em = if spacing == 'c' {
+                (px as f32 * 0.82).min(cw as f32 / 0.6)
+            } else {
+                px as f32
+            };
+            return Spec {
+                face,
+                spacing,
+                cell_w: cw,
+                ascent: st.ascent as i32,
+                descent: st.descent as i32,
+                em,
+                unicode,
+                symbol: false,
+                bmp: Some(si),
+            };
+        }
         if spacing == 'c' {
             let (em, ascent, descent) = self.mono_cell(face, cell_w, px);
             return Spec {
@@ -192,6 +263,7 @@ impl Catalog {
                 em,
                 unicode,
                 symbol: false,
+                bmp: None,
             };
         }
         let f = &self.faces[FACE_OF[face as usize]];
@@ -210,6 +282,7 @@ impl Catalog {
             em: px as f32,
             unicode,
             symbol: false,
+            bmp: None,
         }
     }
 
@@ -237,32 +310,44 @@ impl Catalog {
         };
         for enc in ["iso8859-1", "iso10646-1"] {
             let uni = enc != "iso8859-1";
-            for &(foundry, family, base, spacing, slant) in FAMILIES.iter().skip(1) {
+            for &(foundry, family, glass_add_style, base, spacing, slant) in FAMILIES.iter().skip(1)
+            {
                 if !could(&format!("-{foundry}-{family}-")) {
                     continue;
                 }
+                let styles: &[&str] = if self.use_bitmaps && !glass_add_style.is_empty() {
+                    &["", glass_add_style]
+                } else {
+                    &[""]
+                };
                 for &px in &sizes {
                     for bold in [false, true] {
                         for sl in [false, true] {
                             let face = base + bold as u8 + 2 * sl as u8;
-                            let spec = || self.spec(face, px, spacing, 0, uni);
+                            let spec = || self.spec(family, face, px, spacing, 0, uni);
                             let avg = if spacing == 'm' {
                                 // spec's cell_w
-                                self.faces[FACE_OF[face as usize]]
-                                    .metrics('M', px as f32)
-                                    .advance_width
-                                    .round() as i32
-                                    * 10
+                                if let Some(si) = self.pick_bitmap(family, face, px, spacing, 0) {
+                                    self.bitmaps.strike(si).cell_w as i32 * 10
+                                } else {
+                                    self.faces[FACE_OF[face as usize]]
+                                        .metrics('M', px as f32)
+                                        .advance_width
+                                        .round() as i32
+                                        * 10
+                                }
                             } else {
                                 (px as f32 * 0.55).round() as i32 * 10
                             };
                             let wt = if bold { "bold" } else { "medium" };
                             let s = if sl { slant } else { 'r' };
-                            for res in [75, 100] {
-                                add(
-                                    format!("-{foundry}-{family}-{wt}-{s}-normal--{px}-{}-{res}-{res}-{spacing}-{avg}-{enc}", pt10(px, res)),
-                                    &spec,
-                                );
+                            for &add_style in styles {
+                                for res in [75, 100] {
+                                    add(
+                                        format!("-{foundry}-{family}-{wt}-{s}-normal-{add_style}-{px}-{}-{res}-{res}-{spacing}-{avg}-{enc}", pt10(px, res)),
+                                        &spec,
+                                    );
+                                }
                             }
                         }
                     }
@@ -279,7 +364,7 @@ impl Catalog {
                     "normal"
                 };
                 for bold in [false, true] {
-                    let spec = || self.spec(MONO + bold as u8, h, 'c', w, uni);
+                    let spec = || self.spec("fixed", MONO + bold as u8, h, 'c', w, uni);
                     let wt = if bold { "bold" } else { "medium" };
                     add(
                         format!(
@@ -295,7 +380,7 @@ impl Catalog {
                 for (sw, k) in [("normal", 0.54), ("semicondensed", 0.46)] {
                     let w = ((px as f32 * k).round() as i32).max(3);
                     for bold in [false, true] {
-                        let spec = || self.spec(MONO + bold as u8, px, 'c', w, uni);
+                        let spec = || self.spec("fixed", MONO + bold as u8, px, 'c', w, uni);
                         let wt = if bold { "bold" } else { "medium" };
                         add(
                             format!(
@@ -316,7 +401,7 @@ impl Catalog {
         for &px in &sizes {
             let spec = || Spec {
                 symbol: true,
-                ..self.spec(SANS, px, 'p', 0, false)
+                ..self.spec("symbol", SANS, px, 'p', 0, false)
             };
             let avg = (px as f32 * 0.55).round() as i32 * 10;
             for res in [75, 100] {
@@ -389,6 +474,7 @@ impl Catalog {
                 em: 0.5,
                 unicode: false,
                 symbol: false,
+                bmp: None,
             };
             return Some(Font {
                 name: "-misc-nil-medium-r-normal--2-20-75-75-c-10-misc-fontspecific".into(),
@@ -421,6 +507,14 @@ impl Catalog {
             .find(|&f| self.faces[FACE_OF[f as usize]].lookup_glyph_index(c) != 0)
     }
 
+    /// True when per-character ink bounds vary across glyphs (proportional
+    /// fonts and non-fixed-cell bitmap strikes such as Adobe Courier).
+    fn has_variable_bounds(&self, s: &Spec) -> bool {
+        s.spacing == 'p'
+            || s.bmp
+                .is_some_and(|si| !self.bitmaps.strike(si).fixed_cell())
+    }
+
     pub fn info(&self, f: &Font, code: u32) -> Option<CharInfo> {
         let s = f.spec?;
         if let Some(v) = f.metrics.borrow().get(&code) {
@@ -429,7 +523,23 @@ impl Catalog {
         let c = char_of(&s, code)?;
         let v = if !s.unicode && code > 255 {
             None
-        } else if s.spacing != 'p' {
+        } else if let Some(g) = s
+            .bmp
+            .filter(|&si| !self.bitmaps.strike(si).fixed_cell())
+            .and_then(|si| self.bitmaps.glyph_with_fallback(si, c))
+        {
+            Some(CharInfo {
+                lb: g.xmin as i16,
+                rb: (g.xmin + g.w) as i16,
+                w: if s.spacing == 'p' {
+                    g.adv as i16
+                } else {
+                    s.cell_w as i16
+                },
+                asc: (g.ymin + g.h) as i16,
+                desc: (-g.ymin) as i16,
+            })
+        } else if !self.has_variable_bounds(&s) {
             Some(CharInfo {
                 lb: 0,
                 rb: s.cell_w as i16,
@@ -438,19 +548,120 @@ impl Catalog {
                 desc: s.descent as i16,
             })
         } else {
-            self.face_for(s.face, c).map(|face| {
-                let m = self.faces[FACE_OF[face as usize]].metrics(c, s.em);
-                CharInfo {
-                    lb: m.xmin as i16,
-                    rb: (m.xmin + m.width as i32) as i16,
-                    w: m.advance_width.round() as i16,
-                    asc: (m.ymin + m.height as i32) as i16,
-                    desc: (-m.ymin) as i16,
+            match self.face_for(s.face, c) {
+                Some(face) => {
+                    let m = self.faces[FACE_OF[face as usize]].metrics(c, s.em);
+                    Some(if s.spacing == 'p' {
+                        CharInfo {
+                            lb: m.xmin as i16,
+                            rb: (m.xmin + m.width as i32) as i16,
+                            w: m.advance_width.round() as i16,
+                            asc: (m.ymin + m.height as i32) as i16,
+                            desc: (-m.ymin) as i16,
+                        }
+                    } else if m.width == 0 || m.height == 0 {
+                        CharInfo {
+                            lb: 0,
+                            rb: 0,
+                            w: s.cell_w as i16,
+                            asc: 0,
+                            desc: 0,
+                        }
+                    } else {
+                        let off = ((s.cell_w as f32 - m.advance_width) / 2.0).round() as i32;
+                        CharInfo {
+                            lb: (off + m.xmin) as i16,
+                            rb: (off + m.xmin + m.width as i32) as i16,
+                            w: s.cell_w as i16,
+                            asc: (m.ymin + m.height as i32) as i16,
+                            desc: (-m.ymin) as i16,
+                        }
+                    })
                 }
-            })
+                None if s.spacing != 'p' => Some(CharInfo {
+                    lb: 0,
+                    rb: 0,
+                    w: s.cell_w as i16,
+                    asc: 0,
+                    desc: 0,
+                }),
+                None => None,
+            }
         };
         f.metrics.borrow_mut().insert(code, v);
         v
+    }
+
+    /// X11 QueryTextExtents: `(overall_ascent, overall_descent, overall_width,
+    /// overall_left, overall_right)`. On paletted glass displays, accumulates
+    /// signed extrema per the X11 protocol; on depth 24 TrueColor, preserves
+    /// the original calculation unchanged.
+    fn text_extents(&self, f: &Font, text: &[u32]) -> (i32, i32, i32, i32, i32) {
+        if !self.use_bitmaps {
+            let (mut oa, mut od, mut w, mut l, mut rr) = (0i32, 0i32, 0i32, 0i32, 0i32);
+            for (i, &c) in text.iter().enumerate() {
+                let ci = self.info(f, c).unwrap_or_default();
+                if i == 0 {
+                    l = ci.lb as i32;
+                }
+                oa = oa.max(ci.asc as i32);
+                od = od.max(ci.desc as i32);
+                rr = rr.max(w + ci.rb as i32);
+                w += ci.w as i32;
+            }
+            return (oa, od, w, l, rr);
+        }
+        let (mut oa, mut od, mut l, mut rr) = (i32::MIN, i32::MIN, i32::MAX, i32::MIN);
+        let mut w = 0i32;
+        let mut any = false;
+        for &c in text {
+            let Some(ci) = self.info(f, c) else {
+                continue;
+            };
+            oa = oa.max(ci.asc as i32);
+            od = od.max(ci.desc as i32);
+            l = l.min(w + ci.lb as i32);
+            rr = rr.max(w + ci.rb as i32);
+            w += ci.w as i32;
+            any = true;
+        }
+        if !any {
+            return (0, 0, 0, 0, 0);
+        }
+        (oa, od, w, l, rr)
+    }
+
+    /// Enclosing fixed-width bounds for a Unicode monospace bitmap font with
+    /// variable glyph overhangs (Adobe Courier `iso10646-1`), so `QueryFont`
+    /// keeps full `U+0000..U+FFFF` coverage without a 768 KiB per-char table.
+    fn mono_envelope(&self, s: &Spec) -> CharInfo {
+        let (mut min_lb, mut max_rb, mut max_asc, mut max_desc) = match s.bmp {
+            Some(si) => self.bitmaps.strike_bounds(si),
+            None => (0, s.cell_w, s.ascent, s.descent),
+        };
+        let style = s.face % 4;
+        for f in [
+            s.face,
+            MONO + style,
+            SANS + style,
+            SERIF + style,
+            MONO,
+            SANS,
+        ] {
+            let (lb, rb, asc, desc) =
+                self.faces[FACE_OF[f as usize]].centered_bounds(s.em, s.cell_w);
+            min_lb = min_lb.min(lb);
+            max_rb = max_rb.max(rb);
+            max_asc = max_asc.max(asc);
+            max_desc = max_desc.max(desc);
+        }
+        CharInfo {
+            lb: min_lb as i16,
+            rb: max_rb as i16,
+            w: s.cell_w as i16,
+            asc: max_asc as i16,
+            desc: max_desc as i16,
+        }
     }
 
     fn glyph(&self, face: u8, em: f32, c: char) -> Rc<Bitmap> {
@@ -482,14 +693,54 @@ impl Catalog {
     /// Lay out code points from pen (x, y) in X pixels; returns the device
     /// coverage box and its coverage, and the pen's end.
     fn coverage(&self, f: &Font, s: i32, x: i32, y: i32, text: &[u32]) -> (Option<Coverage>, i32) {
+        enum Piece {
+            Bmp(bitmap_font::Glyph),
+            Aa(Rc<Bitmap>),
+        }
+        impl Piece {
+            fn wh(&self) -> (i32, i32) {
+                match self {
+                    Piece::Bmp(g) => (g.w, g.h),
+                    Piece::Aa(g) => (g.w, g.h),
+                }
+            }
+        }
         let Some(sp) = f.spec else { return (None, x) };
         let mut pen = x;
         let mut pieces = Vec::new();
+        let clip_cell = sp.spacing == 'c'
+            || sp
+                .bmp
+                .is_some_and(|si| self.bitmaps.strike(si).fixed_cell());
         for &code in text {
             let Some(ci) = self.info(f, code) else {
                 continue;
             };
             if let Some(c) = char_of(&sp, code) {
+                let cell = if clip_cell {
+                    Some([
+                        pen * s,
+                        (y - sp.ascent) * s,
+                        (pen + sp.cell_w) * s,
+                        (y + sp.descent) * s,
+                    ])
+                } else {
+                    None
+                };
+                if s == 1 {
+                    if let Some(bg) = sp
+                        .bmp
+                        .and_then(|si| self.bitmaps.glyph_with_fallback(si, c))
+                    {
+                        if bg.w > 0 && bg.h > 0 {
+                            let gx = pen + bg.xmin;
+                            let gy = y - (bg.ymin + bg.h);
+                            pieces.push((gx, gy, Piece::Bmp(bg), cell));
+                        }
+                        pen += ci.w as i32;
+                        continue;
+                    }
+                }
                 if let Some(face) = self.face_for(sp.face, c) {
                     let em = sp.em * s as f32;
                     let g = self.glyph(face, em, c);
@@ -503,45 +754,80 @@ impl Catalog {
                     };
                     let gx = pen * s + off.round() as i32 + g.xmin;
                     let gy = y * s - (g.ymin + g.h);
-                    let cell = if sp.spacing == 'c' {
-                        Some([
-                            pen * s,
-                            (y - sp.ascent) * s,
-                            (pen + sp.cell_w) * s,
-                            (y + sp.descent) * s,
-                        ])
-                    } else {
-                        None
-                    };
-                    pieces.push((gx, gy, g, cell));
+                    if g.w > 0 && g.h > 0 {
+                        pieces.push((gx, gy, Piece::Aa(g), cell));
+                    }
                 }
             }
             pen += ci.w as i32;
         }
-        if pieces.is_empty() {
+        let clipped = |p: &(i32, i32, Piece, Option<[i32; 4]>)| -> Option<(i32, i32, i32, i32)> {
+            let (w, h) = p.2.wh();
+            let (mut x0, mut y0, mut x1, mut y1) = (p.0, p.1, p.0 + w, p.1 + h);
+            if let Some(cl) = p.3 {
+                x0 = x0.max(cl[0]);
+                y0 = y0.max(cl[1]);
+                x1 = x1.min(cl[2]);
+                y1 = y1.min(cl[3]);
+            }
+            (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1))
+        };
+        let mut x0 = i32::MAX;
+        let mut y0 = i32::MAX;
+        let mut x1 = i32::MIN;
+        let mut y1 = i32::MIN;
+        for p in &pieces {
+            if let Some((a, b, c, d)) = clipped(p) {
+                x0 = x0.min(a);
+                y0 = y0.min(b);
+                x1 = x1.max(c);
+                y1 = y1.max(d);
+            }
+        }
+        if x0 >= x1 || y0 >= y1 {
             return (None, pen);
         }
-        let x0 = pieces.iter().map(|p| p.0).min().unwrap();
-        let y0 = pieces.iter().map(|p| p.1).min().unwrap();
-        let x1 = pieces.iter().map(|p| p.0 + p.2.w).max().unwrap();
-        let y1 = pieces.iter().map(|p| p.1 + p.2.h).max().unwrap();
         let (bw, bh) = (x1 - x0, y1 - y0);
-        if bw <= 0 || bh <= 0 {
-            return (None, pen);
-        }
         let mut cov = vec![0u8; (bw * bh) as usize];
-        for (gx, gy, g, cell) in pieces {
-            for r in 0..g.h {
-                for c in 0..g.w {
-                    let (dx, dy) = (gx + c, gy + r);
-                    if let Some(cl) = cell {
-                        if dx < cl[0] || dx >= cl[2] || dy < cl[1] || dy >= cl[3] {
-                            continue;
+        for (gx, gy, piece, cell) in pieces {
+            match piece {
+                Piece::Bmp(bg) => {
+                    for r in 0..bg.h {
+                        let dy = gy + r;
+                        if let Some(cl) = cell {
+                            if dy < cl[1] || dy >= cl[3] {
+                                continue;
+                            }
+                        }
+                        let row = ((dy - y0) * bw) as usize;
+                        for c in 0..bg.w {
+                            if !bg.bit(r, c) {
+                                continue;
+                            }
+                            let dx = gx + c;
+                            if let Some(cl) = cell {
+                                if dx < cl[0] || dx >= cl[2] {
+                                    continue;
+                                }
+                            }
+                            cov[row + (dx - x0) as usize] = 255;
                         }
                     }
-                    let v = g.a[(r * g.w + c) as usize];
-                    let o = ((dy - y0) * bw + (dx - x0)) as usize;
-                    cov[o] = cov[o].max(v);
+                }
+                Piece::Aa(g) => {
+                    for r in 0..g.h {
+                        for c in 0..g.w {
+                            let (dx, dy) = (gx + c, gy + r);
+                            if let Some(cl) = cell {
+                                if dx < cl[0] || dx >= cl[2] || dy < cl[1] || dy >= cl[3] {
+                                    continue;
+                                }
+                            }
+                            let v = g.a[(r * g.w + c) as usize];
+                            let o = ((dy - y0) * bw + (dx - x0)) as usize;
+                            cov[o] = cov[o].max(v);
+                        }
+                    }
                 }
             }
         }
@@ -641,25 +927,30 @@ impl Server {
             p16(&mut r, 0);
             return (r, Vec::new(), 0);
         };
-        let (b1max, table): (u8, Vec<CharInfo>) = if sp.spacing != 'p' {
-            (if sp.unicode { 255 } else { 0 }, Vec::new())
-        } else {
-            let b1 = if sp.unicode { 0x25u8 } else { 0 };
-            let mut t = Vec::new();
-            for hi in 0..=b1 as u32 {
-                for lo in 0..256u32 {
-                    let code = hi << 8 | lo;
-                    t.push(if !sp.unicode && code < 32 {
-                        CharInfo::default()
-                    } else {
-                        self.cat.info(f, code).unwrap_or_default()
-                    });
+        let (b1max, table): (u8, Vec<CharInfo>) =
+            if !self.cat.has_variable_bounds(&sp) || (sp.spacing != 'p' && sp.unicode) {
+                (if sp.unicode { 255 } else { 0 }, Vec::new())
+            } else {
+                let b1 = if sp.unicode { 0x25u8 } else { 0 };
+                let mut t = Vec::new();
+                for hi in 0..=b1 as u32 {
+                    for lo in 0..256u32 {
+                        let code = hi << 8 | lo;
+                        t.push(if !sp.unicode && code < 32 {
+                            CharInfo::default()
+                        } else {
+                            self.cat.info(f, code).unwrap_or_default()
+                        });
+                    }
                 }
-            }
-            (b1, t)
-        };
+                (b1, t)
+            };
         let (mut mn, mut mx) = if table.is_empty() {
-            let c = self.cat.info(f, 'M' as u32).unwrap_or_default();
+            let c = if self.cat.has_variable_bounds(&sp) {
+                self.cat.mono_envelope(&sp)
+            } else {
+                self.cat.info(f, 'M' as u32).unwrap_or_default()
+            };
             (c, c)
         } else {
             (
@@ -773,17 +1064,7 @@ impl Server {
                     .map(|i| (rq[8 + 2 * i] as u32) << 8 | rq[9 + 2 * i] as u32)
                     .collect();
                 let (asc, desc) = f.spec.map_or((16, 0), |s| (s.ascent, s.descent));
-                let (mut oa, mut od, mut w, mut l, mut rr) = (0i32, 0i32, 0i32, 0i32, 0i32);
-                for (i, &c) in text.iter().enumerate() {
-                    let ci = self.cat.info(&f, c).unwrap_or_default();
-                    if i == 0 {
-                        l = ci.lb as i32;
-                    }
-                    oa = oa.max(ci.asc as i32);
-                    od = od.max(ci.desc as i32);
-                    rr = rr.max(w + ci.rb as i32);
-                    w += ci.w as i32;
-                }
+                let (oa, od, w, l, rr) = self.cat.text_extents(&f, &text);
                 let mut r = vec![0u8; 32];
                 s16(&mut r, 8, asc as u16);
                 s16(&mut r, 10, desc as u16);
@@ -1005,5 +1286,185 @@ mod tests {
             cat.list("-adobe-helvetica-medium-r-normal--12-*", 1).len(),
             1
         );
+    }
+
+    #[test]
+    fn glass_uses_bitmaps_truecolor_uses_outlines() {
+        let glass = Catalog::with_bitmaps(true);
+        let tc = Catalog::with_bitmaps(false);
+
+        let names = [
+            "fixed",
+            "-misc-fixed-medium-r-normal--13-*-*-*-c-*-iso10646-1",
+            "-misc-fixed-bold-r-normal--13-*-*-*-c-*-iso10646-1",
+            "-adobe-helvetica-medium-r-normal--11-*-*-*-p-*-iso8859-1",
+            "-adobe-helvetica-medium-r-normal--12-*-*-*-p-*-iso8859-1",
+            "-adobe-helvetica-bold-r-normal--12-*-*-*-p-*-iso8859-1",
+            "-adobe-helvetica-bold-r-normal--17-*-*-*-p-*-iso8859-1",
+            "-adobe-helvetica-bold-r-normal--25-*-*-*-p-*-iso8859-1",
+            "-adobe-times-medium-r-normal--12-*-*-*-p-*-iso8859-1",
+            "-adobe-courier-medium-r-normal--12-*-*-*-m-*-iso8859-1",
+            "-b&h-lucida-medium-r-normal--12-*-*-*-p-*-iso8859-1",
+            "-b&h-lucidatypewriter-medium-r-normal--12-*-*-*-m-*-iso8859-1",
+        ];
+        for n in names {
+            let fg = glass.open(n).unwrap_or_else(|| panic!("glass open {n}"));
+            assert!(
+                fg.spec.unwrap().bmp.is_some(),
+                "expected bitmap for {n} on glass"
+            );
+            let ft = tc.open(n).unwrap_or_else(|| panic!("tc open {n}"));
+            assert!(
+                ft.spec.unwrap().bmp.is_none(),
+                "expected outline for {n} on depth 24"
+            );
+        }
+
+        // Glass also accepts the real X11 `sans` add-style for b&h Lucida/LucidaTypewriter,
+        // without changing depth 24 TrueColor's XLFD catalog.
+        for n in [
+            "-b&h-lucida-medium-r-normal-sans-12-*-*-*-p-*-iso8859-1",
+            "-b&h-lucidatypewriter-medium-r-normal-sans-12-*-*-*-m-*-iso8859-1",
+        ] {
+            let fg = glass.open(n).unwrap_or_else(|| panic!("glass open {n}"));
+            assert!(
+                fg.spec.unwrap().bmp.is_some(),
+                "expected bitmap for {n} on glass"
+            );
+            assert!(
+                tc.open(n).is_none(),
+                "TrueColor should preserve original XLFD names for {n}"
+            );
+        }
+
+        // Courier reports actual ink bearings while keeping constant advance
+        // (both for bitmap glyphs and centered DejaVu fallback glyphs)
+        let cb12 = glass
+            .open("-adobe-courier-bold-r-normal--12-*-*-*-m-*-iso8859-1")
+            .unwrap();
+        assert!(glass.has_variable_bounds(&cb12.spec.unwrap()));
+        let ci_a = glass.info(&cb12, 'A' as u32).unwrap();
+        assert_eq!(ci_a.w, 7);
+        assert_eq!(ci_a.rb, 8);
+        let (oa, od, w, l, rr) = glass.text_extents(&cb12, &['A' as u32]);
+        assert_eq!(
+            (oa, od, w, l, rr),
+            (ci_a.asc as i32, ci_a.desc as i32, 7, ci_a.lb as i32, 8)
+        );
+        // Unicode Courier fallback (e.g. U+0100) measures centered outline bounds
+        let cb13u = glass
+            .open("-adobe-courier-bold-r-normal--13-*-*-*-m-*-iso10646-1")
+            .unwrap();
+        let ci_u0100 = glass.info(&cb13u, 0x0100).unwrap();
+        assert_eq!(ci_u0100.w, 7);
+        let (cov_u0100, _) = glass.coverage(&cb13u, 1, 0, 20, &[0x0100]);
+        let (bx, by, bw, bh, _) = cov_u0100.unwrap();
+        assert_eq!(ci_u0100.lb as i32, bx);
+        assert_eq!(ci_u0100.rb as i32, bx + bw);
+        assert_eq!(ci_u0100.asc as i32, 20 - by);
+        assert_eq!(ci_u0100.desc as i32, by + bh - 20);
+        // Unicode Courier keeps full U+0000..U+FFFF QueryFont range (max_byte1 = 255),
+        // preserves fixed advance for missing Unicode glyphs (e.g. '中'), and its
+        // mono_envelope covers every glyph in all fallback faces (including U+2387).
+        let (_, _, w_cjk, _, _) =
+            glass.text_extents(&cb13u, &['A' as u32, '中' as u32, 'A' as u32]);
+        assert_eq!(w_cjk, 21);
+        let env = glass.mono_envelope(&cb13u.spec.unwrap());
+        assert_eq!(env.w, 7);
+        for face in &glass.faces {
+            for c in face.codepoints() {
+                let ci = glass.info(&cb13u, c as u32).unwrap();
+                assert_eq!(ci.w, 7);
+                assert!(
+                    env.lb <= ci.lb && env.rb >= ci.rb && env.asc >= ci.asc && env.desc >= ci.desc,
+                    "envelope {:?} failed to cover U+{:04X} {:?}",
+                    (env.lb, env.rb, env.asc, env.desc),
+                    c as u32,
+                    (ci.lb, ci.rb, ci.asc, ci.desc)
+                );
+            }
+        }
+
+        // Fixed-cell monospace aliases (e.g. LucidaTypewriter 12 -> 6x12) clip
+        // fallback outlines to their reported cell bounds.
+        let lt12 = glass
+            .open("-b&h-lucidatypewriter-medium-r-normal-sans-12-*-*-*-m-*-iso10646-1")
+            .unwrap();
+        let lt_sp = lt12.spec.unwrap();
+        let (cov_lt, pen_lt) = glass.coverage(&lt12, 1, 10, 20, &[0x0100]);
+        assert_eq!(pen_lt, 10 + lt_sp.cell_w);
+        let (bx, by, bw, bh, _) = cov_lt.unwrap();
+        assert!(bx >= 10 && bx + bw <= 10 + lt_sp.cell_w);
+        assert!(by >= 20 - lt_sp.ascent && by + bh <= 20 + lt_sp.descent);
+
+        // QueryTextExtents preserves negative signed descent on glass, while
+        // leaving depth 24 TrueColor's QueryTextExtents behavior unchanged.
+        let h12 = glass
+            .open("-adobe-helvetica-medium-r-normal--12-*-*-*-p-*-iso8859-1")
+            .unwrap();
+        let ci_ap = glass.info(&h12, '\'' as u32).unwrap();
+        assert!(ci_ap.desc < 0);
+        let (oa, od, w, l, rr) = glass.text_extents(&h12, &['\'' as u32]);
+        assert_eq!(
+            (oa, od, w, l, rr),
+            (
+                ci_ap.asc as i32,
+                ci_ap.desc as i32,
+                ci_ap.w as i32,
+                ci_ap.lb as i32,
+                ci_ap.rb as i32,
+            )
+        );
+        assert_eq!(glass.text_extents(&h12, &[]), (0, 0, 0, 0, 0));
+        let h12_tc = tc
+            .open("-adobe-helvetica-medium-r-normal--12-*-*-*-p-*-iso8859-1")
+            .unwrap();
+        let (_, od_tc, _, _, _) = tc.text_extents(&h12_tc, &['\'' as u32]);
+        assert_eq!(od_tc, 0);
+
+        // Large display sizes and adobe-symbol fall back to TrueType even on glass
+        let big = glass
+            .open("-adobe-helvetica-bold-r-normal--48-*-*-*-p-*-iso8859-1")
+            .unwrap();
+        assert!(big.spec.unwrap().bmp.is_none());
+        let sym = glass
+            .open("-adobe-symbol-medium-r-normal--14-*-*-*-p-*-adobe-fontspecific")
+            .unwrap();
+        assert!(sym.spec.unwrap().bmp.is_none());
+
+        // Bitmap coverage is strictly binary (0 or 255)
+        let f12 = glass
+            .open("-adobe-helvetica-medium-r-normal--12-*-*-*-p-*-iso8859-1")
+            .unwrap();
+        let text: Vec<u32> = "Hello".chars().map(|c| c as u32).collect();
+        let (cov, pen) = glass.coverage(&f12, 1, 0, 12, &text);
+        assert!(pen > 0);
+        let (_, _, _, _, buf) = cov.unwrap();
+        assert!(buf.iter().all(|&v| v == 0 || v == 255));
+        assert!(buf.contains(&255));
+
+        // Pruned lookups match full scan with bitmaps enabled too
+        for pat in [
+            "-b&h-lucidatypewriter-medium-r-normal-sans-12-*-*-*-m-*-iso8859-1",
+            "-adobe-helvetica-bold-r-normal--17-*-*-*-p-*-iso8859-1",
+            "-misc-fixed-medium-r-semicondensed--13-120-75-75-c-60-iso8859-1",
+        ] {
+            let mut full = Vec::new();
+            glass.each_name("", &mut |n, s| {
+                if glob(pat.as_bytes(), n.as_bytes()) {
+                    full.push((n.to_string(), format!("{:?}", s())));
+                }
+                true
+            });
+            let mut pruned = Vec::new();
+            glass.each_name(literal(pat), &mut |n, s| {
+                if glob(pat.as_bytes(), n.as_bytes()) {
+                    pruned.push((n.to_string(), format!("{:?}", s())));
+                }
+                true
+            });
+            assert!(!pruned.is_empty(), "{pat}");
+            assert_eq!(pruned, full, "{pat}");
+        }
     }
 }

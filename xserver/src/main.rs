@@ -5,6 +5,7 @@
 //! and a screen of depth 2 or 4 (or 24 for tests). Linux's consoles do the
 //! rest: one server per console, with its own display number.
 
+mod bitmap_font;
 mod colors;
 mod control;
 mod draw;
