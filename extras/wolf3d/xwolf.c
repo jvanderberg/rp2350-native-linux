@@ -61,6 +61,12 @@ int xw_glass;                           /* on the HDMI display, not X (see id_vh
 int xw_force_x11;                       /* --x11: an X window even on a console */
 static struct glass xw_g;
 static void xw_glass_pump (void);
+static void xw_on_switch (int active);
+extern void SD_StopSound (void);
+extern int SD_MusicOff (void);
+extern void SD_MusicOn (void);
+extern int8_t SD_MusicPlaying (void);
+static int xw_was_music;
 
 /* ======================================================================
  * SDL: time, errors
@@ -284,6 +290,7 @@ SDL_Window *SDL_CreateWindow (const char *title, int x, int y, int w, int h, Uin
     if (!xw_force_x11 && glass_vt_ () > 0) {
         if (glass_open (&xw_g) < 0)
             exit (1);
+        xw_g.on_switch = xw_on_switch;
         xw_glass = 1;
         xw3d_on = 0;                    /* the engine's own renderer */
         return (SDL_Window *)&xw_dummy;
@@ -659,6 +666,24 @@ static void xw_glass_key (int code, int pressed)
         s.type = SDL_TEXTINPUT;
         s.text.text[0] = (xw_shift ? xw_typed_shift : xw_typed)[code];
         xw_push (&s);
+    }
+}
+
+static void xw_on_switch (int active)
+{
+    if (!active) {
+        for (int i = 0; i < 128; i++)
+            if (xw_down[i])
+                xw_glass_key (i, 0);
+        xw_buttons = 0;
+        xw_shift = 0;
+        SD_StopSound ();
+        xw_was_music = SD_MusicPlaying ();
+        if (xw_was_music)
+            SD_MusicOff ();
+    } else if (xw_was_music) {
+        xw_was_music = 0;
+        SD_MusicOn ();
     }
 }
 

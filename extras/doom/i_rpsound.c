@@ -442,6 +442,38 @@ static void RP_ResumeMusic(void)
     RP_SetMusicVolume(music_volume);
 }
 
+static __u32 saved_master = 128;
+static int master_muted;
+
+void RP_SwitchSound(int active)
+{
+    if (!active) {
+        struct rp_snd_pcm_ctl c;
+        struct rp_snd_info info;
+        __u32 zero = 0;
+
+        if (snd_fd >= 0) {
+            memset(&c, 0, sizeof c);
+            c.ch = 0xff;
+            c.op = RP_SND_PCM_STOP;
+            ioctl(snd_fd, RP_SND_PCM_CTL, &c);
+            if (!master_muted) {
+                if (ioctl(snd_fd, RP_SND_INFO, &info) == 0)
+                    saved_master = info.master_vol;
+                ioctl(snd_fd, RP_SND_SET_MASTER, &zero);
+                master_muted = 1;
+            }
+        }
+        RP_PauseMusic();
+    } else {
+        if (snd_fd >= 0 && master_muted) {
+            ioctl(snd_fd, RP_SND_SET_MASTER, &saved_master);
+            master_muted = 0;
+        }
+        RP_ResumeMusic();
+    }
+}
+
 static boolean RP_MusicIsPlaying(void)
 {
     return playing != NULL;

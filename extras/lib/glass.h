@@ -102,6 +102,7 @@
 #define GLASS_FEATURE_TALL8_  (1u << 4)
 #define GLASS_FEATURE_DEPTH1_ (1u << 5)
 #define GLASS_CLAIM_    0x40044702      /* RP_GLASS_CLAIM, _IOW('G', 2, int) */
+#define GLASS_EVIOCGKEY16_ 0x80104518u  /* EVIOCGKEY(16): keycodes 0..127 */
 
 /* linux/kd.h, linux/vt.h */
 #define GLASS_KDSETMODE_   0x4B3A
@@ -137,6 +138,7 @@ struct glass {
     int width, height, stride;  /* the framebuffer's pixels, and a row's bytes */
     int bytes;                  /* a framebuffer's */
     int flips;                  /* two framebuffers, flipped between */
+    void (*on_switch)(int active); /* optional: called on VT switch away (0) / back (1) */
 };
 
 /* An input event (linux/input.h's, without its time). */
@@ -247,6 +249,45 @@ static inline void glass_put_palette_(struct glass *g)
         glass_wr_(g, (eight ? GLASS_PALETTE8_ : GLASS_PALETTE_OFF_) + 4 * i, g->pal[i]);
 }
 
+static inline void glass_inputs_close_(struct glass *g)
+{
+    for (int i = 0; i < g->nin; i++)
+        close(g->in[i]);
+    g->nin = 0;
+    g->alt = 0;
+}
+
+static inline void glass_inputs_open_(struct glass *g)
+{
+    DIR *dir;
+    struct dirent *de;
+
+    glass_inputs_close_(g);
+    dir = opendir("/dev/input");
+    while (dir != NULL && (de = readdir(dir)) != NULL && g->nin < GLASS_INPUTS_) {
+        char p[300];
+        uint8_t bits[16];
+        int fd;
+
+        if (strncmp(de->d_name, "event", 5) != 0)
+            continue;
+        snprintf(p, sizeof p, "/dev/input/%s", de->d_name);
+        fd = open(p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0)
+            continue;
+        memset(bits, 0, sizeof bits);
+        if (ioctl(fd, GLASS_EVIOCGKEY16_, bits) >= 0) {
+            if ((bits[56 / 8] >> (56 % 8)) & 1)
+                g->alt |= 1;
+            if ((bits[100 / 8] >> (100 % 8)) & 1)
+                g->alt |= 2;
+        }
+        g->in[g->nin++] = fd;
+    }
+    if (dir != NULL)
+        closedir(dir);
+}
+
 /* The display ours: the format, the palette, the picture in each
  * framebuffer (the first shown), then the owner word. */
 static inline void glass_take_(struct glass *g)
@@ -263,30 +304,61 @@ static inline void glass_take_(struct glass *g)
     g->back = g->flips;
     g->active = 1;
     g->pal_new = 0;
-    g->alt = 0;                         /* held when we left, perhaps */
+    glass_inputs_open_(g);
 }
 
-/* Switched away from: the picture kept, the console let go. */
+/* Switched away from: the picture kept, input devices closed so events on
+ * other consoles never wake (and swap in) a background program. */
 static inline void glass_away_(struct glass *g)
 {
     memcpy(g->away, glass_fb_(g, g->back), g->bytes);
+    glass_inputs_close_(g);
     g->active = 0;
 }
 
-/* Switches asked for since the last call, done. */
+/* Sleep with zero CPU until switched back to (SIGUSR2) or another signal
+ * (such as SIGINT/SIGTERM under GLASS_KEEP_SIGNALS) arrives. */
+static inline void glass_wait_acquire_(struct glass *g)
+{
+    sigset_t block, old;
+
+    (void)g;
+    sigemptyset(&block);
+    sigaddset(&block, SIGUSR1);
+    sigaddset(&block, SIGUSR2);
+    sigprocmask(SIG_BLOCK, &block, &old);
+    while (!glass_acquire_) {
+        sigsuspend(&old);
+        if (!glass_acquire_)
+            break;
+    }
+    sigprocmask(SIG_SETMASK, &old, NULL);
+}
+
+/* Switches asked for since the last call, done. When switched away from,
+ * sleeps until switched back so the program uses no CPU and stays cleanly
+ * swapped out while another console is on view. */
 static inline void glass_switches_(struct glass *g)
 {
     if (glass_release_) {
         glass_release_ = 0;
-        if (g->active)
+        if (g->active) {
             glass_away_(g);
+            if (g->on_switch)
+                g->on_switch(0);
+        }
         ioctl(g->tty, GLASS_VT_RELDISP_, 1);
     }
+    if (!g->active && !glass_acquire_ && g->tty >= 0)
+        glass_wait_acquire_(g);
     if (glass_acquire_) {
         glass_acquire_ = 0;
         ioctl(g->tty, GLASS_VT_RELDISP_, 2);    /* VT_ACKACQ */
-        if (!g->active)
+        if (!g->active) {
             glass_take_(g);
+            if (g->on_switch)
+                g->on_switch(1);
+        }
     }
 }
 
@@ -536,8 +608,6 @@ static inline int glass_open_format(struct glass *g, uint32_t format, int flags)
     struct glass_vtstat_ st;
     struct sigaction sa;
     char path[32];
-    DIR *dir;
-    struct dirent *de;
     int off;
 
     memset(g, 0, sizeof *g);
@@ -617,22 +687,6 @@ static inline int glass_open_format(struct glass *g, uint32_t format, int flags)
         sigaction(SIGTERM, &sa, NULL);
         sigaction(SIGHUP, &sa, NULL);
     }
-
-    /* every input device: the keyboards are one, the mice another */
-    dir = opendir("/dev/input");
-    while (dir != NULL && (de = readdir(dir)) != NULL && g->nin < GLASS_INPUTS_) {
-        char p[300];
-        int fd;
-
-        if (strncmp(de->d_name, "event", 5) != 0)
-            continue;
-        snprintf(p, sizeof p, "/dev/input/%s", de->d_name);
-        fd = open(p, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
-        if (fd >= 0)
-            g->in[g->nin++] = fd;
-    }
-    if (dir != NULL)
-        closedir(dir);
 
     if (ioctl(g->tty, GLASS_VT_GETSTATE_, &st) == 0 && st.v_active == g->vt)
         glass_take_(g);
