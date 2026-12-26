@@ -38,7 +38,7 @@ jobs:
             export PATH=$HOME/.cargo/bin:$PATH
           fi
           rustup toolchain install # the channel and targets in rust-toolchain.toml
-          rustup component add rust-src # xserver/build.sh: -Z build-std for the board
+          rustup component add rust-src llvm-tools # xserver, config, xweb, unarc: -Z build-std + llvm-ar
           rustup show
 
       - name: Version

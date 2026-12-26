@@ -62,8 +62,14 @@ rustup component list --installed --toolchain "$TC" 2>/dev/null | grep -q '^rust
 	exit 1
 }
 # std links libunwind; with panic=abort nothing in it is needed
-AR=$(rustc +"$TC" --print sysroot)/lib/rustlib/$(rustc +"$TC" -vV | sed -n 's/^host: //p')/bin/llvm-ar
-[ -f "$W/libunwind.a" ] || "$AR" rcs "$W/libunwind.a"
+if [ ! -f "$W/libunwind.a" ]; then
+	AR=$(rustc +"$TC" --print sysroot)/lib/rustlib/$(rustc +"$TC" -vV | sed -n 's/^host: //p')/bin/llvm-ar
+	if [ -x "$AR" ]; then
+		"$AR" rcs "$W/libunwind.a"
+	else
+		printf '!<arch>\n' > "$W/libunwind.a"
+	fi
+fi
 
 # atrans-v3-lld.ld is atrans-v3.ld for lld, which lacks
 # ALIGNOF(NEXT_SECTION) (it only aligns the bss)
