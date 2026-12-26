@@ -47,6 +47,9 @@ cc -D_GNU_SOURCE -Wl,--defsym=__atrans_stack=0x8000 -o "$OUT/usr/sbin/crystalx-w
 X=/native/xserver/target/thumbv7em-atrans-linux-musleabi/release/crystalx
 if [ -f "$X" ]; then
   install -m 755 "$X" "$OUT/usr/bin/crystalx"
+  install -d "$OUT/usr/share/licenses/crystalx"
+  install -m 644 /native/fonts/LICENSE "$OUT/usr/share/licenses/crystalx/LICENSE-dejavu"
+  install -m 644 /native/fonts/LICENSE-glass-bitmaps "$OUT/usr/share/licenses/crystalx/LICENSE-glass-bitmaps"
 else
   echo "build-extras: no $X (xserver/build.sh board)" >&2
   exit 1

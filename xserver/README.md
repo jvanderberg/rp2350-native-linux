@@ -141,8 +141,12 @@ longer has `CRYSTALX_DMA`.)
 - **The screen** is 640x480 by default (`--size`), at depth 4 (StaticColor,
   the 16 VGA colours) or 2 (StaticGray, four greys); 24 (TrueColor) is
   there for tests. Programs get the nearest colour to what they ask for.
-  Nothing is anti-aliased: text is drawn where its glyph is at least 37.5%
-  covered, which keeps small letters whole.
+  Nothing is anti-aliased on paletted screens: small and medium fonts use
+  hand-tuned 1-bit X11 bitmap strikes (`../fonts/glass-bitmaps.bin`, built
+  by `tools/pack-bitmap-fonts.py` from X.Org `misc-fixed` and Adobe
+  Helvetica/Times/Courier BDFs), falling back to DejaVu outlines (drawn
+  where at least 37.5% covered) for large sizes and missing glyphs. Depth 24
+  TrueColor stays anti-aliased from DejaVu.
 - **No window manager.** A program's main window is fitted to the screen
   (within its size hints) and centred, a dialog goes where the program put
   it or in the middle, and menus are kept on the screen (`screen.rs`).
@@ -152,9 +156,10 @@ longer has `CRYSTALX_DMA`.)
 - **Small.** The board's process has 4 MiB for everything:
   - pixels are stored in as few bits as their depth needs (`raster.rs`
     `Buf`): a 640x480 window at depth 4 is 150 KiB;
-  - the fonts (the repository's four DejaVu faces, `../fonts`) are read
-    in place with ab_glyph and drawn a glyph at a time, and font names are
-    generated when asked for, not kept;
+  - the fonts (`../fonts/glass-bitmaps.bin` for paletted glass screens and
+    the four DejaVu faces for fallback/TrueColor) are read in place with
+    zero heap allocation for bitmap glyphs, and font names are generated
+    when asked for, not kept;
   - images and copies are worked a band of rows at a time;
   - threads have 16 KiB stacks;
   - the heap is dlmalloc (best fit, coalescing) rather than musl's
@@ -211,6 +216,7 @@ qemu-arm can't run the board build; test it on the board.
 | `glass.rs`, `input.rs` | The glass display and its console, the keyboards and mice |
 | `screen.rs` | The screen with no window manager, and its picture a row at a time |
 | `server.rs`, `window.rs`, `draw.rs`, `font.rs`, `raster.rs`, `proto.rs`, `net.rs`, `keymap.rs`, `colors.rs`, `visual.rs`, `control.rs`, `png.rs` | From crystalX, cut down |
+| `bitmap_font.rs` | Packed 1-bit X11 bitmap strikes for paletted glass screens |
 | `face.rs` | TrueType faces through ab_glyph, in fontdue's terms for font.rs |
 | `mem.rs` | The heap, counted |
 | `build.sh`, `board/` | The board build |
