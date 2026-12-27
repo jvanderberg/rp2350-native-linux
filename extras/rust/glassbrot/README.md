@@ -1,7 +1,7 @@
 # glassbrot
 
 A Mandelbrot explorer on the HDMI display: 320x200, 256 colours, in Rust,
-compiled on the board by tinyrust (about 11 s).
+compiled on the board by tinyrust (about 12 s).
 
 ```
 # ./build.sh && ./glassbrot
@@ -15,14 +15,22 @@ compiled on the board by tinyrust (about 11 s).
 | `p` `o`, `1`-`0` | next and previous palette (14), or one of the first ten |
 | `,` `.` | wider or narrower colour bands |
 | `c` | cycle the colours |
-| `[` `]` | half or twice the iterations |
+| `[` `]` | half (and no more by itself, till `r`) or twice the iterations |
 | `g` | solid guessing on or off |
 | `h` | the line of numbers on or off |
 | `r`, `q` | home, quit (it prints where you were, for `--at`) |
 
+| Joystick or gamepad | (`../../lib/pad.h`) |
+|---|---|
+| left stick, D-pad | pan, the stick faster further out |
+| down or right face button (A, B), R2 or L2, right stick | zoom in, out |
+| L1, R1 | palettes |
+| left and up face buttons (X, Y) | cycle the colours, numbers on or off |
+| Start; Select and Start | home; quit |
+
 `--at RE IM ZOOM` starts somewhere, `--palette N` picks a palette, `--exact`
 turns guessing off. `--script KEYS --shot FILE` runs without the display:
-`+ - < > h j k l .` (`.` renders), with timings; FILE is the 64000 pixels and
+`+ - < > h j k l 1 .` (`1` does one sweep, `.` all of them), with timings; FILE is the 64000 pixels and
 then the 768-byte palette.
 
 ## How it is fast
@@ -39,6 +47,10 @@ then the 768-byte palette.
 - **Not iterating:** the main cardioid and disc are tested for, orbits that
   come back to an old z are inside, and a pixel whose four neighbours agree
   takes their colour (from 2-pixel spacing down).
+- **Iterations where they tell.** A quick sweep first; then only the pixels
+  that ran out go on, with twice the iterations each time, until that changes
+  few of them. It never ends with fewer than a pixel kept from another view
+  had, or that view's edge would show.
 - **Interlaced, interruptible rendering.** 8x8 squares first, then halves,
   the rows of each pass interlaced. Input raises SIGIO, whose handler sets a
   flag the kernel looks at before each pixel: no polling, no system calls.
@@ -49,8 +61,8 @@ then the 768-byte palette.
 
 ## Limits
 
-The two cheaper precisions are chosen for speed. Near the end of each one's
-range some 5-20% of pixels differ from an exact calculation, mostly by a few
-iterations in the busiest parts; the 64-bit one is within about 0.5% at 2^17
-and 5% at 2^40. Guessing can miss a detail thinner than its neighbours'
-spacing (`g` shows).
+The two cheaper precisions are chosen for speed. Against an exact
+calculation 0.2% of the pixels differ at home, 4% at 2^6 and up to about 20%
+near the end of each one's range, mostly by a few iterations in the busiest
+parts; with 64-bit z about 1% at 2^18. Guessing can miss a detail thinner
+than its neighbours' spacing (`g` shows).

@@ -26,6 +26,11 @@ pub const FAST: i32 = 0;
 pub const MID: i32 = 1;
 pub const DEEP: i32 = 2;
 
+// Colours: 1 to BANDS are iteration counts, over and over.
+pub const INSIDE: u32 = 0; // proven: in the cardioid or the disc, or a cycle
+pub const BANDS: u32 = 254;
+pub const UNDECIDED: u32 = 255; // out of iterations: more may tell
+
 // The kernel's arguments and memory: words of the array r0 points to.
 pub const STOP: usize = 0; // the address of the stop flag
 pub const X: usize = 1;
@@ -43,11 +48,13 @@ pub const O2: usize = 15;
 pub const FILL: usize = 16; // the preview's square: 1, 2, 4 or 8
 pub const FRESH: usize = 17; // a byte a cell of 8x8: nothing in it to keep
 pub const ITERS: usize = 18; // counts iterations done
-pub const REZERO: usize = 19; // do known pixels of colour 0 again
+pub const REDO: usize = 19; // known pixels to do again: 1 UNDECIDED, 2 INSIDE too
 pub const DONE: usize = 20; // counts pixels iterated
 const CNT: usize = 21;
 const REF: usize = 22; // 4 words: an old z, to find cycles
 const SAVE: usize = 26; // 4 words: z at the block's start
+pub const MAXED: usize = 30; // counts pixels that ran out of iterations
+pub const PROVEN: usize = 31; // counts pixels iterated and found inside
 pub const CTX_WORDS: usize = 32;
 
 fn at(w: usize) -> u32 {
@@ -146,6 +153,7 @@ pub fn mandel(a: &mut Asm, tier: i32) {
     let next = a.label();
     let advance = a.label();
     let known = a.label();
+    let guess = a.label();
     let compute = a.label();
     let first = a.label();
     let step = a.label();
@@ -178,6 +186,7 @@ pub fn mandel(a: &mut Asm, tier: i32) {
     a.b(NE, known);
 
     // the guess: four neighbours of one colour
+    a.bind(guess);
     a.ldr(6, 0, at(GUESS));
     a.cmpi(6, 0);
     a.b(EQ, compute);
@@ -197,12 +206,17 @@ pub fn mandel(a: &mut Asm, tier: i32) {
     a.b(AL, compute);
 
     a.bind(known);
-    a.ldr(6, 0, at(REZERO));
+    a.ldr(6, 0, at(REDO));
     a.cmpi(6, 0);
     a.b(EQ, advance);
     a.ldrb(7, 4, 0);
-    a.cmpi(7, 0);
+    a.cmpi(7, UNDECIDED);
+    a.b(EQ, guess);
+    a.cmpi(6, 2);
     a.b(NE, advance);
+    a.cmpi(7, INSIDE);
+    a.b(EQ, guess);
+    a.b(AL, advance);
 
     // c, and what needs no iterating
     a.bind(compute);
@@ -309,7 +323,12 @@ pub fn mandel(a: &mut Asm, tier: i32) {
     }
     a.b(AL, interior);
     a.bind(nocycle);
-    a.opi(AND | S, 15, left, 15);
+    // a new one to look for after 1, 2, 4, 8.. blocks: a cycle of any length
+    // is found in time
+    a.ldr(6, 0, at(BLOCKS));
+    a.op(SUB, 6, 6, left);
+    a.opi(SUB, 7, 6, 1);
+    a.op(AND | S, 15, 6, 7);
     a.b(NE, noref);
     a.strd(1, 2, 0, at(REF));
     if deep {
@@ -343,21 +362,43 @@ pub fn mandel(a: &mut Asm, tier: i32) {
     a.ldr(6, 0, at(ITERS));
     a.op(ADD, 6, 6, n);
     a.str(6, 0, at(ITERS));
-    a.movw(6, 255); // colours 1 to 255, over and over
+    a.movw(6, BANDS);
     a.udiv(8, n, 6);
     a.mls(7, 8, 6, n);
     a.opi(ADD, 7, 7, 1);
     a.b(AL, store);
 
     a.bind(maxed);
+    a.ldr(6, 0, at(ITERS));
+    a.ldr(7, 0, at(BLOCKS));
+    a.ops(ADD, 6, 6, 7, LSL, 3);
+    a.str(6, 0, at(ITERS));
+    a.ldr(6, 0, at(MAXED));
+    a.opi(ADD, 6, 6, 1);
+    a.str(6, 0, at(MAXED));
+    a.movw(7, UNDECIDED);
+    a.b(AL, store);
+
     a.bind(interior);
     a.ldr(6, 0, at(BLOCKS));
     a.op(SUB, 6, 6, left);
     a.ldr(7, 0, at(ITERS));
     a.ops(ADD, 7, 7, 6, LSL, 3);
     a.str(7, 0, at(ITERS));
+    if tier == FAST {
+        // rounded this much, an orbit near the edge can fall into a cycle
+        // that isn't one: left for MID to tell
+        a.ldr(6, 0, at(MAXED));
+        a.opi(ADD, 6, 6, 1);
+        a.str(6, 0, at(MAXED));
+        a.movw(7, UNDECIDED);
+        a.b(AL, store);
+    }
     a.bind(inside);
-    a.movw(7, 0);
+    a.ldr(6, 0, at(PROVEN));
+    a.opi(ADD, 6, 6, 1);
+    a.str(6, 0, at(PROVEN));
+    a.movw(7, INSIDE);
 
     // the colour r7 at the pixel, and known
     a.bind(store);

@@ -14,7 +14,7 @@ around them while they were open.
 | [`xasteroids/`](xasteroids/README.md) | [`../games/xasteroids.c`](../games/xasteroids.c), asteroids in an X11 window | about 3,000 lines; speaks X11 itself, no Xlib | 200 frames in 10.4 s against the glass display's X server, as the C build |
 
 [`glassbrot/`](glassbrot/README.md) isn't a port: a Mandelbrot explorer on
-the HDMI display, 320x200 in 256 colours, about 2,000 lines with a C helper
+the HDMI display, 320x200 in 256 colours, about 2,200 lines with a C helper
 for the display. tinyrust has no `asm!`, so it assembles its inner loops
 (7 cycles an iteration) when it starts.
 

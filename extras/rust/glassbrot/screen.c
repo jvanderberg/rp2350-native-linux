@@ -6,7 +6,8 @@
  * sc_stop is the flag the kernels look at before each pixel. Signals set
  * it, so rendering costs no system calls: SIGIO when a key or the mouse has
  * something (O_ASYNC on /dev/input), SIGALRM at the end of a time slice,
- * and the console's switches.
+ * and the console's switches. A pad raises none: its stick's jitter would
+ * stop every render (sc_pad() reads it, ../../lib/pad.h).
  *
  * Two 320x200 framebuffers leave 25,088 bytes of the display's SRAM before
  * the palette: sc_spare(), for the bitmaps. A switch to another console
@@ -16,6 +17,7 @@
  */
 #define _GNU_SOURCE
 #include "../../lib/glass.h"
+#include "../../lib/pad.h"
 #include <poll.h>
 
 #define SPARE (GLASS_FB_ + 2 * GLASS_BYTES)
@@ -25,6 +27,7 @@ static int headless, lost;
 static uint8_t *mem;
 static volatile int stop_flag;
 static uint16_t ptr_x, ptr_y;
+static struct pad pad = { .fd = -1 };
 
 static void on_signal(int sig)
 {
@@ -36,6 +39,10 @@ static void on_signal(int sig)
 static void async_inputs(void)
 {
     for (int i = 0; i < g.nin; i++) {
+        unsigned char abs[8] = { 0 };
+
+        if (ioctl(g.in[i], PAD_EVIOCGBIT_(PAD_EV_ABS_, sizeof abs), abs) >= 0 && (abs[0] & 1))
+            continue;
         fcntl(g.in[i], F_SETOWN, getpid());
         fcntl(g.in[i], F_SETFL, fcntl(g.in[i], F_GETFL) | O_ASYNC);
     }
@@ -209,12 +216,38 @@ void sc_slice(int us)
 /* Until there is input, a signal, or ms milliseconds. */
 void sc_wait(int ms)
 {
-    struct pollfd p[GLASS_INPUTS_];
+    struct pollfd p[GLASS_INPUTS_ + 1];
+    int n = g.nin;
 
     for (int i = 0; i < g.nin; i++) {
         p[i].fd = g.in[i];
         p[i].events = POLLIN;
     }
+    if (pad_present(&pad)) {
+        p[n].fd = pad.fd;
+        p[n++].events = POLLIN;
+    } else if (ms > 2000) {
+        ms = 2000;                      /* look for one plugged in */
+        pad.rescan = 0;
+    }
     if (!stop_flag)
-        poll(p, g.nin, ms);
+        poll(p, n, ms);
+}
+
+/* The first pad: 1 if there is one, and in s how far right and down its
+ * left stick or D-pad is, its right stick down, and its buttons (bit n:
+ * PAD_* n). */
+int sc_pad(int *s)
+{
+    if (headless || !pad_poll(&pad))
+        return 0;
+    s[0] = pad_axis(&pad, PAD_LX);
+    s[1] = pad_axis(&pad, PAD_LY);
+    if (pad_hat_x(&pad) && pad_has_hat(&pad))
+        s[0] = 32767 * pad_hat_x(&pad);
+    if (pad_hat_y(&pad) && pad_has_hat(&pad))
+        s[1] = 32767 * pad_hat_y(&pad);
+    s[2] = pad_has_right_stick(&pad) ? pad_axis(&pad, PAD_RY) : 0;
+    s[3] = (int)pad_buttons(&pad);
+    return 1;
 }

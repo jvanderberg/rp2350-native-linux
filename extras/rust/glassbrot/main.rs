@@ -20,6 +20,8 @@ const H: i32 = 200;
 const BYTES: usize = 64000;
 const ROW: usize = 40; // bytes of known bits a row
 const MAX_ZOOM: i32 = 46;
+const DEAD: i32 = 8000; // the pad's stick near its middle
+const MAX_BLOCKS: i32 = 1 << 14; // of 8 iterations
 
 extern "C" {
     fn sc_open(without: i32) -> i32;
@@ -33,6 +35,7 @@ extern "C" {
     fn sc_lost() -> i32;
     fn sc_palette(rgb: *const u8);
     fn sc_event(t: *mut i32, c: *mut i32, v: *mut i32) -> i32;
+    fn sc_pad(state: *mut i32) -> i32;
     fn sc_pointer(x: i32, y: i32, show: i32);
     fn sc_now_us() -> u32;
     fn sc_slice(us: i32);
@@ -127,12 +130,19 @@ struct App {
     cx: i64, // the middle, Q61
     cy: i64,
     zoom: i32,
-    detail: i32,
+    blocks: i32,   // the most blocks of 8 iterations, in this sweep
+    floor: i32,    // the most that a pixel kept may have had: a render ends
+    // with no less, or the edge of the view it was kept from would show
+    auto: bool,    // more than that, while it changes the picture
+    settled: bool, // it no longer does, at this zoom
+    deeper: bool,  // this sweep does the undecided again
+    kept: bool,    // there may be undecided ones that a zoom kept
+    pixels_before: u32, // iterated in the renders before this one
     guess: bool,
     pass: usize, // where the render is
     row: i32,
     done: bool,
-    rezero: bool,
+    redo: i32, // see kernel.rs
 
     pal: i32,
     turn: i32,
@@ -147,6 +157,11 @@ struct App {
     mouse_x: i32,
     mouse_y: i32,
     pointer: bool,
+    pad: [i32; 4], // pan x, pan y, zoom (-32767 to 32767), buttons
+    pad_there: bool,
+    pad_was: i32,       // the buttons, last time
+    pad_x: i32,         // panned by the stick, not yet by the picture (1/256 pixel)
+    pad_y: i32,
     clicks: i32, // zooms asked for with the mouse: + in, - out
     quit: bool,
 
@@ -192,12 +207,18 @@ impl App {
                 cx: 0,
                 cy: 0,
                 zoom: 0,
-                detail: 1,
+                blocks: 24,
+                floor: 0,
+                auto: true,
+                settled: false,
+                deeper: false,
+                kept: false,
+                pixels_before: 0,
                 guess: true,
                 pass: 0,
                 row: 0,
                 done: false,
-                rezero: false,
+                redo: 0,
                 pal: 0,
                 turn: 0,
                 repeat: 4,
@@ -210,6 +231,11 @@ impl App {
                 mouse_x: W / 2,
                 mouse_y: H / 2,
                 pointer: false,
+                pad: [0; 4],
+                pad_there: false,
+                pad_was: 0,
+                pad_x: 0,
+                pad_y: 0,
                 clicks: 0,
                 quit: false,
                 render_us: 0,
@@ -232,11 +258,6 @@ impl App {
         unsafe { *self.ctx.add(w) as u32 }
     }
 
-    /// The most blocks of 8 iterations.
-    fn blocks(&self) -> i32 {
-        (24 + 6 * self.zoom) * self.detail
-    }
-
     /// The cheapest arithmetic that is exact enough for the zoom.
     fn tier(&self) -> i32 {
         if self.zoom <= 10 {
@@ -251,12 +272,34 @@ impl App {
     // ---- the render ----
 
     fn restart(&mut self) {
+        if !self.done {
+            self.kept = true; // what it left undecided
+        }
+        if self.redo == 1 {
+            self.redo = 0; // for the deeper sweeps, not the first
+        }
         self.pass = 0;
         self.row = 0;
         self.done = false;
         self.render_us = 0;
+        self.pixels_before = 0;
         self.set(ITERS, 0);
+        self.deeper = false;
+        // a quick picture first
+        self.blocks = 24 + 6 * self.zoom;
+        if !self.auto {
+            self.blocks = self.blocks.min(self.floor);
+        }
+        self.sweep();
+    }
+
+    fn sweep(&mut self) {
+        self.pass = 0;
+        self.row = 0;
+        self.floor = self.floor.max(self.blocks);
         self.set(DONE, 0);
+        self.set(MAXED, 0);
+        self.set(PROVEN, 0);
     }
 
     /// Nothing known: from the start.
@@ -265,8 +308,9 @@ impl App {
             memset(self.known, 0, 8000);
             memset(self.fresh, 1, 1000);
         }
-        self.rezero = false;
+        self.redo = 0;
         self.restart();
+        self.kept = false;
     }
 
     /// Goes on with the picture until it is done or the stop flag is set.
@@ -276,11 +320,12 @@ impl App {
         let st = step(self.zoom);
         let x0 = self.cx - st * (W / 2) as i64;
         let y0 = self.cy - st * (H / 2) as i64;
-        let kernel = self.kernels[self.tier() as usize];
-        let blocks = self.blocks();
+        let tier = if self.deeper { self.tier().max(MID) } else { self.tier() };
+        let kernel = self.kernels[tier as usize];
+        let blocks = self.blocks;
         self.set(STOP, unsafe { sc_stop() } as usize as i32);
         self.set(BLOCKS, blocks);
-        self.set(REZERO, self.rezero as i32);
+        self.set(REDO, self.redo);
         let mut stopped = false;
         while self.pass < self.passes.len() && !stopped {
             let p = self.passes[self.pass];
@@ -289,7 +334,8 @@ impl App {
             self.set64(DCR, st * p.sx as i64);
             self.set(O1, p.o1);
             self.set(O2, p.o2);
-            self.set(FILL, p.size);
+            // squares are for a picture with nothing finer yet
+            self.set(FILL, if self.deeper { 1 } else { p.size });
             // rows interlaced four ways: 0 4 8 .., 2 6 .., 1 5 .., 3 7 ..
             while self.row < rows * 4 {
                 let phase = self.row / rows;
@@ -333,11 +379,51 @@ impl App {
         }
         self.render_us = self.render_us.wrapping_add(unsafe { sc_now_us() }.wrapping_sub(t));
         self.iters = self.get(ITERS);
-        self.pixels = self.get(DONE);
+        self.pixels = self.pixels_before + self.get(DONE);
         if !stopped {
-            self.done = true;
-            self.rezero = false;
+            self.finished();
         }
+    }
+
+    /// A sweep ended. With pixels undecided, another does those again: with
+    /// the most iterations any had, then twice as many each time, until
+    /// that changes few of the picture's pixels.
+    fn finished(&mut self) {
+        let maxed = self.get(MAXED);
+        let escaped = self.get(DONE) - maxed - self.get(PROVEN);
+        let few = if self.tier() == DEEP { 250 } else { 40 };
+        self.redo = 0;
+        let next = if maxed == 0 && !self.kept {
+            0
+        } else if self.blocks < self.floor {
+            self.floor
+        } else if !self.auto || self.settled || self.blocks >= MAX_BLOCKS {
+            0
+        } else if self.deeper && escaped < few {
+            0
+        } else {
+            self.blocks * 2
+        };
+        self.kept = false;
+        if next == 0 {
+            // (the least exact tier has left some undecided that MID can tell)
+            if maxed > 0 && !self.deeper && self.tier() == FAST {
+                self.deepen(self.blocks);
+                return;
+            }
+            self.settled = self.deeper || self.settled;
+            self.done = true;
+            return;
+        }
+        self.deepen(next);
+    }
+
+    fn deepen(&mut self, blocks: i32) {
+        self.blocks = blocks;
+        self.redo = 1;
+        self.deeper = true;
+        self.pixels_before = self.pixels;
+        self.sweep();
     }
 
     // ---- moving ----
@@ -467,14 +553,16 @@ impl App {
     }
 
     /// Twice as near (or as far) with pixel (px, py) staying where it is;
-    /// even, so that a quarter of the pixels are ones already known.
-    fn zoom_at(&mut self, zoom_in: bool, px: i32, py: i32) {
-        let px = px & !1;
+    /// or near it: even, so that a quarter of the pixels are ones already known.
+    fn zoom_at(&mut self, zoom_in: bool, px: i32, py: i32, slow: bool) {
+        // the scaler does pixels in fours: the old picture must start at one
+        let px = if zoom_in { px & !1 } else { px & !7 };
         let py = py & !1;
         if zoom_in && self.zoom >= MAX_ZOOM || !zoom_in && self.zoom <= 0 {
             return;
         }
         let old = step(self.zoom);
+        let tier = self.tier();
         self.zoom += if zoom_in { 1 } else { -1 };
         let new = step(self.zoom);
         self.cx += (old - new) * (px - W / 2) as i64;
@@ -483,13 +571,13 @@ impl App {
         self.clamp();
         let moved = ox != self.cx || oy != self.cy;
         unsafe { memcpy(self.snap, sc_front(), BYTES) };
-        // 65536 / 2^(k/5)
-        let nearer = [57052, 49667, 43238, 37641, 32768];
-        let farther = [75281, 86475, 99334, 114105, 131072];
-        let mut i = 0;
-        while i < 5 {
+        // 65536 / 2^(k/10), and times: a frame each, or every second one
+        let nearer = [61147, 57052, 53232, 49667, 46341, 43238, 40342, 37641, 35120, 32768];
+        let farther = [70240, 75281, 80684, 86475, 92682, 99334, 106464, 114105, 122295, 131072];
+        let mut i = if slow { 0 } else { 1 };
+        while i < 10 {
             self.zoom_frame(px, py, if zoom_in { nearer[i] } else { farther[i] });
-            i += 1;
+            i += if slow { 1 } else { 2 };
         }
         if moved {
             // the middle came back into range: nothing is where it was
@@ -504,8 +592,11 @@ impl App {
             self.known_farther(px, py);
         }
         self.swap_maps();
-        // the limit has changed: what reached it may not reach the new one
-        self.rezero = zoom_in || self.rezero;
+        if self.tier() > tier {
+            self.redo = 2; // better arithmetic may find otherwise
+        }
+        self.settled = false;
+        self.kept = true;
         self.restart();
     }
 
@@ -569,24 +660,24 @@ impl App {
 
     // ---- colours ----
 
-    /// Colour 0, inside, is black; 1 to 255 go round the gradient `repeat`
-    /// times, whole ones, so there is no seam at 255.
+    /// Colours 0 and 255, inside and undecided, are black; 1 to 254 go round the gradient `repeat`
+    /// times, whole ones, so there is no seam.
     fn palette(&self) -> Vec<u8> {
         let g = &GRADIENTS[self.pal as usize];
         let n = g.stops.len();
         let mut rgb = vec![0u8; 768];
         let mut i = 1;
-        while i < 256 {
-            let at = ((i - 1) * self.repeat + self.turn) % 255 * n as i32;
-            let a = g.stops[(at / 255) as usize];
-            let b = g.stops[((at / 255) as usize + 1) % n];
-            let f = at % 255;
+        while i <= 254 {
+            let at = ((i - 1) * self.repeat + self.turn) % 254 * n as i32;
+            let a = g.stops[(at / 254) as usize];
+            let b = g.stops[((at / 254) as usize + 1) % n];
+            let f = at % 254;
             let mut c = 0;
             while c < 3 {
                 let sh = 16 - 8 * c;
                 let u = (a >> sh & 255) as i32;
                 let v = (b >> sh & 255) as i32;
-                rgb[(i * 3 + c) as usize] = (u + (v - u) * f / 255) as u8;
+                rgb[(i * 3 + c) as usize] = (u + (v - u) * f / 254) as u8;
                 c += 1;
             }
             i += 1;
@@ -633,7 +724,7 @@ impl App {
         let mode = ["Q29F", "Q29", "Q61"][self.tier() as usize];
         let s = format!(
             "{} 2^{} {} {}IT {}.{}MS {}PX {}.{}MIPS",
-            GRADIENTS[self.pal as usize].name, self.zoom, mode, self.blocks() * 8 + 8, ms10 / 10, ms10 % 10, self.pixels, rate / 10, rate % 10
+            GRADIENTS[self.pal as usize].name, self.zoom, mode, self.blocks * 8 + 8, ms10 / 10, ms10 % 10, self.pixels, rate / 10, rate % 10
         );
         let ink = self.lightest();
         unsafe {
@@ -691,6 +782,45 @@ impl App {
         }
     }
 
+    /// The pad, as pad.h numbers its buttons: the keys they stand for, and
+    /// how far the stick pans, in 8s.
+    fn pad_keys(&mut self) -> (i32, i32) {
+        self.pad_there = unsafe { sc_pad(self.pad.as_mut_ptr()) } != 0;
+        if !self.pad_there {
+            self.pad = [0; 4];
+        }
+        let held = self.pad[3];
+        let new = held & !self.pad_was;
+        self.pad_was = held;
+        // left face: cycle, up: numbers, L1 R1: palettes, Start: home
+        for (button, key) in [(0, 46), (3, 35), (4, 24), (5, 25), (9, 19)] {
+            if new >> button & 1 != 0 {
+                self.hit[key] = true;
+            }
+        }
+        if held >> 8 & 3 == 3 {
+            self.hit[16] = true; // Select and Start: quit
+        }
+        self.pad_x = Self::stick(self.pad_x, self.pad[0]);
+        self.pad_y = Self::stick(self.pad_y, self.pad[1]);
+        let dx = self.pad_x / 2048 * 8;
+        let dy = self.pad_y / 2048 * 8;
+        self.pad_x -= dx * 256;
+        self.pad_y -= dy * 256;
+        (dx, dy)
+    }
+
+    /// A frame's way at most 6 pixels, slow near the middle.
+    fn stick(sum: i32, axis: i32) -> i32 {
+        let a = axis.abs();
+        if a < DEAD {
+            return 0;
+        }
+        let far = (a - DEAD) * 256 / (32767 - DEAD);
+        let v = (128 + far * far / 256 * 11 + far / 2) / 2;
+        sum + if axis < 0 { -v } else { v }
+    }
+
     /// Whether key a or b is held, or was pressed since last asked.
     fn key(&mut self, a: usize, b: usize) -> bool {
         let on = self.down[a] || self.down[b] || self.hit[a] || self.hit[b];
@@ -709,11 +839,10 @@ impl App {
     /// again, or 0: nothing is held.
     fn act(&mut self) -> i32 {
         let mut slice = 0;
+        let (mut dx, mut dy) = self.pad_keys();
         if self.pressed(1) || self.pressed(16) {
             self.quit = true;
         }
-        let mut dx = 0;
-        let mut dy = 0;
         if self.key(105, 30) {
             dx -= 8;
         }
@@ -730,29 +859,40 @@ impl App {
             self.hud_hide();
             self.pan(dx, dy);
             slice = 14000;
+        } else if self.pad[0].abs() >= DEAD || self.pad[1].abs() >= DEAD {
+            slice = 14000;
         }
         let nearer = self.key(13, 78) | self.key(44, 104);
         let farther = self.key(12, 74) | self.key(45, 109);
+        let pad_nearer = self.pad[2] < -16000 || self.pad[3] & 0x82 != 0;
+        let pad_farther = self.pad[2] > 16000 || self.pad[3] & 0x44 != 0;
         if nearer != farther {
             self.hud_hide();
-            self.zoom_at(nearer, W / 2, H / 2);
+            self.zoom_at(nearer, W / 2, H / 2, false);
             slice = 30000;
+        } else if pad_nearer != pad_farther {
+            // half as fast as the keys
+            self.hud_hide();
+            self.zoom_at(pad_nearer, W / 2, H / 2, true);
+            slice = 60000;
         } else if self.clicks != 0 {
             let near = self.clicks > 0;
             self.clicks += if near { -1 } else { 1 };
             self.hud_hide();
-            self.zoom_at(near, self.mouse_x, self.mouse_y);
+            self.zoom_at(near, self.mouse_x, self.mouse_y, false);
             slice = 30000;
         }
-        if self.pressed(27) && self.detail < 64 {
+        if self.pressed(27) && self.floor < MAX_BLOCKS {
             self.hud_hide();
-            self.detail *= 2;
-            self.rezero = true;
+            self.floor *= 2;
+            self.kept = true;
             self.restart();
         }
-        if self.pressed(26) && self.detail > 1 {
+        if self.pressed(26) && self.floor > 1 {
+            // fewer: only by hand from here, till home
             self.hud_hide();
-            self.detail /= 2;
+            self.floor /= 2;
+            self.auto = false;
             self.forget();
         }
         if self.pressed(34) {
@@ -800,7 +940,9 @@ impl App {
         self.cx = -(3i64 << 59); // -0.75
         self.cy = 0;
         self.zoom = 0;
-        self.detail = 1;
+        self.floor = 0;
+        self.auto = true;
+        self.settled = false;
     }
 
     fn run(&mut self) {
@@ -819,12 +961,15 @@ impl App {
                 break;
             }
             if self.cycling {
-                self.turn = (self.turn + 1) % 255;
+                self.turn = (self.turn + 1) % 254;
                 self.show_palette();
             }
             let slice = if slice == 0 && self.cycling { 33000 } else { slice };
-            if slice != 0 {
-                unsafe { sc_slice(slice) };
+            // a pad's stick is never quite still, so it doesn't raise SIGIO:
+            // it is looked at now and then
+            let look = if slice == 0 && self.pad_there { 16000 } else { slice };
+            if look != 0 {
+                unsafe { sc_slice(look) };
             }
             if !self.done {
                 self.render();
@@ -845,23 +990,28 @@ impl App {
         for ch in s.bytes() {
             let t = unsafe { sc_now_us() };
             match ch {
-                b'+' => self.zoom_at(true, W / 2, H / 2),
-                b'-' => self.zoom_at(false, W / 2, H / 2),
+                b'+' => self.zoom_at(true, W / 2, H / 2, false),
+                b'-' => self.zoom_at(false, W / 2, H / 2, true),
                 b'h' => self.pan(-8, 0),
                 b'l' => self.pan(8, 0),
                 b'k' => self.pan(0, -8),
                 b'j' => self.pan(0, 8),
                 b'<' | b'>' => {
                     // corners, as the mouse can ask for
-                    self.zoom_at(false, if ch == b'<' { 0 } else { W - 1 }, if ch == b'<' { 0 } else { H - 1 })
+                    self.zoom_at(false, if ch == b'<' { 0 } else { W - 1 }, if ch == b'<' { 0 } else { H - 1 }, false)
                 }
-                b'.' => self.render(),
+                b'1' => self.render(), // one sweep
+                b'.' => {
+                    while !self.done {
+                        self.render();
+                    }
+                }
                 _ => {}
             }
             let us = unsafe { sc_now_us() }.wrapping_sub(t);
             println!(
-                "{} {} us, zoom {} tier {}, {} pixels iterated, {} iterations",
-                ch as char, us, self.zoom, self.tier(), self.get(DONE), self.get(ITERS)
+                "{} {} us, zoom {} tier {}, limit {}, {} pixels iterated, {} iterations",
+                ch as char, us, self.zoom, self.tier(), self.blocks * 8 + 8, self.pixels, self.get(ITERS)
             );
         }
     }
@@ -996,6 +1146,8 @@ fn main() {
         } else {
             println!("usage: glassbrot [--at RE IM ZOOM] [--exact] [--palette N] [--script KEYS] [--shot FILE]");
             println!("arrows/wasd pan, + - or z x zoom, mouse: click or wheel zooms there,");
+            println!("pad: stick pans, A B or right stick zoom, L1 R1 palettes, X cycle, Y numbers,");
+            println!("Start home, Select+Start quit;");
             println!("[ ] iterations, p o 1-0 palettes, , . bands, c cycle colours, g guessing, h numbers, r home, q quit");
             return;
         }
