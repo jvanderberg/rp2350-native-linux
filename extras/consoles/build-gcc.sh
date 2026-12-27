@@ -3,6 +3,11 @@
 # build-gcc.sh OUT [--test|--unstripped]. Host tests need only GCC and the
 # pinned archives. The extras packager checks and strips all ELFs together.
 set -euo pipefail
+export GLASS_UTEXT=${GLASS_UTEXT:-1}
+case $GLASS_UTEXT in
+    0|1) ;;
+    *) echo 'Set GLASS_UTEXT to 0 or 1' >&2; exit 2;;
+esac
 src=$(cd "$(dirname "$0")" && pwd)
 case ${2:-} in
     ""|--unstripped|--test) ;;
@@ -52,7 +57,7 @@ for core in nes snes; do
     fi
     if [ "${2:-}" = --test ]; then continue; fi
     ldflags="-Wl,--gc-sections,--defsym=__atrans_stack=0x10000"
-    if [ "${GLASS_UTEXT:-}" = 1 ]; then
+    if [ "$GLASS_UTEXT" = 1 ]; then
         "$src/glass-ld.sh"
         ldflags="$ldflags -T glass.ld"
     fi

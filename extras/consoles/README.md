@@ -82,8 +82,7 @@ reads the bytes directly into emulator memory.
 
 The host can also load a 4 MiB standard HiROM cartridge with no extra chip.
 Keep the matching empty `snes-4m` template on the host beside `play-snes`
-or in `out/consoles/`. For the optional SRAM build, set
-`GLASS_SNES_4M=$PWD/out/consoles/glass/snes-4m`.
+or in `out/consoles/`.
 The launcher puts the last MiB in a read-only section of a temporary
 executable, verifies its SHA-256 on the board, and feeds the first 3 MiB
 to the emulator on stdin. The temporary executable lives in a private
@@ -126,24 +125,17 @@ COPYFILE_DISABLE=1 tar -C out/consoles -cf - nes snes play CoralRush.sfc nes-lic
     ssh root@ADDRESS 'mkdir -p /mnt/sd/extras/consoles && tar -C /mnt/sd/extras/consoles -xf - && sync'
 ```
 
-### Optional kernel with SRAM for the emulators
+### Matching firmware
 
-The default binaries run on the standard kernel. To put interpreter code
-in on-chip SRAM while HDMI is enabled, build a matching kernel and pair
-of executables.
+The release and local builds put hot emulator code in the 80 KiB SRAM
+window below the HDMI framebuffer. Install the matching firmware when
+upgrading the extras. Check for `text glass 20029000-2003d000` in
+`/proc/sram`. Quit one emulator before starting another, since NES,
+SNES and Mac share the same code window.
 
-```sh
-GLASS_UTEXT=1 ./run-build.sh kernel
-GLASS_UTEXT=1 ./extras/consoles/build.sh
-```
-
-This kernel keeps fewer kernel functions in SRAM and reserves 80 KiB at
-`0x20029000` for one ATRANS executable at a time. The ordinary SRAM
-BusyBox variant is unavailable with this layout. Install the kernel and
-its matching device tree together. Verify that `cat /proc/sram` reports
-`text glass 20029000-2003d000` before installing the executables from
-`out/consoles/glass`. They require this layout. Rebuild both without
-`GLASS_UTEXT` to return to the standard configuration.
+For a custom build, `./run-build.sh kernel` builds the kernel and device
+tree together. Install both. To target older firmware without this window,
+run `GLASS_UTEXT=0 ./extras/consoles/build.sh`. Output paths stay the same.
 
 ### Tests without cartridges
 

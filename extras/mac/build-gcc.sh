@@ -2,6 +2,11 @@
 # SPDX-License-Identifier: MIT
 # Build in the Linux container, or run just the host tests with --test.
 set -euo pipefail
+export GLASS_UTEXT=${GLASS_UTEXT:-1}
+case $GLASS_UTEXT in
+    0|1) ;;
+    *) echo 'Set GLASS_UTEXT to 0 or 1' >&2; exit 2;;
+esac
 src=$(cd "$(dirname "$0")" && pwd)
 case ${2:-} in
     ""|--unstripped|--test|--profile|--sample) ;;
@@ -85,7 +90,7 @@ if [[ ${2:-} == --profile ]]; then
     /q/qemu-arm-static ./mac --benchmark /train/Plus.rom /train/Boot.dsk
     flags+=(-fprofile-use="$work/profile" -fprofile-correction -Werror=missing-profile)
 fi
-if [[ ${GLASS_UTEXT:-} == 1 ]]; then
+if [[ $GLASS_UTEXT == 1 ]]; then
     sed '/^  \.note\.gnu\.build-id/i\
   INCLUDE glass-ram.ld' /native/atrans/atrans-v3.ld > glass.ld
     cp "$src/glass-ram.ld" .
@@ -96,11 +101,9 @@ if [[ ${GLASS_UTEXT:-} == 1 ]]; then
     fi
     grep -q 'INCLUDE glass-ram.ld' glass.ld
     flags+=(-T glass.ld -Wl,-Map=mac.map)
-    mkdir -p "$dest/glass"
-    dest="$dest/glass"
 fi
 atrans-gcc "${flags[@]}" "$src/mac.c" "${core[@]}" -lm -o mac
-if [[ -f mac.map ]]; then cp mac.map "$dest/$target.map"; fi
+if [[ -f mac.map && ${2:-} != --unstripped ]]; then cp mac.map "$dest/$target.map"; fi
 if [ "${2:-}" != --unstripped ]; then
     prefix=arm-atrans-linux-musleabi
     OBJDUMP=$prefix-objdump READELF=$prefix-readelf python3 /native/atrans/check-atrans.py mac

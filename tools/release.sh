@@ -22,6 +22,10 @@ STUB=boot/target/thumbv8m.main-none-eabihf/release/nativeboot
 for f in $STUB out/xip.romfs out/rp2350.dtb out/rootfs.squashfs out/xipImage out/atrans-sysroot.tar.gz; do
   need_file $f 'Run ./build-all.sh first.'
 done
+grep -qx CONFIG_RP2350_GLASS_UTEXT=y out/linux.config || {
+  echo 'Release emulators need the Glass SRAM kernel. Run ./run-build.sh kernel with default settings.' >&2
+  exit 1
+}
 need_tool python3 'Install Python 3.'
 need_file tinyrust/build.sh 'Run: git submodule update --init tinyrust'
 need_file mmbasic-anywhere/ports/linux_rp2350/Makefile 'Run: git submodule update --init mmbasic-anywhere'

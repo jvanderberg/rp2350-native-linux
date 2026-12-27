@@ -7,7 +7,7 @@
 # Buildroot checkout in src/buildroot (cloned at BR_TAG below when missing);
 # build trees go in the work volume (WORK_VOLUME, default
 # rp2350-native-work) under /work/arm-*.
-# GLASS_UTEXT=1 reserves 80 KiB for ATRANS code below the HDMI display.
+# GLASS_UTEXT=0 restores the older BusyBox layout. SRAM_DATA also uses it.
 # SRAM_DATA=1 links the kernel's .data/.bss into SRAM (linux-sram-data.fragment).
 # NATIVE_TAG=name builds in trees of its own (see build.sh), for parallel work.
 set -euo pipefail
@@ -17,8 +17,9 @@ cd "$(dirname "$0")"
 BR_TAG=2026.08.1
 BR_REV=7fdeadb3b9f12f78e5fccca914d7fef47090ab9a
 case ${GLASS_UTEXT:-} in
-  ""|1) ;;
-  *) echo "Set GLASS_UTEXT=1 or leave it unset" >&2; exit 2;;
+  "") GLASS_UTEXT=1; [[ -z ${SRAM_DATA:-} ]] || GLASS_UTEXT=0;;
+  0|1) ;;
+  *) echo "Set GLASS_UTEXT to 0 or 1" >&2; exit 2;;
 esac
 stage=${1:-all}
 case "$stage" in all|rootfs|kernel) ;; *) echo "Usage: $0 [all|rootfs|kernel]" >&2; exit 2;; esac

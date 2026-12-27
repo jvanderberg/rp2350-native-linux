@@ -154,23 +154,22 @@ Linux image, `./load.sh --stub-only` builds and installs just the boot
 stub. A fresh install needs the full
 [firmware](../../README.md#building-from-scratch).
 
-### Faster build for boards with executable SRAM
+### Matching firmware and optional profiling
 
-Build the kernel and its device tree together with
-`GLASS_UTEXT=1 ./run-build.sh kernel`. Install the pair and verify
-that `cat /proc/sram` reports `text glass 20029000-2003d000` before
-using the SRAM executable. This reserves 80 KiB for program code
-separately from the two display pages and the ROM cache.
+The default build places CPU code in the 80 KiB SRAM window below the
+display pages. Install the matching firmware and check for
+`text glass 20029000-2003d000` in `/proc/sram`. Quit NES or SNES before
+launching Mac. For older firmware use `GLASS_UTEXT=0 ./extras/mac/build.sh`.
+
+To train the compiler with your own media, run
 
 ```sh
-GLASS_UTEXT=1 ./extras/mac/build.sh --profile path/to/Plus.rom path/to/Boot.dsk
+./extras/mac/build.sh --profile path/to/Plus.rom path/to/Boot.dsk
 ```
 
 This builds an instrumented ARM executable, runs the fixed replay under
 QEMU with the two files mounted read-only, then compiles again with the
-collected profile. Copy `out/mac/glass/mac` to the card as `extras/mac/mac`.
-For a standard kernel, omit `GLASS_UTEXT=1` and use `out/mac/mac`. Omit
-`--profile` and both paths to build without Mac media.
+collected profile. Both builds write `out/mac/mac`.
 
 ### Tests and dependencies
 

@@ -167,6 +167,7 @@ about 3%, within run-to-run noise: kernel data is not where the misses are.
 
 ### The free SRAM: kernel stacks and the shell's hot code
 
+These measurements use the older `GLASS_UTEXT=0` layout.
 Without the HDMI display, the 168 KiB of SRAM between the kernel's hot code
 and the I/O area goes to what misses the XIP cache most
 ([memory.md](memory.md#the-free-sram)): thirteen 8 KiB kernel stacks for

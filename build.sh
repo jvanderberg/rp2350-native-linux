@@ -53,7 +53,7 @@ kernel() {
   make ARCH=arm CROSS_COMPILE=$CROSS tinyconfig
   scripts/kconfig/merge_config.sh -m .config /native/linux.fragment /native/linux-devices.fragment /native/linux-pins.fragment \
     ${SRAM_DATA:+/native/linux-sram-data.fragment}
-  if [[ -n ${GLASS_UTEXT:-} ]]; then
+  if [[ ${GLASS_UTEXT:-1} == 1 ]]; then
     # Keep the highest-ranked kernel functions and all section markers.
     # apply.sh refreshes the full list on every build.
     scripts/config --enable RP2350_GLASS_UTEXT
@@ -78,7 +78,7 @@ kernel() {
   # the display off. With SRAM_DATA that is expected (a warning); with the
   # hot code alone it is a hot list (linux/mach-rp2350/sram-text.lds.inc)
   # that, with the linker's veneers, outgrew its room: an error
-  if [[ -n ${GLASS_UTEXT:-} ]]; then
+  if [[ ${GLASS_UTEXT:-1} == 1 ]]; then
     # The MTD keeps 4 KiB, followed by alignment to an 8 KiB stack slot.
     if ! grep -qx CONFIG_RP2350_GLASS_UTEXT=y .config || (( sram > 0x20027000 )); then
       echo "build.sh: kernel configuration or SRAM footprint incompatible with GLASS_UTEXT" >&2

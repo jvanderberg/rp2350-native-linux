@@ -5,11 +5,6 @@ set -euo pipefail
 cd "$(dirname "$0")/../.."
 . tools/preflight.sh
 dir="$PWD/out/consoles"
-case ${GLASS_UTEXT:-} in
-    1) dir="$dir/glass";;
-    "") ;;
-    *) echo 'Set GLASS_UTEXT=1 or leave it unset' >&2; exit 2;;
-esac
 mkdir -p "$dir"
 docker run --rm -v "$PWD:/native:ro" -v "$dir:/out" -v "$WORK_VOLUME:/work:ro" \
     -e GLASS_UTEXT="${GLASS_UTEXT:-}" --user "$(id -u):$(id -g)" "$BUILD_IMAGE" \

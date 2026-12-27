@@ -41,9 +41,15 @@ test -f $W/extras/consoles/build-gcc.sh || {
 chmod -R u+w $W/extras
 export PATH=$A:/work/pins-host:$PATH TMPDIR=$W/tmp
 cd $W/extras
-# Build standard players and an empty streaming template from scratch.
-GLASS_UTEXT='' consoles/build-gcc.sh consoles --unstripped
-GLASS_UTEXT='' mac/build-gcc.sh mac --unstripped
+# Match the release kernel and check all four executable names before stripping.
+export GLASS_UTEXT=1
+consoles/build-gcc.sh consoles --unstripped
+mac/build-gcc.sh mac --unstripped
+for player in consoles/nes consoles/snes consoles/snes-4m mac/mac; do
+    "$A/arm-atrans-linux-musleabi-readelf" -lW "$player" |
+        awk '$1 == "LOAD" && $3 == "0x20029000" { found = 1 } END { exit !found }' ||
+        { echo "extras-gcc: missing Glass SRAM segment in $player" >&2; exit 1; }
+done
 for d in games maze pulse samples httpd tm xterm mc xedit; do
 	CC=atrans-gcc CFLAGS="-O2 -Wall" sh $d/build.sh
 done
