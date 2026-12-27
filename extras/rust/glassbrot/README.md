@@ -24,7 +24,7 @@ compiled on the board by tinyrust (about 12 s).
 |---|---|
 | left stick, D-pad | pan, the stick faster further out |
 | down or right face button (A, B), R2 or L2, right stick | zoom in, out |
-| L1, R1 | palettes |
+| L1, R1; Select | previous, next palette; next |
 | left and up face buttons (X, Y) | cycle the colours, numbers on or off |
 | Start; Select and Start | home; quit |
 

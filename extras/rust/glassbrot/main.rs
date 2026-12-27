@@ -792,8 +792,9 @@ impl App {
         let held = self.pad[3];
         let new = held & !self.pad_was;
         self.pad_was = held;
-        // left face: cycle, up: numbers, L1 R1: palettes, Start: home
-        for (button, key) in [(0, 46), (3, 35), (4, 24), (5, 25), (9, 19)] {
+        // left face: cycle, up: numbers, L1, R1 and Select:
+        // palettes, Start: home
+        for (button, key) in [(0, 46), (3, 35), (4, 24), (5, 25), (8, 25), (9, 19)] {
             if new >> button & 1 != 0 {
                 self.hit[key] = true;
             }
@@ -1146,7 +1147,7 @@ fn main() {
         } else {
             println!("usage: glassbrot [--at RE IM ZOOM] [--exact] [--palette N] [--script KEYS] [--shot FILE]");
             println!("arrows/wasd pan, + - or z x zoom, mouse: click or wheel zooms there,");
-            println!("pad: stick pans, A B or right stick zoom, L1 R1 palettes, X cycle, Y numbers,");
+            println!("pad: stick pans, A B or right stick zoom, L1 R1 Select palettes, X cycle, Y numbers,");
             println!("Start home, Select+Start quit;");
             println!("[ ] iterations, p o 1-0 palettes, , . bands, c cycle colours, g guessing, h numbers, r home, q quit");
             return;
