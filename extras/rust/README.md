@@ -13,6 +13,11 @@ around them while they were open.
 | [`stackfall/`](stackfall/README.md) | [`../games/stackfall.c`](../games/stackfall.c), the falling-block game | about 1,200 lines, with a C terminal helper | its `--demo` output matches the C game's byte for byte |
 | [`xasteroids/`](xasteroids/README.md) | [`../games/xasteroids.c`](../games/xasteroids.c), asteroids in an X11 window | about 3,000 lines; speaks X11 itself, no Xlib | 200 frames in 10.4 s against the glass display's X server, as the C build |
 
+[`glassbrot/`](glassbrot/README.md) isn't a port: a Mandelbrot explorer on
+the HDMI display, 320x200 in 256 colours, about 2,000 lines with a C helper
+for the display. tinyrust has no `asm!`, so it assembles its inner loops
+(7 cycles an iteration) when it starts.
+
 ## Building
 
 Each directory's `build.sh` compiles the port with tinyrust on the board. It
@@ -21,7 +26,7 @@ uses tinyrust's board tree in `/mnt/sd/extras/tinyrust/`, or in
 `/mnt/sd/.tinyrust-tmp`. The release's extras zip has the tree as
 `extras/tinyrust/`, so unzipping it onto the card puts it there;
 [`tinyrust-board/pack-board.sh`](../../tinyrust-board/README.md) makes it
-from a checkout. The zip also has each port prebuilt (`mc/mc` and so on):
+from a checkout. The zip also has each program prebuilt (`mc/mc` and so on):
 the host's tinyrust compiles it to an object and the ATRANS gcc links that
 with the same std and runtime ([`tools/release.sh`](../../tools/release.sh)),
 so `build.sh` is only needed after changing the source:
