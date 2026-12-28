@@ -3,8 +3,10 @@
 //! for its typed pins (pin.rs, `set_function`); and what each pin may be.
 //!
 //! The function numbers are the RP2350 datasheet's (Table 646, "GPIO
-//! function select"): F1 SPI, F5 SIO, F6 PIO0, F9 QMI CS1n (on GP0, GP8,
-//! GP19 and GP47 only); 0x1f is "no function".
+//! function select"): F1 SPI, F3 I2C, F5 SIO, F6 PIO0, F9 QMI CS1n (on GP0,
+//! GP8, GP19 and GP47 only) or a clock output (`gpout`); 0x1f is "no
+//! function". What each pin can be, without the hardware, is setup-ui's
+//! (`setup_ui::pins`), which Linux's `config` shares.
 
 use core::ptr::{read_volatile, write_volatile};
 
@@ -39,9 +41,6 @@ const PAD_DRIVE: u32 = 3 << PAD_DRIVE_LSB;
 const PAD_IE: u32 = 1 << 6;
 const PAD_OD: u32 = 1 << 7;
 const PAD_ISO: u32 = 1 << 8;
-
-/// The pins the QMI's second chip select (the PSRAM's) can be on.
-pub const CS1_PINS: [u8; 4] = [0, 8, 19, 47];
 
 #[inline(always)]
 fn rd(a: usize) -> u32 {
@@ -169,34 +168,6 @@ impl embedded_hal::digital::OutputPin for Out {
     }
 }
 
-// ---- SPI pins --------------------------------------------------------------------
+// ---- what pins are (setup-ui's pin metadata, shared with Linux's `config`) --
 
-/// What an SPI function pin is (RX, CSn, SCK, TX repeat every 4 pins).
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum SpiRole {
-    Rx = 0,
-    Cs = 1,
-    Sck = 2,
-    Tx = 3,
-}
-
-/// Which SPI block (0 or 1) a pin's F1 function belongs to: they alternate
-/// every 8 pins (GP0-7 SPI0, GP8-15 SPI1, ...).
-pub fn spi_block(pin: u8) -> u8 {
-    (pin / 8) % 2
-}
-
-pub fn spi_role(pin: u8) -> SpiRole {
-    match pin % 4 {
-        0 => SpiRole::Rx,
-        1 => SpiRole::Cs,
-        2 => SpiRole::Sck,
-        _ => SpiRole::Tx,
-    }
-}
-
-/// The next pin the chip has, wrapping.
-#[allow(dead_code)]
-pub fn next_pin(from: u8, dir: i8) -> u8 {
-    (from as i16 + dir as i16).rem_euclid(count() as i16) as u8
-}
+pub use setup_ui::pins::{CS1_PINS, gpout, i2c_pair};

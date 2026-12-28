@@ -52,12 +52,12 @@ writes it: Linux's flash routine refuses that sector.
 | Flash/PSRAM clock | full, up to 116 MHz (the default), or reduced, up to 88 MHz: the QMI's lines can be loud enough on some boards to cut the Wi-Fi's receive rate (at 336 MHz, reduced gives 84 MHz instead of 112) |
 | SD card | MISO, CS, SCK, MOSI: any four pins, in any order (GP8–11 by default). Left and right step through the blocks of four in the SPI order (GP0–3, GP4–7, ... GP44–47), which run on that block's SPI0 or SPI1; Enter types any four, e.g. `5 2 4 3` for an SD adapter plugged straight into a header. Pins off the SPI order run on PIO0 ([SD card](#sd-card)) |
 | SD card clock | Safe, Slow, Normal (the default), Fast or Super, each shown with the clock it gives at the CPU speed chosen: about 12.5 and 25 MHz (the card's default-speed mode), about 50 MHz (its high-speed mode), then overclocked for a card and wiring that take it ([SD card](#sd-card)) |
-| Wi-Fi radio | WL_ON, DIO, CS, CLK: any pins, with DIO and CLK both in GP0–31 or both in GP16–47 (PIO0 sees 32 at a time; an SD card on PIO0 has to share that window) |
+| Wi-Fi radio | none on a board without one (the Fruit Jam), or WL_ON, DIO, CS, CLK: any pins, with DIO and CLK both in GP0–31 or both in GP16–47 (PIO0 sees 32 at a time; an SD card on PIO0 has to share that window) |
 | Wi-Fi network | name and WPA passphrase (none for an open network) |
 | Root password | none (the default: root logs in without one), or a password typed twice, kept as its SHA-256-crypt hash only ([below](#the-root-password)). Picking a board or restoring the defaults keeps it |
 | Display | off, or an HDMI mode ([HDMI display and USB keyboards](display.md)) |
 | HDMI pins | the + pins of the CK, D0, D1 and D2 pairs in GP12–19 (the DVI Sock's by default; `14 18 16 12` for Adafruit's 22-pin HSTX FPC and its DVI adapter) |
-| I2S audio | off (the default), or `LRC BCLK DIN` for a 3-pin I2S DAC/amplifier such as a MAX98357A: any three distinct pins within one 32-GPIO PIO window (GP0–31 or GP16–47); Enter types the three pins (empty turns it off). Reserved and named (`I2S_LRC`, `I2S_BCLK`, `I2S_DIN`) for Linux and passed in `/chosen/rp2350,i2s-pins` |
+| I2S audio | off (the default), or `LRC BCLK DIN` for a 3-pin I2S DAC/amplifier such as a MAX98357A, or the board's own codec (the Fruit Jam's TLV320DAC3100): any three distinct pins within one 32-GPIO PIO window (GP0–31 or GP16–47); Enter types the three pins (empty turns it off). Reserved and named (`I2S_LRC`, `I2S_BCLK`, `I2S_DIN`) for Linux and passed in `/chosen/rp2350,i2s-pins` |
 | USB port (Linux) | the console (always composite console + USB Ethernet; USB Ethernet backs `eth0` when Wi-Fi is off or unconfigured), or keyboards (only with the display on) |
 | Setup countdown | 0–60 s, 10 by default |
 
@@ -135,25 +135,28 @@ pins are its wiring: setup dims their lines and won't change them, and a
 saved config takes them from the board when it loads. What the board
 doesn't have stays settable: on a board with no SD slot or HSTX connector,
 the SD card's and the HDMI pins are wherever the card or adapter is
-wired. The generic board's pins can all be changed. The board stays in the config (`boot/src/boards.rs`) and
+wired. The generic board's pins can all be changed. The board stays in the config (`boot/setup-ui/src/boards.rs`,
+shared by the stub's setup and Linux's `config`) and
 also decides what the config's pins don't: power switches core 1 turns on
-at the start of the boot and keeps from Linux, where Linux's I2C1 and SPI0
+at the start of the boot and keeps from Linux, the audio codec the stub sets
+up ([I2S audio](#i2s-audio)), where Linux's I2C0, I2C1 and SPI0
 are, the device tree's `model`, and names for the board's other pins in
 `gpio-line-names`. One kernel and device tree serve every board: the stub
 rewrites the tree for it ([fdt.rs](../boot/src/fdt.rs)).
 
-| | Pico 2 W wiring (generic) | SparkFun IoT RedBoard RP2350 | Pimoroni Pico LiPo 2 XL W |
-|---|---|---|---|
-| PSRAM CS | found at boot | GP47 | GP47 |
-| SD card | GP8–11 (SPI1) | GP8–11 (SPI1), card detect on GP2 (low: a card) | no slot: settable (GP8–11 at first) |
-| Wi-Fi WL_ON, DIO, CS, CLK | GP23, 24, 25, 29 | GP24, 38, 36, 37 | GP23, 24, 25, 29 |
-| HDMI CK+, D0+, D1+, D2+ | DVI Sock: 14, 12, 18, 16 | Adafruit HSTX FPC: 14, 18, 16, 12 | no connector: settable (DVI Sock at first) |
-| Power switch (core 1, high) | none | GP7: the 3.3V_P regulator (SD card, Qwiic port and its pull-ups, RGB LED) | none |
-| Linux I2C0 SDA, SCL | GP4, 5 | GP4, 5 (Qwiic, the MAX17048 fuel gauge at 0x36) | GP4, 5 (Qw/ST) |
-| Linux I2C1 SDA, SCL | GP6, 7 | GP30, 31 (header D4, D5) | GP2, 3 |
-| Linux SPI0 RX, CS, SCK, TX | GP16–19 | GP20–23 (header D12, D10, D13, D11) | GP32–35 (the SP/CE connector) |
-| Linux ADC | GP40–47 | GP40–46 (A0–A5, and GP46: the input voltage × 10/51.2); GP47 is the PSRAM's | GP40–46 (GP40–42 joined to GP26–28 through 1 kΩ, the header's A0–A2; GP43: the battery ÷ 3); GP47 is the PSRAM's |
-| Other pins, named for Linux | | GP3 RGB_LED (WS2812), GP6 BATT_ALERT, GP25 STAT_LED, GP26 5V_SRC, GP27 BATT_PWR, GP39 USER_BTN (low: pressed) | GP30 USER_SW (the BOOT button, low: pressed), GP36 SPCE_BL (SP/CE PWRKEY/BL), GP43 VBAT_SENSE |
+| | Pico 2 W wiring (generic) | SparkFun IoT RedBoard RP2350 | Pimoroni Pico LiPo 2 XL W | Adafruit Fruit Jam |
+|---|---|---|---|---|
+| PSRAM CS | found at boot | GP47 | GP47 | GP47 |
+| SD card | GP8–11 (SPI1) | GP8–11 (SPI1), card detect on GP2 (low: a card) | no slot: settable (GP8–11 at first) | GP34–36, 39 (SPI0), card detect on GP33 (low: a card) |
+| Wi-Fi WL_ON, DIO, CS, CLK | GP23, 24, 25, 29 | GP24, 38, 36, 37 | GP23, 24, 25, 29 | none: its ESP32-C6 has no driver, so `eth0` is USB Ethernet |
+| HDMI CK+, D0+, D1+, D2+ | DVI Sock: 14, 12, 18, 16 | Adafruit HSTX FPC: 14, 18, 16, 12 | no connector: settable (DVI Sock at first) | DVI port: 13, 15, 17, 19; the display on (640x480) at first |
+| I2S audio LRC, BCLK, DIN | settable (off at first) | settable (off at first) | settable (off at first) | GP27, 26, 24: the TLV320DAC3100 (headphone jack and speaker), its MCLK on GP25 |
+| Power switch (core 1, high) | none | GP7: the 3.3V_P regulator (SD card, Qwiic port and its pull-ups, RGB LED) | none | GP22: PERIPH_RESET (the codec and the ESP32-C6) |
+| Linux I2C0 SDA, SCL | GP4, 5 | GP4, 5 (Qwiic, the MAX17048 fuel gauge at 0x36) | GP4, 5 (Qw/ST) | GP20, 21 (STEMMA QT, and the codec at 0x18) |
+| Linux I2C1 SDA, SCL | GP6, 7 | GP30, 31 (header D4, D5) | GP2, 3 | GP6, 7 (header D6, D7) |
+| Linux SPI0 RX, CS, SCK, TX | GP16–19 | GP20–23 (header D12, D10, D13, D11) | GP32–35 (the SP/CE connector) | none: SPI0 is the SD card's |
+| Linux ADC | GP40–47 | GP40–46 (A0–A5, and GP46: the input voltage × 10/51.2); GP47 is the PSRAM's | GP40–46 (GP40–42 joined to GP26–28 through 1 kΩ, the header's A0–A2; GP43: the battery ÷ 3); GP47 is the PSRAM's | GP40–46 (A0–A5, and GP46: the ESP32-C6's CS); GP47 is the PSRAM's |
+| Other pins, named for Linux | | GP3 RGB_LED (WS2812), GP6 BATT_ALERT, GP25 STAT_LED, GP26 5V_SRC, GP27 BATT_PWR, GP39 USER_BTN (low: pressed) | GP30 USER_SW (the BOOT button, low: pressed), GP36 SPCE_BL (SP/CE PWRKEY/BL), GP43 VBAT_SENSE | GP0 BUTTON1, GP4 BUTTON2, GP5 BUTTON3, GP29 LED, GP32 NEOPIXEL, GP33 SD_DETECT; unused: GP1, 2, 11 (USB-A host D+, D−, 5 V), GP3, 8, 9, 23, 28, 30, 31, 46 (the ESP32-C6), GP37, 38 (SD DAT1, DAT2) |
 
 The RedBoard's pins are from SparkFun's schematic
 ([SparkFun_IoT_RedBoard-RP2350](https://github.com/sparkfun/SparkFun_IoT_RedBoard-RP2350),
@@ -170,6 +173,14 @@ CLK, MOSI, CS, 3V3) fits the header as it is, as GND is every fifth pin:
 plugged into pins 4–8 with GND on pin 8 and its 3V3 pin off the header and
 wired to 3V3 (pin 36), it is CS GP2, MOSI GP3, CLK GP4, MISO GP5, SD pins
 `5 2 4 3`, on PIO0 (Linux's I2C0 and I2C1 go off).
+
+The Fruit Jam's are from CircuitPython's board definition
+([adafruit_fruit_jam](https://github.com/adafruit/circuitpython/tree/main/ports/raspberrypi/boards/adafruit_fruit_jam)).
+It has no CYW43 radio: the Wi-Fi lines are locked at none and the network
+is USB Ethernet. Its USB-A ports are PIO-USB, which nothing drives: the
+USB-C port is the console and USB Ethernet. Its audio
+can be turned off in setup (Enter on the I2S audio line), which leaves
+GP24–27 to Linux.
 
 **ADC channels.** When core 1 has some of GP40–47 (a PSRAM chip select on
 GP47), the stub clears their bits in the ADC node's `raspberrypi,channels`;
@@ -560,6 +571,41 @@ Linux's `/dev/pio2` node and enabling `sound@20068300`
 (`linux/drivers/rp2350/rp2350-sound.c`). After about 1 s of silence, core 1
 halts PIO2 SM0 and DMA with all three lines low so amplifiers such as the
 MAX98357A drop into standby until the next sound command arrives.
+
+A board with an I2C codec (the Fruit Jam's TLV320DAC3100) needs it set up
+first: core 0 does it at boot, before it starts core 1 and the sound engine
+(`boot/src/codec.rs`, the register sequence in `boot/tlv320`), and setup's
+I2S test does it before its tone (with the DACs at 0 dB, not −20). The
+codec's MCLK is the 12 MHz crystal on a GPOUT clock pin; its PLL makes
+32 kHz from it exactly, and the PIO's BCLK is in step with it. It drives
+the headphone jack and the speaker, the DACs' volume at −20 dB. The stub
+then lets go of the codec's I2C pins: they are Linux's I2C0.
+
+The boot log says how it went. Before any register it checks that MCLK
+toggles on its pin and that SDA and SCL are high; then it writes the
+sequence, and reads DAC flag register 1 (page 0, 0x25) until both DACs are
+powered, which they are only with MCLK and the PLL running:
+
+```
+nativeboot: TLV320DAC3100 (I2C GP20/GP21, MCLK GP25): set up, DAC flags 0xNN
+```
+
+(bits 7 and 3 the left and right DACs, 5 and 1 the headphone drivers, 4
+the speaker's).
+
+A failure names the register it was on, the I2C controller's abort reasons
+(`TX_ABRT_SOURCE`: bit 0, no ACK at the address; bit 3, a data byte not
+ACKed; bit 12, arbitration lost) and the lines' levels, e.g.
+`no ACK at its address (still in reset? not on these pins?) at page 0
+register 0x00, TX_ABRT_SOURCE 0x1, SDA 1, SCL 1: no sound`. Under Linux
+the codec is on `/dev/i2c-0` (`i2c-tools`); the stub leaves it on page 0:
+
+```
+i2cdetect -y 0              # 0x18 answers?
+i2cget -y 0 0x18 0x25       # DAC flags: 0x80/0x08 left/right DAC, 0x20/0x02 HPL/HPR, 0x10 speaker
+i2cget -y 0 0x18 0x2c       # 0x80/0x40: HPL/HPR short circuit (sticky)
+i2cset -y 0 0x18 0x41 0x00; i2cset -y 0 0x18 0x42 0x00   # DACs to 0 dB
+```
 
 Linux exposes `/dev/sound` (`extras/lib/rp2350-sound.h`), owned by one
 process at a time:

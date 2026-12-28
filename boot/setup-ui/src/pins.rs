@@ -28,6 +28,34 @@ pub const fn spi_role(pin: u8) -> SpiRole {
     }
 }
 
+/// Which I2C block (0 or 1) a pin's F3 function belongs to: SDA on even
+/// pins, SCL on odd, the blocks alternating every 2 pins (GP0/1 I2C0,
+/// GP2/3 I2C1, GP4/5 I2C0, ...).
+pub const fn i2c_block(pin: u8) -> u8 {
+    (pin / 2) % 2
+}
+
+/// The I2C block whose SDA and SCL `sda` and `scl` are, if they are one's.
+pub const fn i2c_pair(sda: u8, scl: u8) -> Option<u8> {
+    if sda.is_multiple_of(2) && !scl.is_multiple_of(2) && i2c_block(sda) == i2c_block(scl) {
+        Some(i2c_block(sda))
+    } else {
+        None
+    }
+}
+
+/// The clock generator (CLK_GPOUT0-3) a pin's clock output function (F9)
+/// sends out, if it has one.
+pub const fn gpout(pin: u8) -> Option<u8> {
+    match pin {
+        13 | 21 => Some(0),
+        15 | 23 => Some(1),
+        24 => Some(2),
+        25 => Some(3),
+        _ => None,
+    }
+}
+
 /// Whether `pin` exists on a chip with `gpio_count` GPIOs (30 for RP2350A, 48 for RP2350B).
 pub const fn exists(pin: u8, gpio_count: u8) -> bool {
     pin < gpio_count
