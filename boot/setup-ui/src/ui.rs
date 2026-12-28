@@ -290,7 +290,7 @@ impl Item {
                 "HDMI output mode (uses 172 KiB SRAM). Off reclaims that SRAM for BusyBox code and kernel stacks."
             }
             Item::HdmiPins => {
-                "HSTX + pins for CK D0 D1 D2 (DVI Sock: 14 12 18 16; Adafruit: 14 18 16 12)."
+                "HSTX + pins for CK D0 D1 D2, a board's own at first (DVI Sock: 14 12 18 16; Adafruit: 14 18 16 12)."
             }
             Item::I2sPins => {
                 "I2S amp (MAX98357A) pins: LRC BCLK DIN (all in GP0-31 or GP16-47), blank = off. Board audio: on/off."
@@ -579,7 +579,6 @@ impl State {
             Item::WifiPins => self.cfg.board_fixed() || !self.cfg.radio(),
             Item::WifiEnable | Item::Ssid | Item::Pass | Item::TestRadio => !self.cfg.radio(),
             Item::SdPins => self.cfg.board_fixed() && self.cfg.board().sd.is_some(),
-            Item::HdmiPins => self.cfg.board_fixed() && self.cfg.board().hdmi.is_some(),
             Item::UsbPort => self.cfg.display == 0 && self.cfg.usb == USB_CONSOLE,
             _ => false,
         }
@@ -731,7 +730,9 @@ impl State {
             }
             Item::HdmiPins => {
                 let hp = c.hdmi_pins();
-                if hp == DVI_SOCK {
+                if c.board_fixed() && c.board().hdmi == Some(hp) {
+                    let _ = write!(out, "Board ({} {} {} {})", hp[0], hp[1], hp[2], hp[3]);
+                } else if hp == DVI_SOCK {
                     let _ = out.write_str("DVI Sock (14 12 18 16)");
                 } else if hp == ADAFRUIT_HSTX {
                     let _ = out.write_str("Adafruit (14 18 16 12)");
@@ -1737,26 +1738,46 @@ fn edit_item(p: &mut dyn Platform, st: &mut State) -> Option<ExitReason> {
             }
         }
         Item::HdmiPins => {
-            let opts = [
+            // a known board's own first, if it has them
+            let board = st.cfg.board().hdmi.filter(|_| st.cfg.board_fixed());
+            let mut own = Buf::<32>::new();
+            if let Some(b) = board {
+                let _ = write!(own, "Board ({} {} {} {})", b[0], b[1], b[2], b[3]);
+            }
+            let all = [
+                own.as_str(),
                 "DVI Sock (14 12 18 16)",
                 "Adafruit HSTX (14 18 16 12)",
                 "Custom pins...",
             ];
+            let skip = usize::from(board.is_none());
             let hp = st.cfg.hdmi_pins();
-            let cur = if hp == DVI_SOCK {
+            let cur = if Some(hp) == board {
                 0
-            } else if hp == ADAFRUIT_HSTX {
+            } else if hp == DVI_SOCK {
                 1
-            } else {
+            } else if hp == ADAFRUIT_HSTX {
                 2
+            } else {
+                3
             };
-            if let Some(idx) = modal_list(p, st, "HDMI Pinout (+ pins: CK D0 D1 D2)", &opts, cur) {
-                match idx {
+            if let Some(idx) = modal_list(
+                p,
+                st,
+                "HDMI Pinout (+ pins: CK D0 D1 D2)",
+                &all[skip..],
+                cur - skip,
+            ) {
+                match idx + skip {
                     0 => {
                         st.cfg.hdmi = [0; 4];
-                        st.set_status(StatusKind::Ok, "HDMI pins set to DVI Sock.");
+                        st.set_status(StatusKind::Ok, "HDMI pins set to the board's.");
                     }
                     1 => {
+                        st.cfg.hdmi = DVI_SOCK;
+                        st.set_status(StatusKind::Ok, "HDMI pins set to DVI Sock.");
+                    }
+                    2 => {
                         st.cfg.hdmi = ADAFRUIT_HSTX;
                         st.set_status(StatusKind::Ok, "HDMI pins set to Adafruit HSTX.");
                     }
@@ -1775,8 +1796,7 @@ fn edit_item(p: &mut dyn Platform, st: &mut State) -> Option<ExitReason> {
                             if let Some(pins4) = parse_u8_list::<4>(b.as_str()) {
                                 match glass::hstx::check_pins(pins4) {
                                     Ok(()) => {
-                                        st.cfg.hdmi =
-                                            if pins4 == DVI_SOCK { [0; 4] } else { pins4 };
+                                        st.cfg.hdmi = pins4;
                                         st.set_status(StatusKind::Ok, "Custom HDMI pins updated.");
                                     }
                                     Err(e) => st.set_status(StatusKind::Err, e),

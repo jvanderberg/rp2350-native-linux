@@ -56,7 +56,7 @@ writes it: Linux's flash routine refuses that sector.
 | Wi-Fi network | name and WPA passphrase (none for an open network) |
 | Root password | none (the default: root logs in without one), or a password typed twice, kept as its SHA-256-crypt hash only ([below](#the-root-password)). Picking a board or restoring the defaults keeps it |
 | Display | off, or an HDMI mode ([HDMI display and USB keyboards](display.md)) |
-| HDMI pins | the + pins of the CK, D0, D1 and D2 pairs in GP12–19 (the DVI Sock's by default; `14 18 16 12` for Adafruit's 22-pin HSTX FPC and its DVI adapter) |
+| HDMI pins | the + pins of the CK, D0, D1 and D2 pairs in GP12–19 (a known board's own by default, else the DVI Sock's; `14 18 16 12` for Adafruit's 22-pin HSTX FPC and its DVI adapter). Each pair's − pin is its + pin's partner (GP12/13, 14/15, ...), driven inverted |
 | I2S audio | off (the default), or `LRC BCLK DIN` for a 3-pin I2S DAC/amplifier such as a MAX98357A, or the board's own codec (the Fruit Jam's TLV320DAC3100): any three distinct pins within one 32-GPIO PIO window (GP0–31 or GP16–47); Enter types the three pins (empty turns it off). Reserved and named (`I2S_LRC`, `I2S_BCLK`, `I2S_DIN`) for Linux and passed in `/chosen/rp2350,i2s-pins` |
 | USB port (Linux) | the console (always composite console + USB Ethernet; USB Ethernet backs `eth0` when Wi-Fi is off or unconfigured), or keyboards (only with the display on) |
 | Setup countdown | 0–60 s, 10 by default |
@@ -132,7 +132,10 @@ the screen has changes that aren't saved.
 The Board line sets a board's pins and defaults in one go (the network is
 kept); left and right don't change it, only its list. A known board's
 pins are its wiring: setup dims their lines and won't change them, and a
-saved config takes them from the board when it loads. What the board
+saved config takes them from the board when it loads. The HDMI pins are the
+exception: a board's own are only where they start (setup shows them as
+`Board (...)`, the first choice in their list), so its lanes can be tried in
+another order or polarity. What the board
 doesn't have stays settable: on a board with no SD slot or HSTX connector,
 the SD card's and the HDMI pins are wherever the card or adapter is
 wired. The generic board's pins can all be changed. The board stays in the config (`boot/setup-ui/src/boards.rs`,

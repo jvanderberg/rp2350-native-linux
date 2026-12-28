@@ -262,8 +262,9 @@ impl Config {
     }
 
     /// A board that sets the pins: its own, whatever the sector held (the
-    /// SD card's, the HDMI pins and the radio's only if the board has them;
-    /// its audio's if the audio is on).
+    /// SD card's and the radio's only if the board has them; its audio's if
+    /// the audio is on). Its HDMI pins are only a default, for a sector
+    /// that has none: a board's lanes can be tried in another order.
     pub fn apply_board_pins(&mut self) {
         if self.board_fixed() {
             let d = self.board();
@@ -274,7 +275,9 @@ impl Config {
             if let Some(sd) = d.sd {
                 self.sd = sd;
             }
-            if let Some(hdmi) = d.hdmi {
+            if let Some(hdmi) = d.hdmi
+                && self.hdmi == [0; 4]
+            {
                 self.hdmi = hdmi;
             }
             if let Some(a) = d.audio
@@ -787,6 +790,22 @@ mod tests {
         assert_eq!(used.name(25), Some("I2S_MCLK"));
         assert_eq!(used.name(22), Some("PERIPH_RESET"));
         assert!(used.iter().all(|&(_, n)| !n.starts_with("WL_")));
+    }
+
+    /// A known board's HDMI pins can be changed, and stay changed when the
+    /// sector loads; with none in the sector, they are the board's.
+    #[test]
+    fn known_board_hdmi_pins_are_settable() {
+        let mut c = fruit_jam();
+        c.hdmi = [12, 14, 16, 18];
+        let mut buf = [0; LEN];
+        c.encode(&mut buf);
+        let d = Config::decode(&buf, 48).expect("a valid config");
+        assert_eq!(d.hdmi_pins(), [12, 14, 16, 18]);
+        c.hdmi = [0; 4];
+        c.encode(&mut buf);
+        let d = Config::decode(&buf, 48).expect("a valid config");
+        assert_eq!(d.hdmi_pins(), [13, 15, 17, 19]);
     }
 
     /// No radio: Wi-Fi never starts, whatever the sector says, so `eth0`
