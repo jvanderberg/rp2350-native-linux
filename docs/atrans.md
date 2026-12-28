@@ -58,16 +58,14 @@ data, and `fork` never copies text.
 ### The SRAM text
 
 A v3 binary may also put read-only code at `RP2350_SRAM_UTEXT`
-(0x20058000, `asm/rp2350-sram.h`), up to the I/O area at 0x20068000 (64 KiB): a
-`PT_LOAD` of its own, which then runs from SRAM instead of through the XIP
-cache ([memory.md](memory.md#the-free-sram)). There is one such region, so
-one program at a time has it; it is loaded at the program's first exec,
-with its text window, and is free again when the last process running it
-has exited or exec'd. `busybox-atrans-sram` is the one that uses it: its
-hottest functions are there (`atrans/busybox-sram.lds.inc`, by
-`tools/hot-utext.py`), linked by `busybox-atrans.sh` with
-`atrans-v3.ld` plus a `.sram.text` section (`busybox-sram.ld`); calls between it and the text
-window go through the linker's long-branch veneers.
+(`asm/rp2350-sram.h`) in a separate `PT_LOAD`. The [default window](memory.md#the-free-sram)
+runs from 0x20029000 to 0x2003D000 exclusive. The emulator linker scripts
+place hot functions there and use long-branch veneers to reach ordinary
+text. Only one program can occupy the window until its last process exits
+or execs another binary.
+
+The optional `GLASS_UTEXT=0` kernel uses 0x20058000–0x20067FFF for
+`busybox-atrans-sram` with HDMI off. The two layouts need different binaries.
 
 ### Linking
 
