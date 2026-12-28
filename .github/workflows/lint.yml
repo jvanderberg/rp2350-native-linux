@@ -61,7 +61,7 @@ jobs:
         include:
           # The stub, for thumbv8m.main-none-eabihf (its .cargo/config.toml),
           # also without core1-sram (load.sh's STUB_CARGO_FLAGS), then
-          # sdcard, glass, usbhost, rootpw and synth with their unit tests,
+          # sdcard, glass, usbhost, rootpw, synth, setup-ui and tlv320 with their unit tests,
           # which run on the host.
           - name: boot
             os: ubuntu-24.04
@@ -69,7 +69,7 @@ jobs:
             run: |
               cargo clippy --locked --workspace -- -D warnings
               cargo clippy --locked --workspace --no-default-features -- -D warnings
-              cargo clippy --locked -p sdcard -p glass -p usbhost -p rootpw -p synth -p setup-ui --all-targets --target "$HOST" -- -D warnings
+              cargo clippy --locked -p sdcard -p glass -p usbhost -p rootpw -p synth -p setup-ui -p tlv320 --all-targets --target "$HOST" -- -D warnings
           # thumbv7m-none-eabi (.cargo/config.toml)
           - name: claude-remote
             os: ubuntu-24.04
@@ -204,7 +204,7 @@ jobs:
 
       - name: boot host crates
         working-directory: boot
-        run: cargo test --locked -p sdcard -p glass -p usbhost -p rootpw -p synth -p setup-ui --target "$HOST"
+        run: cargo test --locked -p sdcard -p glass -p usbhost -p rootpw -p synth -p setup-ui -p tlv320 --target "$HOST"
 
       - name: xserver host tests
         working-directory: xserver

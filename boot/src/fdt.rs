@@ -72,6 +72,7 @@ struct LinuxPeripheral {
     channels: bool,
 }
 
+const I2C0_NODE: &[u8] = b"i2c@40090000";
 const I2C1_NODE: &[u8] = b"i2c@40098000";
 const SPI0_NODE: &[u8] = b"spi@40080000";
 const ADC_NODE: &[u8] = b"adc@400a0000";
@@ -81,14 +82,15 @@ const ADC: usize = 3;
 /// The Linux peripherals on board `b`'s pins.
 fn linux_peripherals(b: &Board) -> [LinuxPeripheral; 4] {
     let none = (0, "", false);
+    let [sda0, scl0] = b.i2c0;
     let [sda, scl] = b.i2c1;
     let [rx, cs, sck, tx] = b.spi0;
     [
         LinuxPeripheral {
             node: "i2c@40090000",
             pins: [
-                (4, "I2C0_SDA", true),
-                (5, "I2C0_SCL", true),
+                (sda0, "I2C0_SDA", true),
+                (scl0, "I2C0_SCL", true),
                 none,
                 none,
                 none,
@@ -587,7 +589,11 @@ pub fn build(
                             w.bytes(&[0]);
                         }
                     }),
-                    // Linux's I2C1 and SPI0 on the board's pins
+                    // Linux's I2C0, I2C1 and SPI0 on the board's pins
+                    (I2C0_NODE, b"raspberrypi,pins") if vlen == 8 => prop(&mut |w| {
+                        w.u32(u32::from(board.i2c0[0]));
+                        w.u32(u32::from(board.i2c0[1]));
+                    }),
                     (I2C1_NODE, b"raspberrypi,pins") if vlen == 8 => prop(&mut |w| {
                         w.u32(u32::from(board.i2c1[0]));
                         w.u32(u32::from(board.i2c1[1]));

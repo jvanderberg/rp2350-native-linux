@@ -14,7 +14,7 @@ use crate::config::{
     self, COUNTDOWN_MAX, CS_AUTO, Config, NAME_MAX, PSRAM_HIGH_OFF, PSRAM_HIGH_POOL, QMI_FULL,
     QMI_REDUCED, SD_CLOCK_NAMES, SD_SAFE, SD_SUPER, USB_CONSOLE, USB_KEYBOARD,
 };
-use crate::cpu::{CPU_PRESETS, Mhz, ORDER as CPU_ORDER, preset_for, qmi_clkdiv};
+use crate::cpu::{CPU_PRESETS, Mhz, ORDER as CPU_ORDER, qmi_clkdiv};
 use crate::pins::{self, CS1_PINS};
 use crate::platform::{Action, ActionResult, EnvInfo, HomeStatus, Platform, Why};
 
@@ -279,7 +279,7 @@ impl Item {
                 "SD bus speed: Safe (12.5M), Slow (25M), Normal (50M), or Fast/Super overclock."
             }
             Item::WifiEnable => {
-                "Enable Wi-Fi (CYW43) or disable it. When Wi-Fi is off/unset in Console mode, USB Ethernet backs eth0."
+                "Enable Wi-Fi (CYW43) or disable it. When Wi-Fi is off/unset/absent in Console mode, USB Ethernet backs eth0."
             }
             Item::Ssid => "Wi-Fi network name (SSID), up to 32 ASCII characters.",
             Item::Pass => "WPA2 passphrase (8-63 characters), or empty for an open network.",
@@ -290,10 +290,10 @@ impl Item {
                 "HDMI output mode (uses 172 KiB SRAM). Off reclaims that SRAM for BusyBox code and kernel stacks."
             }
             Item::HdmiPins => {
-                "HSTX + pins for CK D0 D1 D2 (DVI Sock: 14 12 18 16; Adafruit: 14 18 16 12)."
+                "HSTX + pins for CK D0 D1 D2, a board's own at first (DVI Sock: 14 12 18 16; Adafruit: 14 18 16 12)."
             }
             Item::I2sPins => {
-                "MAX98357A I2S pins: LRC BCLK DIN (all in GP0-31 or GP16-47), or blank to disable audio."
+                "I2S amp (MAX98357A) pins: LRC BCLK DIN (all in GP0-31 or GP16-47), blank = off. Board audio: on/off."
             }
             Item::UsbPort => {
                 "Console (USB serial + USB Ethernet when Wi-Fi off) or Keyboards/Mouse (requires HDMI display)."
@@ -575,9 +575,10 @@ impl State {
         match item {
             Item::HomeInfo => true,
             Item::Cpu => self.cfg.display != 0,
-            Item::Psram | Item::WifiPins => self.cfg.board_fixed(),
+            Item::Psram => self.cfg.board_fixed(),
+            Item::WifiPins => self.cfg.board_fixed() || !self.cfg.radio(),
+            Item::WifiEnable | Item::Ssid | Item::Pass | Item::TestRadio => !self.cfg.radio(),
             Item::SdPins => self.cfg.board_fixed() && self.cfg.board().sd.is_some(),
-            Item::HdmiPins => self.cfg.board_fixed() && self.cfg.board().hdmi.is_some(),
             Item::UsbPort => self.cfg.display == 0 && self.cfg.usb == USB_CONSOLE,
             _ => false,
         }
@@ -684,7 +685,9 @@ impl State {
                 let _ = write!(out, "{} ({} MHz)", SD_CLOCK_NAMES[idx], Mhz(mhz));
             }
             Item::WifiEnable => {
-                if c.wifi_off != 0 {
+                if !c.radio() {
+                    let _ = out.write_str("None (USB Ethernet)");
+                } else if c.wifi_off != 0 {
                     let _ = out.write_str("Disabled (USB Ethernet)");
                 } else if c.ssid_len == 0 {
                     let _ = out.write_str("Enabled (no SSID -> USB Eth)");
@@ -711,8 +714,12 @@ impl State {
                 }
             }
             Item::WifiPins => {
-                let [on, dio, cs, clk] = c.wifi;
-                let _ = write!(out, "{}, {}, {}, {}", on, dio, cs, clk);
+                if c.radio() {
+                    let [on, dio, cs, clk] = c.wifi;
+                    let _ = write!(out, "{}, {}, {}, {}", on, dio, cs, clk);
+                } else {
+                    let _ = out.write_str("None");
+                }
             }
             Item::DisplayMode => {
                 if let Some(m) = c.mode() {
@@ -723,7 +730,9 @@ impl State {
             }
             Item::HdmiPins => {
                 let hp = c.hdmi_pins();
-                if hp == DVI_SOCK {
+                if c.board_fixed() && c.board().hdmi == Some(hp) {
+                    let _ = write!(out, "Board ({} {} {} {})", hp[0], hp[1], hp[2], hp[3]);
+                } else if hp == DVI_SOCK {
                     let _ = out.write_str("DVI Sock (14 12 18 16)");
                 } else if hp == ADAFRUIT_HSTX {
                     let _ = out.write_str("Adafruit (14 18 16 12)");
@@ -734,6 +743,9 @@ impl State {
             Item::I2sPins => {
                 if let Some([lrc, bclk, din]) = c.i2s_pins() {
                     let _ = write!(out, "GP{}, GP{}, GP{}", lrc, bclk, din);
+                    if c.codec().is_some() {
+                        let _ = out.write_str(" (TLV320)");
+                    }
                 } else {
                     let _ = out.write_str("Off");
                 }
@@ -1417,7 +1429,7 @@ fn cycle_item(st: &mut State, dir: i8) {
         Item::DisplayMode => {
             let total = (MODES.len() + 1) as i16;
             let next = (i16::from(st.cfg.display) + i16::from(dir)).rem_euclid(total) as u8;
-            set_display_mode(&mut st.cfg, next);
+            st.cfg.set_display(next);
         }
         Item::UsbPort => {
             if st.cfg.display == 0 {
@@ -1434,17 +1446,6 @@ fn cycle_item(st: &mut State, dir: i8) {
     }
 }
 
-fn set_display_mode(c: &mut Config, mode: u8) {
-    c.display = mode;
-    if let Some(m) = c.mode() {
-        if let Some(p) = preset_for(m.cpu_khz) {
-            c.cpu = p;
-        }
-    } else if c.usb == USB_KEYBOARD {
-        c.usb = USB_CONSOLE;
-    }
-}
-
 #[inline(never)]
 fn edit_item(p: &mut dyn Platform, st: &mut State) -> Option<ExitReason> {
     let item = st.cur_item();
@@ -1458,11 +1459,8 @@ fn edit_item(p: &mut dyn Platform, st: &mut State) -> Option<ExitReason> {
 
     match item {
         Item::Board => {
-            let opts = [
-                boards::BOARDS[0].name,
-                boards::BOARDS[1].name,
-                boards::BOARDS[2].name,
-            ];
+            let opts: [&str; boards::BOARDS.len()] =
+                core::array::from_fn(|i| boards::BOARDS[i].name);
             if let Some(idx) = modal_list(p, st, "Board Preset", &opts, usize::from(st.cfg.board))
                 && idx as u8 != st.cfg.board
             {
@@ -1735,31 +1733,51 @@ fn edit_item(p: &mut dyn Platform, st: &mut State) -> Option<ExitReason> {
                 &opts,
                 usize::from(st.cfg.display),
             ) {
-                set_display_mode(&mut st.cfg, idx as u8);
+                st.cfg.set_display(idx as u8);
                 st.set_status(StatusKind::Ok, "Display mode updated.");
             }
         }
         Item::HdmiPins => {
-            let opts = [
+            // a known board's own first, if it has them
+            let board = st.cfg.board().hdmi.filter(|_| st.cfg.board_fixed());
+            let mut own = Buf::<32>::new();
+            if let Some(b) = board {
+                let _ = write!(own, "Board ({} {} {} {})", b[0], b[1], b[2], b[3]);
+            }
+            let all = [
+                own.as_str(),
                 "DVI Sock (14 12 18 16)",
                 "Adafruit HSTX (14 18 16 12)",
                 "Custom pins...",
             ];
+            let skip = usize::from(board.is_none());
             let hp = st.cfg.hdmi_pins();
-            let cur = if hp == DVI_SOCK {
+            let cur = if Some(hp) == board {
                 0
-            } else if hp == ADAFRUIT_HSTX {
+            } else if hp == DVI_SOCK {
                 1
-            } else {
+            } else if hp == ADAFRUIT_HSTX {
                 2
+            } else {
+                3
             };
-            if let Some(idx) = modal_list(p, st, "HDMI Pinout (+ pins: CK D0 D1 D2)", &opts, cur) {
-                match idx {
+            if let Some(idx) = modal_list(
+                p,
+                st,
+                "HDMI Pinout (+ pins: CK D0 D1 D2)",
+                &all[skip..],
+                cur - skip,
+            ) {
+                match idx + skip {
                     0 => {
                         st.cfg.hdmi = [0; 4];
-                        st.set_status(StatusKind::Ok, "HDMI pins set to DVI Sock.");
+                        st.set_status(StatusKind::Ok, "HDMI pins set to the board's.");
                     }
                     1 => {
+                        st.cfg.hdmi = DVI_SOCK;
+                        st.set_status(StatusKind::Ok, "HDMI pins set to DVI Sock.");
+                    }
+                    2 => {
                         st.cfg.hdmi = ADAFRUIT_HSTX;
                         st.set_status(StatusKind::Ok, "HDMI pins set to Adafruit HSTX.");
                     }
@@ -1778,8 +1796,7 @@ fn edit_item(p: &mut dyn Platform, st: &mut State) -> Option<ExitReason> {
                             if let Some(pins4) = parse_u8_list::<4>(b.as_str()) {
                                 match glass::hstx::check_pins(pins4) {
                                     Ok(()) => {
-                                        st.cfg.hdmi =
-                                            if pins4 == DVI_SOCK { [0; 4] } else { pins4 };
+                                        st.cfg.hdmi = pins4;
                                         st.set_status(StatusKind::Ok, "Custom HDMI pins updated.");
                                     }
                                     Err(e) => st.set_status(StatusKind::Err, e),
@@ -1793,6 +1810,16 @@ fn edit_item(p: &mut dyn Platform, st: &mut State) -> Option<ExitReason> {
                         }
                     }
                 }
+            }
+        }
+        // a board's own audio: on or off, on its pins
+        Item::I2sPins if st.cfg.board_fixed() && st.cfg.board().audio.is_some() => {
+            if st.cfg.i2s_pins().is_some() {
+                st.cfg.i2s = [0; 3];
+                st.set_status(StatusKind::Ok, "Board audio off.");
+            } else if let Some(a) = st.cfg.board().audio {
+                st.cfg.i2s = a.i2s;
+                st.set_status(StatusKind::Ok, "Board audio on.");
             }
         }
         Item::I2sPins => {

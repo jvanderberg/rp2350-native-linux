@@ -38,6 +38,7 @@
 mod board;
 mod boards;
 mod boot;
+mod codec;
 mod config;
 mod console;
 mod fdt;
@@ -457,8 +458,8 @@ fn early() -> Rest {
         pending_req == boot::REQ_APPLY_CONFIG || pending_req == boot::REQ_APPLY_SETUP;
     // the config first: it has the CPU speed; after failed boots, the
     // stock speed, in case the saved one is what fails
-    let loaded = config::Config::load();
-    let cfg = loaded.unwrap_or_else(|_| config::Config::defaults_from_flash());
+    let loaded = config::load();
+    let cfg = loaded.unwrap_or_else(|_| config::defaults_from_flash());
     let cpu = if failed >= boot::FAILED_BOOTS_MAX || applying_staged {
         0
     } else {
@@ -515,7 +516,7 @@ fn early() -> Rest {
         unsafe { (*addr_of_mut!(CONSOLE)).write(console::Console::new(usb_bus, cfg.usb_net())) };
     // the board's power switches (the RedBoard's SD card power) on before
     // setup or the boot looks at what they power
-    cfg.board().power_up();
+    boards::power_up(cfg.board());
 
     say(format_args!(
         "\nnativeboot: {} at {} MHz, {}.{:02} V\n",
@@ -525,7 +526,11 @@ fn early() -> Rest {
         preset.mv % 1000 / 10
     ));
     if cfg.board != boards::GENERIC {
-        say(format_args!("nativeboot: board: {}\n", cfg.board().name));
+        say(format_args!("nativeboot: board: {}", cfg.board().name));
+        for &(p, name) in cfg.board().power {
+            say(format_args!(", GP{} {} high", p, name));
+        }
+        say(format_args!("\n"));
     }
 
     // setup, or the countdown. A sector tools/wifi.sh wrote (a network
@@ -650,7 +655,7 @@ fn apply_staged_config(req: u32) -> ! {
         io::init();
         flash::init();
         let ok = flash::write_config(&img).is_ok()
-            && config::Config::load().is_ok()
+            && config::load().is_ok()
             && img.iter().enumerate().all(|(i, &want)| {
                 // SAFETY: uncached XIP read of the board config sector.
                 unsafe { core::ptr::read_volatile((0x143f_f000usize + i) as *const u8) == want }
@@ -722,7 +727,9 @@ fn boot_linux(r: Rest) -> ! {
         let _ = pio0.split(resets);
         wr(0x5020_0168, u32::from(cfg.pio0_base()));
         // Hold CYW43439 powered off so a warm reset doesn't leave the radio on.
-        pins::output(cfg.wifi[0], false);
+        if cfg.radio() {
+            pins::output(cfg.wifi[0], false);
+        }
         if !usb_net {
             // Keyboard mode with Wi-Fi off: report radio absent immediately so
             // Linux's rp2350-net doesn't wait 10 s for a bring-up.
@@ -742,17 +749,18 @@ fn boot_linux(r: Rest) -> ! {
         Some(_) => "SPI1",
         None => "PIO0",
     };
+    let [miso, cs, sck, mosi] = cfg.sd;
+    say(format_args!(
+        "nativeboot: SD card ({}, MISO/CS/SCK/MOSI GP{}/{}/{}/{}): ",
+        bus, miso, cs, sck, mosi
+    ));
     if sd.present() {
         say_now(
             con,
-            format_args!(
-                "nativeboot: SD card ({}): present, {} MHz\n",
-                bus,
-                board::Mhz(sd.clock() / 1000)
-            ),
+            format_args!("present, {} MHz\n", board::Mhz(sd.clock() / 1000)),
         );
     } else {
-        say_now(con, format_args!("nativeboot: SD card ({}): none\n", bus));
+        say_now(con, format_args!("none\n"));
     }
 
     if usb_net {
@@ -769,7 +777,9 @@ fn boot_linux(r: Rest) -> ! {
             ));
         }
     } else {
-        let why = if cfg.wifi_off != 0 {
+        let why = if !cfg.radio() {
+            "no Wi-Fi radio on this board"
+        } else if cfg.wifi_off != 0 {
             "Wi-Fi disabled"
         } else {
             "no Wi-Fi network set"
@@ -813,6 +823,19 @@ fn boot_linux(r: Rest) -> ! {
     let sound = match cfg.i2s_pins() {
         Some(pins) if tree.sound => {
             sound::reset_hw(resets);
+            // the board's codec, if it has one, set up before the I2S
+            // engine plays to it
+            if let Some(c) = cfg.codec() {
+                let [sda, scl] = c.i2c;
+                say(format_args!(
+                    "nativeboot: TLV320DAC3100 (I2C GP{}/GP{}, MCLK GP{}): ",
+                    sda, scl, c.mclk
+                ));
+                match codec::start(&c, peri_hz, tlv320::VOLUME, || con.poll()) {
+                    Ok(f) => say(format_args!("set up, DAC flags {:#04x}\n", f)),
+                    Err(e) => say(format_args!("{}: no sound\n", e)),
+                }
+            }
             Some(sound::SoundCfg {
                 pins,
                 psram_size: mem,

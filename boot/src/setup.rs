@@ -6,9 +6,9 @@
 use core::fmt::Write as _;
 
 use crate::board::{self, Mhz};
-use crate::config::{CS_AUTO, Config};
+use crate::config::{self, CS_AUTO, Config};
 use crate::console::{self, Console};
-use crate::{boot, flash, i2s, io, pins, sd, wifi};
+use crate::{boards, boot, codec, flash, i2s, io, pins, sd, wifi};
 use rp235x_hal as hal;
 
 pub use setup_ui::Why;
@@ -67,58 +67,6 @@ pub fn countdown(con: &mut Console, secs: u8) -> bool {
             let _ = write!(buf, "\rPress any key for config setup ({} s)...  ", left);
             console::ring_write(buf.as_bytes());
         }
-    }
-}
-
-fn to_bios_cfg(c: &Config) -> setup_ui::Config {
-    setup_ui::Config {
-        cpu: c.cpu,
-        board: c.board,
-        countdown: c.countdown,
-        psram_cs: c.psram_cs,
-        sd: c.sd,
-        wifi: c.wifi,
-        ssid: c.ssid,
-        ssid_len: c.ssid_len,
-        pass: c.pass,
-        pass_len: c.pass_len,
-        display: c.display,
-        usb: c.usb,
-        wifi_off: c.wifi_off,
-        hdmi: c.hdmi,
-        psram_high: c.psram_high,
-        qmi: c.qmi,
-        sd_clock: c.sd_clock,
-        name: c.name,
-        name_len: c.name_len,
-        root: c.root,
-        i2s: c.i2s,
-    }
-}
-
-fn from_bios_cfg(c: &setup_ui::Config) -> Config {
-    Config {
-        cpu: c.cpu,
-        board: c.board,
-        countdown: c.countdown,
-        psram_cs: c.psram_cs,
-        sd: c.sd,
-        wifi: c.wifi,
-        ssid: c.ssid,
-        ssid_len: c.ssid_len,
-        pass: c.pass,
-        pass_len: c.pass_len,
-        display: c.display,
-        usb: c.usb,
-        wifi_off: c.wifi_off,
-        hdmi: c.hdmi,
-        psram_high: c.psram_high,
-        qmi: c.qmi,
-        sd_clock: c.sd_clock,
-        name: c.name,
-        name_len: c.name_len,
-        root: c.root,
-        i2s: c.i2s,
     }
 }
 
@@ -411,7 +359,7 @@ impl setup_ui::Platform for BootPlatform<'_, '_> {
         if flash::write_config(img).is_err() {
             return Err("Flash write failed.");
         }
-        if Config::load().is_err() {
+        if config::load().is_err() {
             return Err("Flash verification readback failed.");
         }
         // Verify raw flash bytes match what we wrote
@@ -432,7 +380,7 @@ impl setup_ui::Platform for BootPlatform<'_, '_> {
         msg: &mut [u8],
         msg_len: &mut usize,
     ) -> setup_ui::ActionResult {
-        let cfg = from_bios_cfg(bcfg);
+        let cfg = *bcfg;
         match act {
             setup_ui::Action::FindPsram => {
                 let used = cfg.used_pins();
@@ -497,10 +445,10 @@ impl setup_ui::Platform for BootPlatform<'_, '_> {
                 }
             }
             setup_ui::Action::TestSd => {
-                if let Err(e) = cfg.check_sd().and_then(|_| cfg.check_pio0()) {
+                if let Err(e) = cfg.check_sd(pins::count()).and_then(|_| cfg.check_pio0()) {
                     return setup_ui::ActionResult::Err(e);
                 }
-                cfg.board().power_up();
+                boards::power_up(cfg.board());
                 let p = sd::SdPins(cfg.sd);
                 let bus = sd::BoardSd::new(
                     p,
@@ -568,6 +516,9 @@ impl setup_ui::Platform for BootPlatform<'_, '_> {
                 }
             }
             setup_ui::Action::TestRadio => {
+                if !cfg.radio() {
+                    return setup_ui::ActionResult::Err("This board has no Wi-Fi radio.");
+                }
                 if !cfg.wifi.iter().all(|&gp| pins::exists(gp)) {
                     return setup_ui::ActionResult::Err(
                         "A Wi-Fi pin is out of range for this chip.",
@@ -606,10 +557,24 @@ impl setup_ui::Platform for BootPlatform<'_, '_> {
                         "I2S audio is Off: configure LRC/BCLK/DIN first.",
                     );
                 };
-                if let Err(e) = cfg.check_i2s() {
+                if let Err(e) = cfg.check_i2s(pins::count()) {
                     return setup_ui::ActionResult::Err(e);
                 }
-                cfg.board().power_up();
+                boards::power_up(cfg.board());
+                // the board's codec first, if it has one (it plays nothing
+                // until it is set up)
+                // (at 0 dB, loud enough to hear the test tone)
+                let mut flags = None;
+                if let Some(c) = cfg.codec() {
+                    let con = &mut *self.hw.con;
+                    match codec::start(&c, self.hw.peri_hz, 0, || poll(con)) {
+                        Ok(f) => flags = Some(f),
+                        Err(e) => {
+                            put_msg(msg, msg_len, format_args!("TLV320DAC3100: {}.", e));
+                            return setup_ui::ActionResult::ErrMsg;
+                        }
+                    }
+                }
                 console::ring_drain_input();
                 // Play a 1.5-second 1000 Hz tone (or stop early on any key)
                 let t0 = io::now_us();
@@ -619,7 +584,20 @@ impl setup_ui::Platform for BootPlatform<'_, '_> {
                 });
                 wait_us(self.hw, 30_000);
                 console::ring_drain_input();
-                setup_ui::ActionResult::Message("Played 1000 Hz I2S test tone.")
+                match flags {
+                    Some(f) => {
+                        put_msg(
+                            msg,
+                            msg_len,
+                            format_args!(
+                                "Played 1000 Hz tone (TLV320DAC3100 DAC flags {:#04x}).",
+                                f
+                            ),
+                        );
+                        setup_ui::ActionResult::Ok
+                    }
+                    None => setup_ui::ActionResult::Message("Played 1000 Hz I2S test tone."),
+                }
             }
             setup_ui::Action::InitHome => {
                 let r = flash::format_home(|_, _| {
@@ -660,12 +638,6 @@ pub fn run(hw: &mut Hw, initial: Config, saved: Option<Config>, why: Why) -> ! {
         dtr: console::terminal_open(),
         last_cr: false,
     };
-    let _ = setup_ui::run(
-        &mut plat,
-        to_bios_cfg(&initial),
-        saved.map(|c| to_bios_cfg(&c)),
-        env,
-        why,
-    );
+    let _ = setup_ui::run(&mut plat, initial, saved, env, why);
     plat.do_reboot(boot::REQ_NO_COUNTDOWN);
 }
