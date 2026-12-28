@@ -1,0 +1,5 @@
+# Classic ESP32 (TTGO VGA32: ESP32-WROVER, quad PSRAM on GPIO16/17).
+CONFIG_SPIRAM_SPEED_80M=y
+CONFIG_ESPTOOLPY_FLASHFREQ_80M=y
+# Keep the whole 4 MiB window mapped one to one; the tests remap it themselves.
+CONFIG_SPIRAM_BANKSWITCH_ENABLE=n
