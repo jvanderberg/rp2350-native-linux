@@ -44,6 +44,7 @@ setup-ui = { path = "setup-ui" }
 # from SRAM instead of through the XIP cache (core1.x)
 default = ["core1-sram"]
 core1-sram = []
+metro-rm2 = []
 
 [profile.release]
 opt-level = "s"

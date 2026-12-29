@@ -161,6 +161,20 @@ rewrites the tree for it ([fdt.rs](../boot/src/fdt.rs)).
 | Linux ADC | GP40–47 | GP40–46 (A0–A5, and GP46: the input voltage × 10/51.2); GP47 is the PSRAM's | GP40–46 (GP40–42 joined to GP26–28 through 1 kΩ, the header's A0–A2; GP43: the battery ÷ 3); GP47 is the PSRAM's | GP40–46 (A0–A5, and GP46: the ESP32-C6's CS); GP47 is the PSRAM's |
 | Other pins, named for Linux | | GP3 RGB_LED (WS2812), GP6 BATT_ALERT, GP25 STAT_LED, GP26 5V_SRC, GP27 BATT_PWR, GP39 USER_BTN (low: pressed) | GP30 USER_SW (the BOOT button, low: pressed), GP36 SPCE_BL (SP/CE PWRKEY/BL), GP43 VBAT_SENSE | GP0 BUTTON1, GP4 BUTTON2, GP5 BUTTON3, GP29 LED, GP32 NEOPIXEL, GP33 SD_DETECT; unused: GP1, 2, 11 (USB-A host D+, D−, 5 V), GP3, 8, 9, 23, 28, 30, 31, 46 (the ESP32-C6), GP37, 38 (SD DAT1, DAT2) |
 
+Select **Adafruit Metro RP2350 + RM2 Rev D** for a Metro fitted with
+16 MiB PSRAM and the Rev D through-hole shield. The preset enables the
+upper 8 MiB pool with PSRAM CS on GP47. The SD slot uses SPI0 (MISO,
+CS, SCK, MOSI on GP36, 39, 34, 35), leaving no SPI0 for Linux. The RM2
+uses GP4, 6, 5, 7 for WL_ON, DIO, CS, CLK. Linux gets I2C0 on GP20/21
+and I2C1 on GP2/3. The display starts off with the Adafruit HSTX pinout.
+For an external I2S amplifier, the tested LRC, BCLK, DIN pins are GP10,
+9, 8. Audio starts off.
+
+A custom build can start setup on Metro when there is no valid saved
+configuration. After building Linux, run
+`STUB_CARGO_FLAGS="--features metro-rm2" ./load.sh`. The release image
+keeps the generic default. Saved settings take precedence in both builds.
+
 The RedBoard's pins are from SparkFun's schematic
 ([SparkFun_IoT_RedBoard-RP2350](https://github.com/sparkfun/SparkFun_IoT_RedBoard-RP2350),
 `Hardware/`). Its USB-C port is a device port only: for USB keyboards it

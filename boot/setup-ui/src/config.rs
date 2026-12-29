@@ -229,6 +229,11 @@ impl Config {
         let d = boards::get(b);
         let mut c = Config {
             board: b,
+            psram_high: if b == boards::METRO_RM2 {
+                PSRAM_HIGH_POOL
+            } else {
+                Config::DEFAULT.psram_high
+            },
             psram_cs: d.psram_cs,
             sd: d.sd.unwrap_or(Config::DEFAULT.sd),
             wifi: d.wifi.unwrap_or(Config::DEFAULT.wifi),
@@ -401,6 +406,11 @@ impl Config {
         c.name.copy_from_slice(&raw[140..140 + NAME_MAX]);
         c.ssid.copy_from_slice(&raw[28..60]);
         c.pass.copy_from_slice(&raw[60..124]);
+        // v0.4.3 saved Fruit Jam as index 3. Only Metro saves the fixed
+        // RM2 pin tuple there. HDMI and audio settings can vary on both.
+        if c.board == boards::METRO_RM2 && Some(c.wifi) != c.board().wifi {
+            c.board = boards::FRUIT_JAM;
+        }
         c.apply_board_pins();
         if c.check(gpio_count).is_err() {
             return Err(Missing::Invalid);
@@ -773,6 +783,41 @@ mod tests {
             .position(|b| b.name == "Adafruit Fruit Jam")
             .expect("the Fruit Jam is a known board");
         Config::for_board(b as u8)
+    }
+
+    #[test]
+    fn metro_rm2_defaults() {
+        let c = Config::for_board(boards::METRO_RM2);
+        assert_eq!(c.psram_cs, 47);
+        assert_eq!(c.psram_high, PSRAM_HIGH_POOL);
+        assert_eq!(c.wifi, [4, 6, 5, 7]);
+        assert!(c.radio());
+        assert_eq!(c.sd, [36, 39, 34, 35]);
+        assert_eq!(sd_spi(c.sd), Some(0));
+        assert_eq!(c.hdmi_pins(), glass::hstx::ADAFRUIT_HSTX);
+        assert_eq!(c.board().i2c0, [20, 21]);
+        assert_eq!(c.board().i2c1, [2, 3]);
+        assert!(c.check(30).is_err());
+    }
+
+    #[test]
+    fn prototype_metro_and_released_fruit_jam_share_the_old_index() {
+        let mut c = Config::for_board(boards::METRO_RM2);
+        c.psram_high = PSRAM_HIGH_OFF;
+        c.i2s = [10, 9, 8];
+        c.set_display(1);
+        assert_eq!(c.board, 3);
+        let mut buf = [0; LEN];
+        c.encode(&mut buf);
+        assert!(Config::decode(&buf, 48) == Ok(c));
+
+        let mut jam = fruit_jam();
+        assert_eq!(jam.board, 4);
+        jam.hdmi = c.hdmi;
+        let mut old = jam;
+        old.board = 3;
+        old.encode(&mut buf);
+        assert!(Config::decode(&buf, 48) == Ok(jam));
     }
 
     #[test]
