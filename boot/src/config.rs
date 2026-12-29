@@ -13,7 +13,18 @@ pub fn load() -> Result<Config, Missing> {
 
 /// The defaults, with the network tools/wifi.sh stored, if it did.
 pub fn defaults_from_flash() -> Config {
-    with_sector(Config::defaults_from_legacy)
+    let network = with_sector(Config::defaults_from_legacy);
+    if cfg!(feature = "metro-rm2") {
+        Config {
+            ssid: network.ssid,
+            ssid_len: network.ssid_len,
+            pass: network.pass,
+            pass_len: network.pass_len,
+            ..Config::for_board(crate::boards::METRO_RM2)
+        }
+    } else {
+        network
+    }
 }
 
 /// `f` on the config's `LEN` bytes of the sector.

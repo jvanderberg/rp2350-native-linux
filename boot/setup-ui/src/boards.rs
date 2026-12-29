@@ -73,7 +73,10 @@ pub struct Codec {
 
 pub const GENERIC: u8 = 0;
 
-pub const BOARDS: [Board; 4] = [
+pub const METRO_RM2: u8 = 3;
+pub const FRUIT_JAM: u8 = 4;
+
+pub const BOARDS: [Board; 5] = [
     // the Pico 2 W's radio, the SD card on SPI1 at GP8-11, an HDMI DVI Sock
     Board {
         name: "Pico 2 W wiring (generic)",
@@ -142,6 +145,28 @@ pub const BOARDS: [Board; 4] = [
         i2c1: [2, 3],
         spi0: [32, 33, 34, 35],
         names: &[(30, "USER_SW"), (36, "SPCE_BL"), (43, "VBAT_SENSE")],
+    },
+    // Adafruit Metro RP2350 (#6003) with the Rev D through-hole RM2 shield.
+    // GP4/5 belong to the radio. Route I2C0 to the Metro's SDA/SCL header.
+    Board {
+        name: "Adafruit Metro RP2350 + RM2 Rev D",
+        model: Some("Adafruit Metro RP2350 + RM2 Rev D (RP2350B, Cortex-M33), native nommu Linux"),
+        psram_cs: 47,
+        sd: Some([36, 39, 34, 35]),
+        wifi: Some([4, 6, 5, 7]),
+        hdmi: Some(ADAFRUIT_HSTX),
+        display: 0,
+        audio: None,
+        power: &[],
+        i2c0: [20, 21],
+        i2c1: [2, 3],
+        spi0: [36, 39, 34, 35],
+        names: &[
+            (23, "LED"),
+            (24, "BUTTON"),
+            (25, "NEOPIXEL"),
+            (40, "SD_DET"),
+        ],
     },
     // Adafruit Fruit Jam (PID 6200), from CircuitPython's board definition
     // (github.com/adafruit/circuitpython, ports/raspberrypi/boards/
